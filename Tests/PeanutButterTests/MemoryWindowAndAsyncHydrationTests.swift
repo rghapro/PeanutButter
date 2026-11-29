@@ -422,4 +422,186 @@ struct MemoryWindowAndAsyncHydrationTests {
             "Generated Click buffer must not treat a song with stubbed musical stems as hydrated"
         )
     }
+
+    // MARK: - 7. Overlap Resilience: Missing Single Stem, Pending Play Across Transposition, Next-Song Sync
+
+    @Test
+    func missingSingleBackingFileDoesNotBlockOverlapHydrationOrStaging() throws {
+        let engine = makeFreshEngine()
+        defer { engine.cancelAllSessionBackgroundTasks() }
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("pb_overlap_missing_stem_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let sr = engine.getCanonicalProcessingFormat().sampleRate
+        let stub = try makeStubBuffer(sampleRate: sr)
+        let s0URL = try writeTempM4A(in: tempDir, name: "s0.m4a", sampleRate: sr)
+        let s1KeysURL = try writeTempM4A(in: tempDir, name: "s1_keys.m4a", sampleRate: sr)
+        let missingPadURL = tempDir.appendingPathComponent("s1_missing_pad.m4a") // Does not exist on disk
+
+        let song0 = Song(
+            title: "Song 0",
+            artist: "Test",
+            bpm: 120.0,
+            musicalKey: "C",
+            sections: [SongSection(name: "Outro", startTime: 0.0, duration: 4.0)],
+            stemURLs: [s0URL],
+            transitionType: .overlap,
+            excludesClickAndGuide: true
+        )
+        let song1 = Song(
+            title: "Song 1",
+            artist: "Test",
+            bpm: 120.0,
+            musicalKey: "D",
+            sections: [
+                SongSection(name: "Count In", startTime: 0.0, duration: 2.0),
+                SongSection(name: "Intro", startTime: 2.0, duration: 4.0)
+            ],
+            stemURLs: [s1KeysURL, missingPadURL],
+            excludesClickAndGuide: true
+        )
+
+        let s0Buf = try makeTestPCMBuffer(durationSeconds: 4.0, sampleRate: sr)
+        let s1KeysBuf = try makeTestPCMBuffer(durationSeconds: 6.0, sampleRate: sr)
+        let missingTrack = StemTrack(name: "Pad", role: .stem, fileURL: missingPadURL)
+        let hydratedTrack = StemTrack(name: "Keys", role: .stem, fileURL: s1KeysURL)
+
+        engine.songBuffersCache[song0.id] = [(StemTrack(name: "Keys", role: .stem, fileURL: s0URL), s0Buf)]
+        engine.songBuffersCache[song1.id] = [
+            (hydratedTrack, s1KeysBuf),
+            (missingTrack, stub)
+        ]
+        engine.currentSetlist = Setlist(name: "Overlap Missing Stem", songs: [song0, song1])
+        engine.selectSongInSetlist(at: 0)
+
+        #expect(
+            engine.hasAllRequiredAudioHydrated(in: engine.songBuffersCache[song1.id] ?? []),
+            "A missing non-existent backing file on one stem must not block hydration when other stems are loaded"
+        )
+
+        let staged = engine.buildNextSongRenderState(sampleRate: sr, currentDuration: 4.0)
+        #expect(staged.transitionMode == .overlap)
+        #expect(staged.nextTracks.count == 1)
+        #expect(staged.nextTracks.first?.trackId == hydratedTrack.id)
+    }
+
+    @Test
+    func pendingPlayAfterHydrationSurvivesKeyTranspositionWithSkipAnnouncement() async throws {
+        let engine = makeFreshEngine()
+        defer { engine.cancelAllSessionBackgroundTasks() }
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("pb_pending_transpose_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let sr = engine.getCanonicalProcessingFormat().sampleRate
+        let stub = try makeStubBuffer(sampleRate: sr)
+        let s0URL = try writeTempM4A(in: tempDir, name: "s0.m4a", sampleRate: sr)
+        let s1URL = try writeTempM4A(in: tempDir, name: "s1_keys.m4a", sampleRate: sr)
+
+        let song0 = Song(
+            title: "Song 0",
+            artist: "Test",
+            bpm: 120.0,
+            musicalKey: "C",
+            sections: [SongSection(name: "Outro", startTime: 0.0, duration: 0.4)],
+            stemURLs: [s0URL],
+            transitionType: .overlap,
+            excludesClickAndGuide: true
+        )
+        let song1 = Song(
+            title: "Song 1",
+            artist: "Test",
+            bpm: 120.0,
+            musicalKey: "C",
+            transposeSemitones: 2,
+            sections: [SongSection(name: "Intro", startTime: 0.0, duration: 0.4)],
+            stemURLs: [s1URL],
+            excludesClickAndGuide: true
+        )
+
+        let s0Buf = try makeTestPCMBuffer(durationSeconds: 0.4, sampleRate: sr)
+        engine.songBuffersCache[song0.id] = [(StemTrack(name: "Keys", role: .stem, fileURL: s0URL), s0Buf)]
+        engine.songBuffersCache[song1.id] = [(StemTrack(name: "Keys", role: .stem, fileURL: s1URL), stub)]
+        engine.memoryEvictedSongIds.insert(song1.id)
+        engine.currentSetlist = Setlist(name: "Overlap Transpose Play", songs: [song0, song1])
+
+        engine.selectSongInSetlist(at: 1)
+        #expect(engine.isCurrentSongHydrating)
+
+        // Simulate handleSongEndTransition calling play(skipSongAnnouncement: true) while Song 1 is still hydrating
+        engine.play(skipSongAnnouncement: true)
+        #expect(engine.pendingPlayAfterHydration == true)
+        #expect(engine.pendingPlaySkipAnnouncement == true)
+
+        let finished = await waitUntil(timeoutSeconds: 8.0) {
+            !engine.isCurrentSongHydrating &&
+            !engine.isCurrentSongTransposing &&
+            engine.playbackState == .playing
+        }
+        #expect(finished, "Playback must still start automatically after hydration + transposition finish")
+        #expect(engine.pendingPlayAfterHydration == false)
+        #expect(engine.pendingPlaySkipAnnouncement == false)
+        engine.stop()
+    }
+
+    @Test
+    func applyTransformedBuffersForNextSongSyncsMixStateEvenWhenBPMUnchanged() throws {
+        let engine = makeFreshEngine()
+        defer { engine.cancelAllSessionBackgroundTasks() }
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("pb_next_transpose_sync_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let sr = engine.getCanonicalProcessingFormat().sampleRate
+        let s0URL = try writeTempM4A(in: tempDir, name: "s0.m4a", sampleRate: sr)
+        let s1URL = try writeTempM4A(in: tempDir, name: "s1.m4a", sampleRate: sr)
+
+        let song0 = Song(
+            title: "Song 0",
+            artist: "Test",
+            bpm: 120.0,
+            musicalKey: "C",
+            sections: [SongSection(name: "Outro", startTime: 0.0, duration: 4.0)],
+            stemURLs: [s0URL],
+            transitionType: .overlap,
+            excludesClickAndGuide: true
+        )
+        let song1 = Song(
+            title: "Song 1",
+            artist: "Test",
+            bpm: 120.0,
+            musicalKey: "C",
+            transposeSemitones: 2,
+            sections: [
+                SongSection(name: "Count In", startTime: 0.0, duration: 2.0),
+                SongSection(name: "Intro", startTime: 2.0, duration: 4.0)
+            ],
+            stemURLs: [s1URL],
+            excludesClickAndGuide: true
+        )
+
+        let s0Buf = try makeTestPCMBuffer(durationSeconds: 4.0, sampleRate: sr)
+        let s1BaseBuf = try makeTestPCMBuffer(frequency: 440.0, amplitude: 0.1, durationSeconds: 6.0, sampleRate: sr)
+        let s1TransposedBuf = try makeTestPCMBuffer(frequency: 493.88, amplitude: 0.5, durationSeconds: 6.0, sampleRate: sr)
+        let s1Track = StemTrack(name: "Keys", role: .stem, fileURL: s1URL)
+
+        engine.songBuffersCache[song0.id] = [(StemTrack(name: "Keys", role: .stem, fileURL: s0URL), s0Buf)]
+        engine.songBuffersCache[song1.id] = [(s1Track, s1BaseBuf)]
+        engine.currentSetlist = Setlist(name: "Next Song Transpose Sync", songs: [song0, song1])
+        engine.selectSongInSetlist(at: 0)
+
+        let transposedMap = [s1Track.id: s1TransposedBuf]
+        engine.songTransposedBuffersCache[song1.id] = (2, true, PlaybackFileManager.cacheBPMHundredths(120.0), transposedMap)
+        engine.applyTransformedBuffers(transposedMap, forSongId: song1.id, atIndex: 1, bpmChanged: false)
+
+        let staged = engine.buildNextSongRenderState(sampleRate: sr, currentDuration: 4.0)
+        #expect(staged.transitionMode == .overlap)
+        let stagedPtr = try #require(staged.nextTracks.first?.leftPtr)
+        let expectedPtr = try #require(s1TransposedBuf.floatChannelData?[0])
+        #expect(stagedPtr == expectedPtr, "Staged overlap next-song track must point to the newly transposed buffer")
+    }
 }

@@ -1118,6 +1118,40 @@ public struct SetlistMenuPopoverView: View {
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
 
+            if let warning = library.cloudSyncWarning,
+               (setlistSourceFilter == .all || setlistSourceFilter == .cloud) {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.icloud")
+                        .font(.system(size: 13))
+                        .foregroundColor(Color(red: 1.0, green: 0.72, blue: 0.25))
+                    Text(warning)
+                        .font(.system(size: 10.5))
+                        .foregroundColor(Color(red: 1.0, green: 0.85, blue: 0.55))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button("Retry") {
+                        library.refreshSetlists()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color(red: 1.0, green: 0.72, blue: 0.25).opacity(0.25))
+                    .cornerRadius(4)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(Color(red: 0.28, green: 0.20, blue: 0.08))
+                .cornerRadius(6)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(Color(red: 1.0, green: 0.72, blue: 0.25).opacity(0.35), lineWidth: 1)
+                )
+                .padding(.horizontal, 12)
+                .padding(.top, 6)
+            }
+
             if library.isScanningSetlists {
                 Spacer()
                 ProgressView()

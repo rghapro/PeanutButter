@@ -118,6 +118,7 @@ public final class LibraryBrowserManager: ObservableObject {
     @Published public private(set) var isScanningSongs: Bool = false
     @Published public private(set) var isScanningSetlists: Bool = false
     @Published public private(set) var cloudRootURL: URL? = nil
+    @Published public private(set) var cloudSyncWarning: String? = nil
 
     private var activeSecurityScopedCloudURL: URL? = nil
     private var cloudSongsWatcher: DispatchSourceFileSystemObject?
@@ -408,6 +409,7 @@ public final class LibraryBrowserManager: ObservableObject {
         }
         UserDefaults.standard.set(url.path, forKey: Self.cloudPathDefaultsKey)
         cloudRootURL = url
+        cloudSyncWarning = nil
         ensureCloudSubdirectoriesExist(at: url)
         startCloudWatchers()
         PlaybackFileManager.shared.migrateLegacyCloudStemsInBackground()
@@ -423,6 +425,7 @@ public final class LibraryBrowserManager: ObservableObject {
         UserDefaults.standard.removeObject(forKey: Self.cloudBookmarkDefaultsKey)
         UserDefaults.standard.removeObject(forKey: Self.cloudPathDefaultsKey)
         cloudRootURL = nil
+        cloudSyncWarning = nil
         refreshSongs()
         refreshSetlists()
         PadLibraryManager.shared.reloadPacks()
@@ -535,14 +538,22 @@ public final class LibraryBrowserManager: ObservableObject {
         let cloudDir = cloudSetlistsDirectory
 
         Task.detached(priority: .userInitiated) {
-            var combined = Self.scanSetlistsSync(in: localDir, source: .local)
+            let localScan = Self.scanSetlistsSync(in: localDir, source: .local)
+            var combined = localScan.items
+            var cloudWarning: String? = nil
             if let cDir = cloudDir {
-                combined.append(contentsOf: Self.scanSetlistsSync(in: cDir, source: .cloud))
+                let cloudScan = Self.scanSetlistsSync(in: cDir, source: .cloud)
+                combined.append(contentsOf: cloudScan.items)
+                if cloudScan.hadReadFailure {
+                    cloudWarning = "Cloud folder is offline or paused. Make sure your cloud sync app (Google Drive, iCloud, Dropbox, or OneDrive) is running."
+                }
             }
             combined.sort { $0.modifiedDate > $1.modifiedDate }
             let finalItems = combined
+            let finalWarning = cloudWarning
             await MainActor.run {
                 self.setlists = finalItems
+                self.cloudSyncWarning = finalWarning
                 self.isScanningSetlists = false
             }
         }
@@ -1164,22 +1175,35 @@ public final class LibraryBrowserManager: ObservableObject {
         return results
     }
 
-    private nonisolated static func scanSetlistsSync(in directory: URL, source: LibrarySource) -> [SetlistLibraryItem] {
+    private nonisolated static func scanSetlistsSync(in directory: URL, source: LibrarySource) -> (items: [SetlistLibraryItem], hadReadFailure: Bool) {
         let fm = FileManager.default
-        guard let urls = try? fm.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: [.contentModificationDateKey, .isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        ) else { return [] }
+        let urls: [URL]
+        do {
+            urls = try fm.contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: [.contentModificationDateKey, .isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            )
+        } catch {
+            if source == .cloud {
+                PeanutButterLog.storage.error("Failed to enumerate cloud setlists directory \(directory.path, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            }
+            return ([], source == .cloud)
+        }
 
         var results: [SetlistLibraryItem] = []
+        var hadReadFailure = false
         for url in urls {
             guard url.pathExtension.lowercased() == "pbsession" else { continue }
-            if let item = inspectSetlistPackage(at: url, source: source) {
+            var itemReadFailed = false
+            if let item = inspectSetlistPackage(at: url, source: source, cloudReadFailed: &itemReadFailed) {
                 results.append(item)
             }
+            if itemReadFailed {
+                hadReadFailure = true
+            }
         }
-        return results
+        return (results, hadReadFailure)
     }
 
     private nonisolated static func inspectSongPackage(at url: URL, source: LibrarySource) -> SongLibraryItem? {
@@ -1266,7 +1290,7 @@ public final class LibraryBrowserManager: ObservableObject {
         return max(rootMod, jsonMod)
     }
 
-    private nonisolated static func inspectSetlistPackage(at url: URL, source: LibrarySource) -> SetlistLibraryItem? {
+    private nonisolated static func inspectSetlistPackage(at url: URL, source: LibrarySource, cloudReadFailed: inout Bool) -> SetlistLibraryItem? {
         let fm = FileManager.default
         let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isDirectoryKey])
         let isDir = values?.isDirectory ?? false
@@ -1296,7 +1320,14 @@ public final class LibraryBrowserManager: ObservableObject {
 
         if isDir {
             let jsonURL = url.appendingPathComponent("session.json")
-            jsonData = try? Data(contentsOf: jsonURL)
+            do {
+                jsonData = try Data(contentsOf: jsonURL)
+            } catch {
+                if source == .cloud {
+                    cloudReadFailed = true
+                    PeanutButterLog.storage.error("Failed reading cloud session.json at \(jsonURL.path, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                }
+            }
             pkgRoot = url
         } else if downloaded {
             let tempDir = fm.temporaryDirectory.appendingPathComponent("pb_scan_sess_\(UUID().uuidString)")
@@ -1374,6 +1405,9 @@ public final class LibraryBrowserManager: ObservableObject {
             return item
         }
 
+        if source == .cloud {
+            cloudReadFailed = true
+        }
         let item = SetlistLibraryItem(
             id: url,
             url: url,
@@ -1387,14 +1421,6 @@ public final class LibraryBrowserManager: ObservableObject {
             isDownloaded: downloaded,
             hasCloudUpdate: rawServerCloudUpdate,
             hasUnresolvedServerUpdate: rawServerCloudUpdate
-        )
-        setlistPackageCache.set(
-            url: url,
-            modDate: modDate,
-            isDownloaded: downloaded,
-            hasCloudUpdate: rawServerCloudUpdate,
-            source: source,
-            item: item
         )
         return item
     }

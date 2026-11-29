@@ -659,7 +659,8 @@ extension MultitrackAudioEngine {
             let nextSong = currentSetlist.songs[nextIdx]
             let need = songNeedsBufferHydration(nextSong)
             if need.needsPristine || need.needsTransposedDisk {
-                prefetchSongInBackgroundIfNeeded(song: nextSong)
+                let highPriority = (currentSong.transitionType == .autoLink || currentSong.transitionType == .overlap || currentSong.transitionType == .crossfade)
+                prefetchSongInBackgroundIfNeeded(song: nextSong, highPriority: highPriority)
             }
         }
 

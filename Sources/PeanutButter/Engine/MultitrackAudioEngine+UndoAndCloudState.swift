@@ -1007,13 +1007,13 @@ extension MultitrackAudioEngine {
         if !nonUtility.isEmpty {
             let hasAnyPlayableStem = nonUtility.contains { $0.buffer.frameLength > 100 }
             let allBackingFilesHydrated = nonUtility.allSatisfy {
-                $0.buffer.frameLength > 100 || ($0.track.fileURL == nil && !Self.hasLocalBackingAudioFile(for: $0.track))
+                $0.buffer.frameLength > 100 || !Self.hasLocalBackingAudioFile(for: $0.track)
             }
             return hasAnyPlayableStem && allBackingFilesHydrated
         }
         guard !items.isEmpty else { return false }
         return items.allSatisfy {
-            $0.buffer.frameLength > 100 || $0.track.fileURL == nil
+            $0.buffer.frameLength > 100 || !Self.hasLocalBackingAudioFile(for: $0.track)
         }
     }
 
@@ -1352,7 +1352,7 @@ extension MultitrackAudioEngine {
         }
     }
 
-    func prefetchSongInBackgroundIfNeeded(song: Song) {
+    func prefetchSongInBackgroundIfNeeded(song: Song, highPriority: Bool = false) {
         guard song.id != currentSong.id else { return }
         guard downloadingSongProgress[song.id] == nil else { return }
         guard backgroundPrefetchTasksBySong[song.id] == nil else { return }
@@ -1367,7 +1367,7 @@ extension MultitrackAudioEngine {
         )
         let flag = HydrationCancellationFlag()
 
-        backgroundPrefetchTasksBySong[song.id] = Task.detached(priority: .utility) { [weak self, request, flag] in
+        backgroundPrefetchTasksBySong[song.id] = Task.detached(priority: highPriority ? .userInitiated : .utility) { [weak self, request, flag] in
             let result = await withTaskCancellationHandler {
                 Self.performOffMainSongHydration(request: request, flag: flag)
             } onCancel: {
@@ -1660,12 +1660,14 @@ extension MultitrackAudioEngine {
 
             if pendingPlayAfterHydration && !isCurrentSongTransposing && !isCurrentSongDownloading {
                 let queuedSection = pendingPlaySectionAfterHydration
+                let skipAnnounce = pendingPlaySkipAnnouncement
                 pendingPlayAfterHydration = false
                 pendingPlaySectionAfterHydration = nil
+                pendingPlaySkipAnnouncement = false
                 if let sec = queuedSection {
                     playSection(sec)
                 } else {
-                    play()
+                    play(skipSongAnnouncement: skipAnnounce)
                 }
             }
 

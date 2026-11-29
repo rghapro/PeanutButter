@@ -212,6 +212,7 @@ extension MultitrackAudioEngine {
         hydratingSongIds.removeAll()
         pendingPlayAfterHydration = false
         pendingPlaySectionAfterHydration = nil
+        pendingPlaySkipAnnouncement = false
 
         if !currentSong.title.isEmpty && currentSong.id != song.id && !currentSong.automationPoints.isEmpty {
             restoreAutomatedParametersToBaseMix(updateAudioMatrix: false)
@@ -968,6 +969,22 @@ extension MultitrackAudioEngine {
                     self.transposingSongId = self.transposeProgressBySong.keys.first
                 }
                 self.objectWillChange.send()
+                if targetSongId == self.currentSong.id &&
+                   self.pendingPlayAfterHydration &&
+                   !self.isCurrentSongHydrating &&
+                   !self.isCurrentSongTransposing &&
+                   !self.isCurrentSongDownloading {
+                    let queuedSection = self.pendingPlaySectionAfterHydration
+                    let skipAnnounce = self.pendingPlaySkipAnnouncement
+                    self.pendingPlayAfterHydration = false
+                    self.pendingPlaySectionAfterHydration = nil
+                    self.pendingPlaySkipAnnouncement = false
+                    if let sec = queuedSection {
+                        self.playSection(sec)
+                    } else {
+                        self.play(skipSongAnnouncement: skipAnnounce)
+                    }
+                }
             }
         }
         transposeTasksBySong[targetSongId] = task
@@ -1018,8 +1035,10 @@ extension MultitrackAudioEngine {
                 updateSMPTEState(persistDevicePreset: false)
             }
             syncMixState()
-        } else if bpmChanged {
-            refreshGeneratedClickAndGuide(forSongId: targetSongId, atIndex: idx)
+        } else {
+            if bpmChanged {
+                refreshGeneratedClickAndGuide(forSongId: targetSongId, atIndex: idx)
+            }
             if idx == currentSongIndex + 1 {
                 syncMixState()
             }
@@ -1472,6 +1491,7 @@ extension MultitrackAudioEngine {
         hydratingSongIds.removeAll()
         pendingPlayAfterHydration = false
         pendingPlaySectionAfterHydration = nil
+        pendingPlaySkipAnnouncement = false
 
         slidingWindowRebalanceTask?.cancel()
         slidingWindowRebalanceTask = nil

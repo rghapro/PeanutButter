@@ -355,7 +355,7 @@ extension MultitrackAudioEngine {
         let nextSong = currentSetlist.songs[currentSongIndex + 1]
         let nextNeed = songNeedsBufferHydration(nextSong)
         if nextNeed.needsPristine || nextNeed.needsTransposedDisk {
-            prefetchSongInBackgroundIfNeeded(song: nextSong)
+            prefetchSongInBackgroundIfNeeded(song: nextSong, highPriority: true)
             return (.cueNextSong, 0, 0, [], [], [], false, 0, 0.0)
         }
         guard let cached = songBuffersCache[nextSong.id],
@@ -414,7 +414,7 @@ extension MultitrackAudioEngine {
                 effectiveBuf = buf
             }
             
-            guard effectiveBuf.frameLength > 0, let floatData = effectiveBuf.floatChannelData else { continue }
+            guard effectiveBuf.frameLength > 1, let floatData = effectiveBuf.floatChannelData else { continue }
             let dur = Double(effectiveBuf.frameLength) / effectiveBuf.format.sampleRate
             if dur > maxBufDur { maxBufDur = dur }
             
@@ -622,7 +622,13 @@ extension MultitrackAudioEngine {
             return
         }
         if isCurrentSongTransposing {
-            showTranspositionWarning = true
+            if skipSongAnnouncement {
+                pendingPlayAfterHydration = true
+                pendingPlaySectionAfterHydration = nil
+                pendingPlaySkipAnnouncement = true
+            } else {
+                showTranspositionWarning = true
+            }
             return
         }
         if isCurrentSongDownloading {
@@ -632,6 +638,7 @@ extension MultitrackAudioEngine {
         if isCurrentSongHydrating {
             pendingPlayAfterHydration = true
             pendingPlaySectionAfterHydration = nil
+            pendingPlaySkipAnnouncement = skipSongAnnouncement
             if activeSongHydrationTask == nil {
                 startAsyncHydrationForActiveSong(currentSong, generation: songSwitchGeneration)
             }

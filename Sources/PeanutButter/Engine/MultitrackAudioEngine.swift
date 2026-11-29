@@ -724,6 +724,7 @@ public final class MultitrackAudioEngine: ObservableObject {
     @Published public internal(set) var hydratingSongIds: Set<UUID> = []
     @Published public internal(set) var pendingPlayAfterHydration: Bool = false
     var pendingPlaySectionAfterHydration: SongSection? = nil
+    var pendingPlaySkipAnnouncement: Bool = false
     public var isCurrentSongHydrating: Bool { hydratingSongIds.contains(currentSong.id) }
     var songSwitchGeneration: UInt64 = 0
     var activeSongHydrationTask: Task<Void, Never>? = nil
