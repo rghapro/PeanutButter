@@ -91,14 +91,15 @@ public struct SetlistMenuPopoverView: View {
             library.refreshSetlists()
         }
         .alert(
-            pendingSaveTarget == .moveToCloud ? "Move Setlist to Cloud" : "Save Setlist",
+            pendingSaveTarget == .moveToCloud ? "Move to Cloud" : "Save Setlist",
             isPresented: $showSaveNotesAlert
         ) {
-            TextField("Describe your changes (optional)", text: $saveNotesText)
+            TextField("Describe changes (optional)", text: $saveNotesText)
+                .frame(width: 240)
             Button("Cancel", role: .cancel) {
                 pendingSaveTarget = nil
             }
-            Button(pendingSaveTarget == .moveToCloud ? "Move to Cloud" : "Save") {
+            Button(pendingSaveTarget == .moveToCloud ? "Move" : "Save") {
                 let notes = saveNotesText.trimmingCharacters(in: .whitespacesAndNewlines)
                 let desc = notes.isEmpty ? nil : notes
                 let target = pendingSaveTarget
@@ -117,8 +118,8 @@ public struct SetlistMenuPopoverView: View {
         } message: {
             Text(
                 pendingSaveTarget == .moveToCloud
-                    ? "This saves the setlist to Cloud Setlists and removes the duplicate local copy from this device. Add a short note for your team if needed."
-                    : "Add a short note describing your changes so other users know what was updated."
+                    ? "Moves this setlist to Cloud Setlists and removes the local copy. Add an optional note below."
+                    : "Add an optional note describing your changes."
             )
         }
         .alert("Cloud Update Available", isPresented: $showCloudUpdateConfirmAlert, presenting: pendingCloudUpdateItem) { item in

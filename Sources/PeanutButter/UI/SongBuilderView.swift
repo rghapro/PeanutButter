@@ -1048,6 +1048,7 @@ public struct SongBuilderView: View {
                 sections: sections,
                 timeSignatureChanges: engine.currentSong.timeSignatureChanges,
                 tempoEvents: engine.currentSong.tempoEvents,
+                keyChanges: engine.currentSong.keyChanges,
                 beatGrid: [],
                 startPadWithSong: engine.isGlobalStartPadWithSongEnabled,
                 padPresetId: PadLibraryManager.shared.activePackId,

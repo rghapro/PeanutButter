@@ -121,6 +121,28 @@ public struct MusicalKeyHelper: Sendable {
         return isMinor ? "\(newRoot)m" : newRoot
     }
 
+    /// Returns the shortest signed chromatic semitone distance (`-6...6`) from `baseKey` to `targetKey`.
+    public static func semitoneOffset(from baseKey: String, to targetKey: String) -> Int {
+        func pitchClass(for raw: String) -> Int? {
+            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty && clean != "—" && clean != "--" else { return nil }
+            let isMinor = clean.lowercased().hasSuffix("m") && clean.count >= 2
+            let root = isMinor ? String(clean.dropLast()) : clean
+            if let idx = chromaticKeys.firstIndex(where: { $0.caseInsensitiveCompare(root) == .orderedSame }) {
+                return idx
+            }
+            if let idx = chromaticSharpKeys.firstIndex(where: { $0.caseInsensitiveCompare(root) == .orderedSame }) {
+                return idx
+            }
+            return nil
+        }
+        guard let a = pitchClass(for: baseKey), let b = pitchClass(for: targetKey) else { return 0 }
+        var diff = (b - a) % 12
+        if diff > 6 { diff -= 12 }
+        if diff <= -6 { diff += 12 }
+        return diff
+    }
+
     public static func spokenKeyName(for rawKey: String) -> String? {
         var working = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !working.isEmpty else { return nil }
@@ -512,6 +534,42 @@ public struct ResolvedTempoSpan: Equatable, Sendable {
     }
 }
 
+/// A mid-song key change stored in source audio timeline coordinates.
+/// By default (`pitchShiftAudio == false`) it updates the Linked Pad and live key display;
+/// when `pitchShiftAudio == true`, tonal stems are also offline pitch-shifted via Rubber Band from `audioTime` onward.
+public struct KeyChangeEvent: Identifiable, Hashable, Sendable, Codable {
+    public let id: UUID
+    public var audioTime: TimeInterval
+    public var targetKey: String
+    public var pitchShiftAudio: Bool
+
+    public var label: String { targetKey }
+
+    public init(
+        id: UUID = UUID(),
+        audioTime: TimeInterval,
+        targetKey: String,
+        pitchShiftAudio: Bool = false
+    ) {
+        self.id = id
+        self.audioTime = max(0.0, audioTime)
+        self.targetKey = targetKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.pitchShiftAudio = pitchShiftAudio
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, audioTime, targetKey, pitchShiftAudio
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.audioTime = max(0.0, try container.decode(TimeInterval.self, forKey: .audioTime))
+        self.targetKey = try container.decode(String.self, forKey: .targetKey)
+        self.pitchShiftAudio = try container.decodeIfPresent(Bool.self, forKey: .pitchShiftAudio) ?? false
+    }
+}
+
 public struct Song: Identifiable, Hashable, Sendable, Codable {
     public var id: UUID
     /// Original package ID when a song is added multiple times to a setlist so each instance has a unique `id`.
@@ -752,6 +810,7 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
     public var stemURLs: [URL]
     public var timeSignatureChanges: [TimeSignatureChange] = []
     public var tempoEvents: [TempoChangeEvent] = []
+    public var keyChanges: [KeyChangeEvent] = []
     
     public var activeArrangementName: String {
         if let id = activeArrangementId,
@@ -768,6 +827,80 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
             return (active.numerator, active.denominator)
         }
         return (timeSignatureNumerator, timeSignatureDenominator)
+    }
+
+    /// True when at least one mid-song key change requests audio stem pitch-shifting with a non-zero semitone delta.
+    public var hasPitchShiftedKeyChanges: Bool {
+        keyChanges.contains { ev in
+            ev.pitchShiftAudio && MusicalKeyHelper.semitoneOffset(from: musicalKey, to: ev.targetKey) != 0
+        }
+    }
+
+    /// True when any offline audio transformation (global transpose, tempo shift, or mid-song pitch-shifted key change) is active.
+    public var needsAudioTransform: Bool {
+        transposeSemitones != 0 || isTempoShifted || hasPitchShiftedKeyChanges
+    }
+
+    /// Deterministic cache key describing all `pitchShiftAudio` key changes relative to `musicalKey`.
+    public var pitchKeyChangeSignature: String {
+        let active = keyChanges
+            .filter { $0.pitchShiftAudio }
+            .sorted { $0.audioTime < $1.audioTime }
+        guard active.contains(where: { MusicalKeyHelper.semitoneOffset(from: musicalKey, to: $0.targetKey) != 0 }) else {
+            return ""
+        }
+        return active.map { ev in
+            let ms = Int((max(0.0, ev.audioTime) * 1000.0).rounded())
+            let st = MusicalKeyHelper.semitoneOffset(from: musicalKey, to: ev.targetKey)
+            return "\(ms):\(st)"
+        }.joined(separator: ",")
+    }
+
+    /// Evaluates the effective musical key at `sourceTime` in the source audio timeline, including global `transposeSemitones`.
+    public func effectiveKey(atSourceTime sourceTime: TimeInterval) -> String {
+        let sorted = keyChanges.sorted { $0.audioTime < $1.audioTime }
+        let baseAtTime = sorted.last(where: { sourceTime + 0.005 >= $0.audioTime })?.targetKey ?? musicalKey
+        return MusicalKeyHelper.transposedKey(originalKey: baseAtTime, semitones: transposeSemitones)
+    }
+
+    /// Returns contiguous source-timeline segments across `[0, totalSourceDuration]` with combined `(transposeSemitones + localDelta)` semitones.
+    public func pitchShiftSemitoneSegments(totalSourceDuration: TimeInterval) -> [(startTime: TimeInterval, endTime: TimeInterval, semitones: Int)] {
+        let safeDur = max(0.0, totalSourceDuration)
+        guard safeDur > 0.0 else { return [] }
+        let pitchEvents = keyChanges
+            .filter { $0.pitchShiftAudio && $0.audioTime < safeDur - 0.005 }
+            .sorted { $0.audioTime < $1.audioTime }
+        guard !pitchEvents.isEmpty else {
+            return [(0.0, safeDur, transposeSemitones)]
+        }
+
+        var raw: [(startTime: TimeInterval, endTime: TimeInterval, semitones: Int)] = []
+        var cursor = 0.0
+        var currentDelta = 0
+        for ev in pitchEvents {
+            let t = max(cursor, min(safeDur, ev.audioTime))
+            if t > cursor + 0.001 {
+                raw.append((cursor, t, transposeSemitones + currentDelta))
+            }
+            currentDelta = MusicalKeyHelper.semitoneOffset(from: musicalKey, to: ev.targetKey)
+            cursor = t
+        }
+        if safeDur > cursor + 0.001 {
+            raw.append((cursor, safeDur, transposeSemitones + currentDelta))
+        }
+        if raw.isEmpty {
+            return [(0.0, safeDur, transposeSemitones + currentDelta)]
+        }
+
+        var merged: [(startTime: TimeInterval, endTime: TimeInterval, semitones: Int)] = []
+        for seg in raw {
+            if let last = merged.last, last.semitones == seg.semitones {
+                merged[merged.count - 1].endTime = seg.endTime
+            } else {
+                merged.append(seg)
+            }
+        }
+        return merged
     }
 
     /// Evaluates normalized curve factor `0...1` for preset curve shapes and tension (`-1.0...1.0`).
@@ -1469,6 +1602,7 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         stemURLs: [URL] = [],
         timeSignatureChanges: [TimeSignatureChange] = [],
         tempoEvents: [TempoChangeEvent] = [],
+        keyChanges: [KeyChangeEvent] = [],
         beatGrid: [BeatGridMarker] = [],
         midiCues: [MIDICue] = [],
         directionalCues: [DirectionalCue] = [],
@@ -1535,6 +1669,7 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         self.stemURLs = stemURLs
         self.timeSignatureChanges = timeSignatureChanges.sorted { $0.audioTime < $1.audioTime }
         self.tempoEvents = tempoEvents.sorted { $0.audioTime < $1.audioTime }
+        self.keyChanges = keyChanges.sorted { $0.audioTime < $1.audioTime }
         self.beatGrid = beatGrid
         self.midiCues = midiCues
         self.directionalCues = directionalCues
@@ -1586,7 +1721,7 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
     }
     
     enum CodingKeys: String, CodingKey {
-        case id, title, artist, bpm, originalBPM, timeSignatureNumerator, timeSignatureDenominator, timeSignatureChanges, tempoEvents, musicalKey, transposeSemitones, preserveVocalFormants, sections, defaultSections, savedArrangements, activeArrangementId, defaultMidiCues, defaultDirectionalCues, defaultAutomationPoints, defaultSmpteCue, stemURLs, beatGrid, midiCues, directionalCues, automationPoints, smpteCue, proPresenterPlaylist, proPresenterPlaylistItem, transitionType, continuePad, continueClick, cueNextSongSection, announceSongEnabled, endFadeOutEnabled, fadeEndSectionEnabled, startPadWithSong, padPresetId, padIntroOutroOnly
+        case id, title, artist, bpm, originalBPM, timeSignatureNumerator, timeSignatureDenominator, timeSignatureChanges, tempoEvents, keyChanges, musicalKey, transposeSemitones, preserveVocalFormants, sections, defaultSections, savedArrangements, activeArrangementId, defaultMidiCues, defaultDirectionalCues, defaultAutomationPoints, defaultSmpteCue, stemURLs, beatGrid, midiCues, directionalCues, automationPoints, smpteCue, proPresenterPlaylist, proPresenterPlaylistItem, transitionType, continuePad, continueClick, cueNextSongSection, announceSongEnabled, endFadeOutEnabled, fadeEndSectionEnabled, startPadWithSong, padPresetId, padIntroOutroOnly
         case clickSource, guideSource, guideVoice, guideFallbackVoice, clickSound, usesDefaultClickSound, usesDefaultGuideVoice, usesDefaultGuideFallback, clickAccentEnabled, clickQuarterEnabled, clickEighthEnabled, clickSixteenthEnabled, clickAccentVolume, clickQuarterVolume, clickEighthVolume, clickSixteenthVolume, guideCountInEnabled, speakDirectionalCuesOnUploadedGuide, guideSectionsVolume, guideSectionsEnabled, guideDirectionsVolume, guideDirectionsEnabled, guideFallbackVolume, guideFallbackEnabled, autoInfiniteLoop, excludesClickAndGuide
     }
     
@@ -1610,6 +1745,7 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         self.stemURLs = try container.decodeIfPresent([URL].self, forKey: .stemURLs) ?? []
         self.timeSignatureChanges = (try container.decodeIfPresent([TimeSignatureChange].self, forKey: .timeSignatureChanges) ?? []).sorted { $0.audioTime < $1.audioTime }
         self.tempoEvents = (try container.decodeIfPresent([TempoChangeEvent].self, forKey: .tempoEvents) ?? []).sorted { $0.audioTime < $1.audioTime }
+        self.keyChanges = (try container.decodeIfPresent([KeyChangeEvent].self, forKey: .keyChanges) ?? []).sorted { $0.audioTime < $1.audioTime }
         self.beatGrid = try container.decodeIfPresent([BeatGridMarker].self, forKey: .beatGrid) ?? []
         self.midiCues = try container.decodeIfPresent([MIDICue].self, forKey: .midiCues) ?? []
         self.directionalCues = try container.decodeIfPresent([DirectionalCue].self, forKey: .directionalCues) ?? []

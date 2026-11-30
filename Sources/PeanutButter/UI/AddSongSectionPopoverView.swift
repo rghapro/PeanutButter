@@ -27,6 +27,10 @@ public struct AddSongSectionPopoverView: View {
     @State private var rampLockBeatCount: Bool = true
     @State private var rampCurve: TempoCurveType = .easeIn
     @State private var activeSourceStartBPM: Double = 120.0
+    @State private var isChoosingKeyChange: Bool = false
+    @State private var selectedKeyRoot: String = "C"
+    @State private var selectedKeyIsMinor: Bool = false
+    @State private var keyChangePitchShiftAudio: Bool = false
     
     public init(
         engine: MultitrackAudioEngine,
@@ -82,6 +86,8 @@ public struct AddSongSectionPopoverView: View {
                 timeSignaturePickerView
             } else if isChoosingTempo {
                 tempoPickerView
+            } else if isChoosingKeyChange {
+                keyChangePickerView
             } else {
                 let isSongSectionsMode = insertAfterIndex == nil && !(engine.isEditDrawerOpen && engine.selectedEditDrawerItem == .setlistSongMap)
                 if isSongSectionsMode {
@@ -169,6 +175,42 @@ public struct AddSongSectionPopoverView: View {
                             Text("Change Tempo...")
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundColor(Color(red: 0.98, green: 0.68, blue: 0.18))
+                                .lineLimit(1)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundColor(Color(white: 0.45))
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Divider()
+                        .background(Color(white: 0.18))
+
+                    Button(action: {
+                        let targetTime = atTime ?? engine.playbackOffsetSeconds
+                        let srcTime = engine.audioTime(forArrangementTime: targetTime)
+                        let curKey = engine.currentSong.effectiveKey(atSourceTime: srcTime).trimmingCharacters(in: .whitespacesAndNewlines)
+                        let isMin = curKey.lowercased().hasSuffix("m") && curKey.count >= 2
+                        let root = isMin ? String(curKey.dropLast()) : curKey
+                        selectedKeyRoot = MusicalKeyHelper.chromaticKeys.first(where: { $0.caseInsensitiveCompare(root) == .orderedSame })
+                            ?? MusicalKeyHelper.chromaticSharpKeys.first(where: { $0.caseInsensitiveCompare(root) == .orderedSame })
+                            ?? "C"
+                        selectedKeyIsMinor = isMin
+                        keyChangePitchShiftAudio = false
+                        isChoosingKeyChange = true
+                    }) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "music.note")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(Color(red: 0.72, green: 0.50, blue: 1.0))
+                                .frame(width: 22)
+                            Text("Change Key...")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(Color(red: 0.72, green: 0.50, blue: 1.0))
                                 .lineLimit(1)
                             Spacer()
                             Image(systemName: "chevron.right")
@@ -444,6 +486,135 @@ public struct AddSongSectionPopoverView: View {
                     .cornerRadius(6)
             }
             .buttonStyle(.plain)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+
+    private var keyChangePickerView: some View {
+        let keys = MusicalKeyHelper.chromaticKeys
+        let resolvedKey = selectedKeyIsMinor ? "\(selectedKeyRoot)m" : selectedKeyRoot
+        let accent = Color(red: 0.72, green: 0.50, blue: 1.0)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Button(action: { isChoosingKeyChange = false }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left")
+                        Text("Back")
+                    }
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(Color(red: 0.25, green: 0.65, blue: 1.0))
+                }
+                .buttonStyle(.plain)
+                Spacer()
+                Text("Key Change")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundColor(.white)
+                Spacer()
+                Text("Back")
+                    .font(.system(size: 12))
+                    .opacity(0)
+            }
+
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 5), count: 4), spacing: 5) {
+                ForEach(keys, id: \.self) { k in
+                    let isSelected = selectedKeyRoot == k
+                    Button(action: { selectedKeyRoot = k }) {
+                        Text(k)
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(isSelected ? .black : .white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                            .background(isSelected ? accent : Color(white: 0.18))
+                            .cornerRadius(5)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            HStack(spacing: 6) {
+                ForEach([false, true], id: \.self) { isMinorOpt in
+                    let isSelected = selectedKeyIsMinor == isMinorOpt
+                    Button(action: { selectedKeyIsMinor = isMinorOpt }) {
+                        Text(isMinorOpt ? "Minor" : "Major")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(isSelected ? .black : Color(white: 0.85))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 5)
+                            .background(isSelected ? accent : Color(white: 0.18))
+                            .cornerRadius(5)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Toggle(isOn: $keyChangePitchShiftAudio) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Pitch-Shift Audio Stems")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(.white)
+                    Text(keyChangePitchShiftAudio ? "Transposes stems from this bar onward" : "Pad & key display only (stems unchanged)")
+                        .font(.system(size: 9.5))
+                        .foregroundColor(Color(white: 0.58))
+                }
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+
+            Button(action: {
+                let targetTime = atTime ?? engine.playbackOffsetSeconds
+                engine.addKeyChange(
+                    atDisplayTime: targetTime,
+                    targetKey: resolvedKey,
+                    pitchShiftAudio: keyChangePitchShiftAudio
+                )
+                onClose()
+            }) {
+                Text("Apply Key: \(resolvedKey)")
+                    .font(.system(size: 12.5, weight: .bold))
+                    .foregroundColor(.black)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background(accent)
+                    .cornerRadius(6)
+            }
+            .buttonStyle(.plain)
+
+            if !engine.currentSong.keyChanges.isEmpty {
+                Divider().background(Color(white: 0.20))
+                Text("Existing Key Changes")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(Color(white: 0.55))
+                VStack(spacing: 4) {
+                    ForEach(engine.currentSong.keyChanges) { kc in
+                        HStack(spacing: 6) {
+                            Text(kc.targetKey)
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundColor(.white)
+                            Text(kc.pitchShiftAudio ? "Audio+Pad" : "Pad Only")
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundColor(accent)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(accent.opacity(0.16))
+                                .cornerRadius(3)
+                            Spacer()
+                            Button(action: {
+                                engine.removeKeyChange(id: kc.id)
+                            }) {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 10))
+                                    .foregroundColor(Color(white: 0.60))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color(white: 0.14))
+                        .cornerRadius(4)
+                    }
+                }
+            }
         }
         .padding(14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)

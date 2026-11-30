@@ -11,12 +11,13 @@ import os
 @MainActor
 extension MultitrackAudioEngine {
     func cachedTransformedBuffers(for song: Song) -> [UUID: AVAudioPCMBuffer]? {
-        let needsTransform = song.transposeSemitones != 0 || song.isTempoShifted
+        let needsTransform = song.needsAudioTransform
         guard needsTransform,
               let entry = songTransposedBuffersCache[song.id],
               entry.semitones == song.transposeSemitones,
               entry.preserveVocalFormants == song.preserveVocalFormants,
               entry.bpmHundredths == PlaybackFileManager.cacheBPMHundredths(song.bpm),
+              entry.keyChangeSignature == song.pitchKeyChangeSignature,
               !entry.buffers.isEmpty,
               entry.buffers.values.allSatisfy({ $0.frameLength > 100 }) else {
             return nil
@@ -255,16 +256,19 @@ extension MultitrackAudioEngine {
         var loadedItems: [(StemTrack, AVAudioPCMBuffer)] = []
         
         // Check if we have cached stems (or evicted metadata stubs) in memory for this song
+        var needsAsyncSampleRateResample = false
         let loadedFromCache = (songBuffersCache[song.id]?.isEmpty == false)
         if let cached = songBuffersCache[song.id], !cached.isEmpty {
             loadedItems.reserveCapacity(cached.count)
             for (track, buf) in cached {
-                let needsNormalize = buf.frameLength > 1 &&
-                    (buf.format.sampleRate != canonicalFormat.sampleRate || buf.format.channelCount != canonicalFormat.channelCount)
-                let finalBuffer = needsNormalize
-                    ? normalizeBufferToCanonical(buffer: buf, targetFormat: canonicalFormat)
-                    : buf
-                loadedItems.append((track, finalBuffer))
+                if buf.frameLength > 100 && abs(buf.format.sampleRate - canonicalFormat.sampleRate) >= 1.0 {
+                    needsAsyncSampleRateResample = true
+                    loadedItems.append((track, buf))
+                } else if buf.frameLength > 1 && buf.format.channelCount != canonicalFormat.channelCount {
+                    loadedItems.append((track, normalizeBufferToCanonical(buffer: buf, targetFormat: canonicalFormat)))
+                } else {
+                    loadedItems.append((track, buf))
+                }
             }
         } else if let backed = songTrackMetadataBackup[song.id], !backed.isEmpty,
                   let stub = makeSilentStub(format: canonicalFormat) {
@@ -488,7 +492,7 @@ extension MultitrackAudioEngine {
                 applyGuideBuffer()
             }
             preGenerateRemainingSetlistClickAndGuide()
-            if (song.transposeSemitones != 0 || song.isTempoShifted) && !needsAsyncHydration {
+            if song.needsAudioTransform && !needsAsyncHydration {
                 if cachedTransposed == nil {
                     if transposeTasksBySong[song.id] != nil {
                         // Already transposing this song in the background — do not cancel or restart it
@@ -512,6 +516,13 @@ extension MultitrackAudioEngine {
         }
         if needsAsyncHydration {
             startAsyncHydrationForActiveSong(song, generation: activeGeneration)
+        }
+        if needsAsyncSampleRateResample {
+            renormalizeLoadedBuffersForNewCanonicalFormat(
+                targetFormat: canonicalFormat,
+                resumePlaybackAt: nil,
+                completionBanner: nil
+            )
         }
         scheduleSlidingWindowRebalance()
     }
@@ -667,6 +678,8 @@ extension MultitrackAudioEngine {
         let tempoScale = targetBPM / max(20.0, origBPM)
         let isTempoShifted = abs(targetBPM - origBPM) > 0.005
         let bpmHundredths = PlaybackFileManager.cacheBPMHundredths(targetBPM)
+        let keyChangeSig = song.pitchKeyChangeSignature
+        let hasPitchKeyChanges = song.hasPitchShiftedKeyChanges
         
         song.transposeSemitones = clampedSemitones
         if clampedSemitones != 0 && (song.musicalKey.isEmpty || song.musicalKey == "—") {
@@ -703,8 +716,8 @@ extension MultitrackAudioEngine {
         }
         markSessionChanged()
         
-        // Fast path 1: Original key AND original tempo -> immediately revert to pristine stems
-        if clampedSemitones == 0 && !isTempoShifted {
+        // Fast path 1: Original key AND original tempo AND no pitch-shifted key changes -> immediately revert to pristine stems
+        if !song.needsAudioTransform {
             cancelTransposeTask(for: targetSongId)
             transposeGeneration &+= 1
             songTransposedBuffersCache.removeValue(forKey: targetSongId)
@@ -728,12 +741,13 @@ extension MultitrackAudioEngine {
             return
         }
         
-        // Fast path 2: Already cached in RAM at this exact transposition, formant & tempo setting!
+        // Fast path 2: Already cached in RAM at this exact transposition, formant, tempo & key-change setting!
         if !forceRerender,
            let cached = songTransposedBuffersCache[targetSongId],
            cached.semitones == clampedSemitones,
            cached.preserveVocalFormants == newPreserveFormants,
-           cached.bpmHundredths == bpmHundredths {
+           cached.bpmHundredths == bpmHundredths,
+           cached.keyChangeSignature == keyChangeSig {
             cancelTransposeTask(for: targetSongId)
             transposeGeneration &+= 1
             applyTransformedBuffers(cached.buffers, forSongId: targetSongId, atIndex: idx, bpmChanged: bpmChanged)
@@ -753,12 +767,13 @@ extension MultitrackAudioEngine {
                preserveVocalFormants: newPreserveFormants,
                bpm: targetBPM,
                originalBPM: origBPM,
+               keyChangeSignature: keyChangeSig,
                trackIds: targetTrackIds,
                canonicalFormat: getCanonicalProcessingFormat()
            ) {
             cancelTransposeTask(for: targetSongId)
             transposeGeneration &+= 1
-            songTransposedBuffersCache[targetSongId] = (clampedSemitones, newPreserveFormants, bpmHundredths, diskShifted)
+            songTransposedBuffersCache[targetSongId] = (clampedSemitones, newPreserveFormants, bpmHundredths, keyChangeSig, diskShifted)
             applyTransformedBuffers(diskShifted, forSongId: targetSongId, atIndex: idx, bpmChanged: bpmChanged)
             return
         }
@@ -829,7 +844,8 @@ extension MultitrackAudioEngine {
         objectWillChange.send()
         
         let sendableSnapshot = snapshot.map { ($0.0, $0.1, $0.2, SendablePCMBufferRef($0.3), $0.4) }
-        let task = Task.detached(priority: .userInitiated) { [weak self, sendableSnapshot, canonicalFormat, targetSongId, clampedSemitones, newPreserveFormants, targetBPM, origBPM, tempoScale, bpmHundredths, activeGeneration, taskToken, idx, forceRerender] in
+        let songSnapshotForSegments = song
+        let task = Task.detached(priority: .userInitiated) { [weak self, sendableSnapshot, songSnapshotForSegments, hasPitchKeyChanges, keyChangeSig, canonicalFormat, targetSongId, clampedSemitones, newPreserveFormants, targetBPM, origBPM, tempoScale, bpmHundredths, activeGeneration, taskToken, idx, forceRerender] in
             @Sendable func cleanupCancelledIfTokenMatches() async {
                 await MainActor.run { [weak self] in
                     guard let self = self,
@@ -857,15 +873,28 @@ extension MultitrackAudioEngine {
                     usedLossless = true
                 }
                 let trackSemitones = isClickOrGuide ? 0.0 : Double(clampedSemitones)
-                let compensate = !isClickOrGuide && newPreserveFormants && isVocal && clampedSemitones != 0
-                let shifted = try? AudioPitchRenderer.renderPitchShiftedBuffer(
-                    sourceBuffer: inputBuffer,
-                    semitones: trackSemitones,
-                    tonalityLimitHz: isVocal ? 10000.0 : 0.0,
-                    formantSemitones: 0.0,
-                    compensateFormants: compensate,
-                    tempoScale: tempoScale
-                )
+                let compensate = !isClickOrGuide && newPreserveFormants && isVocal
+                let shifted: AVAudioPCMBuffer?
+                if hasPitchKeyChanges && !isClickOrGuide {
+                    let dur = Double(inputBuffer.frameLength) / max(1.0, inputBuffer.format.sampleRate)
+                    let segs = songSnapshotForSegments.pitchShiftSemitoneSegments(totalSourceDuration: dur)
+                    shifted = try? AudioPitchRenderer.renderPiecewisePitchShiftedBuffer(
+                        sourceBuffer: inputBuffer,
+                        segments: segs,
+                        tonalityLimitHz: isVocal ? 10000.0 : 0.0,
+                        compensateFormants: compensate,
+                        tempoScale: tempoScale
+                    )
+                } else {
+                    shifted = try? AudioPitchRenderer.renderPitchShiftedBuffer(
+                        sourceBuffer: inputBuffer,
+                        semitones: trackSemitones,
+                        tonalityLimitHz: isVocal ? 10000.0 : 0.0,
+                        formantSemitones: 0.0,
+                        compensateFormants: compensate && clampedSemitones != 0,
+                        tempoScale: tempoScale
+                    )
+                }
                 return (trackId, shifted.map(SendablePCMBufferRef.init), usedLossless)
             }
             
@@ -927,7 +956,7 @@ extension MultitrackAudioEngine {
                       self.transposeTaskTokensBySong[targetSongId] == taskToken else { return }
                 self.lastTransposeSourceBySong[targetSongId] = finalSourceLabel
                 if isValidRenderedSet {
-                    self.songTransposedBuffersCache[targetSongId] = (clampedSemitones, newPreserveFormants, bpmHundredths, finalRendered)
+                    self.songTransposedBuffersCache[targetSongId] = (clampedSemitones, newPreserveFormants, bpmHundredths, keyChangeSig, finalRendered)
                 } else {
                     self.songTransposedBuffersCache.removeValue(forKey: targetSongId)
                 }
@@ -949,6 +978,7 @@ extension MultitrackAudioEngine {
                     preserveVocalFormants: newPreserveFormants,
                     bpm: targetBPM,
                     originalBPM: origBPM,
+                    keyChangeSignature: keyChangeSig,
                     buffers: finalRendered,
                     overwrite: forceRerender
                 )
@@ -1446,7 +1476,7 @@ extension MultitrackAudioEngine {
         }
         markSessionChanged()
         let song = currentSetlist.songs[idx]
-        if triggerRender && (song.transposeSemitones != 0 || song.isTempoShifted) {
+        if triggerRender && song.needsAudioTransform {
             setKeyAndTempo(forSongIndex: idx)
         } else {
             objectWillChange.send()
@@ -1456,7 +1486,7 @@ extension MultitrackAudioEngine {
     public func preRenderTranspose(forSongIndex idx: Int) {
         guard idx >= 0 && idx < currentSetlist.songs.count else { return }
         let song = currentSetlist.songs[idx]
-        guard song.transposeSemitones != 0 || song.isTempoShifted else { return }
+        guard song.needsAudioTransform else { return }
         guard areSongStemsHydratedForTransform(atIndex: idx) else { return }
         setKeyAndTempo(forSongIndex: idx)
     }
@@ -1495,6 +1525,13 @@ extension MultitrackAudioEngine {
 
         slidingWindowRebalanceTask?.cancel()
         slidingWindowRebalanceTask = nil
+        activeSampleRateRenormalizationTask?.cancel()
+        activeSampleRateRenormalizationTask = nil
+        backgroundSampleRateRenormalizationTask?.cancel()
+        backgroundSampleRateRenormalizationTask = nil
+        sampleRateRenormalizationGeneration &+= 1
+        resamplingSongIds.removeAll()
+        pendingResumeSeekTimeAfterRenormalization = nil
         backgroundPrefetchTasksBySong.values.forEach { $0.cancel() }
         backgroundPrefetchTasksBySong.removeAll()
 
@@ -2677,11 +2714,12 @@ extension MultitrackAudioEngine {
         let hasCompleteValidTransposed = !requiredTransformIds.isEmpty && requiredTransformIds.allSatisfy { tid in
             (decodedTransposed[tid]?.frameLength ?? 0) > 100
         }
-        if (song.transposeSemitones != 0 || song.isTempoShifted) && hasCompleteValidTransposed {
+        if song.needsAudioTransform && hasCompleteValidTransposed {
             songTransposedBuffersCache[songId] = (
                 song.transposeSemitones,
                 song.preserveVocalFormants,
                 PlaybackFileManager.cacheBPMHundredths(song.bpm),
+                song.pitchKeyChangeSignature,
                 decodedTransposed
             )
         }
@@ -2865,7 +2903,7 @@ extension MultitrackAudioEngine {
             syncMixState()
             updateMatrix(persistBusRouting: false)
             
-            if (currentSong.transposeSemitones != 0 || currentSong.isTempoShifted) &&
+            if currentSong.needsAudioTransform &&
                cachedTransformedBuffers(for: currentSong) == nil {
                 setKeyAndTempo(forSongIndex: songIdx)
             }
@@ -2887,7 +2925,7 @@ extension MultitrackAudioEngine {
             if isSongInProtectedRAMWindow(songId) && !song.excludesClickAndGuide && (song.clickSource == .generated || song.guideSource == .generated) {
                 preGenerateClickAndGuide(forSongId: songId)
             }
-            if (song.transposeSemitones != 0 || song.isTempoShifted) &&
+            if song.needsAudioTransform &&
                cachedTransformedBuffers(for: song) == nil {
                 preRenderTranspose(forSongIndex: songIdx)
             }

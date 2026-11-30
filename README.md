@@ -65,6 +65,7 @@ Use the built-in 4-step **Import from Playback...** wizard to read your local Mu
 - Drag MIDI, Directional, Automation, and SMPTE cues on the waveform with beat-grid snapping, or nudge them in `1/16`-note increments.
 - Copy MIDI cues from one section (`Chorus 1`) and choose **Paste & Auto-Adjust Velocity** to continue sequential cue numbering (`N+1, N+2...` per bus for ProPresenter lyric slides) or **Paste Original Velocities**.
 - Drop `2/4`, `3/4`, `5/4`, `6/8`, `7/8`, `9/8`, `12/8`, or custom time signature changes onto any bar in **Song Sections** without splitting audio. Click accents, beat grid lines, measure numbers, and live transport badges update automatically.
+- Add **Mid-Song Key Changes** on the timeline in **Song Sections** to track natural modulations (updating active key readouts and crossfading linked Ambient Pads automatically) or enable **Pitch-Shift Audio** to render piecewise Rubber Band R3 key changes combined with global song transposition.
 - Add stemless **Click & Pad** items directly to a setlist, or insert **Blank Click Sections** and **Section-Mirrored Click Sections** (stems muted, Click, Guide, and Pad active) mid-song in two clicks.
 - Drag section handles to trim bars, reorder or repeat sections in **Setlist / Song Map**, and save multiple named arrangements per song without modifying audio files.
 - On Overlap/Crossfade transitions, outgoing Click and Guide automatically mute on the overlap downbeat so two clicks and two voices never collide.

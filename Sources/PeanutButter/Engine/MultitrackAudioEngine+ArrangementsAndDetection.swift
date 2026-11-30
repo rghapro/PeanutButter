@@ -901,6 +901,56 @@ extension MultitrackAudioEngine {
         objectWillChange.send()
     }
 
+    // MARK: - Mid-Song Key Changes
+
+    public func addKeyChange(atDisplayTime displayTime: TimeInterval, targetKey: String, pitchShiftAudio: Bool = false) {
+        let snappedDisp = snapTimeToBeatGrid(displayTime)
+        let sourceTime = max(0.0, audioTime(forArrangementTime: snappedDisp))
+        let cleanKey = targetKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanKey.isEmpty else { return }
+
+        let prevSig = currentSong.pitchKeyChangeSignature
+        currentSong.keyChanges.removeAll { abs($0.audioTime - sourceTime) < 0.05 }
+        currentSong.keyChanges.append(
+            KeyChangeEvent(audioTime: sourceTime, targetKey: cleanKey, pitchShiftAudio: pitchShiftAudio)
+        )
+        currentSong.keyChanges.sort { $0.audioTime < $1.audioTime }
+        let pitchShiftChanged = (prevSig != currentSong.pitchKeyChangeSignature)
+        syncKeyChangesToSetlist(pitchShiftChanged: pitchShiftChanged)
+    }
+
+    public func updateKeyChange(id: UUID, targetKey: String, pitchShiftAudio: Bool) {
+        guard let idx = currentSong.keyChanges.firstIndex(where: { $0.id == id }) else { return }
+        let cleanKey = targetKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanKey.isEmpty else { return }
+
+        let prevSig = currentSong.pitchKeyChangeSignature
+        currentSong.keyChanges[idx].targetKey = cleanKey
+        currentSong.keyChanges[idx].pitchShiftAudio = pitchShiftAudio
+        let pitchShiftChanged = (prevSig != currentSong.pitchKeyChangeSignature)
+        syncKeyChangesToSetlist(pitchShiftChanged: pitchShiftChanged)
+    }
+
+    public func removeKeyChange(id: UUID) {
+        let prevSig = currentSong.pitchKeyChangeSignature
+        currentSong.keyChanges.removeAll { $0.id == id }
+        let pitchShiftChanged = (prevSig != currentSong.pitchKeyChangeSignature)
+        syncKeyChangesToSetlist(pitchShiftChanged: pitchShiftChanged)
+    }
+
+    func syncKeyChangesToSetlist(pitchShiftChanged: Bool) {
+        if currentSongIndex >= 0 && currentSongIndex < currentSetlist.songs.count {
+            currentSetlist.songs[currentSongIndex].keyChanges = currentSong.keyChanges
+        }
+        syncActivePadToCurrentSongIfNeeded()
+        if pitchShiftChanged {
+            setKeyAndTempo(forSongIndex: currentSongIndex, forceRerender: true)
+        } else {
+            markSessionChanged()
+        }
+        objectWillChange.send()
+    }
+
     // MARK: - Mid-Song Tempo Changes & DAW Curve Automation (Phase 5.7)
 
     public func openTempoCurveEditor() {

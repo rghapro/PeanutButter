@@ -720,7 +720,7 @@ public final class MultitrackAudioEngine: ObservableObject {
     var songTrackMetadataBackup: [UUID: [StemTrack]] = [:]
     var songWaveformCache: [UUID: (peaks: [Float], image: NSImage?)] = [:]
     // Transformed audio buffers cache for transposed / tempo-shifted songs in the setlist
-    var songTransposedBuffersCache: [UUID: (semitones: Int, preserveVocalFormants: Bool, bpmHundredths: Int, buffers: [UUID: AVAudioPCMBuffer])] = [:]
+    var songTransposedBuffersCache: [UUID: (semitones: Int, preserveVocalFormants: Bool, bpmHundredths: Int, keyChangeSignature: String, buffers: [UUID: AVAudioPCMBuffer])] = [:]
     @Published public internal(set) var hydratingSongIds: Set<UUID> = []
     @Published public internal(set) var pendingPlayAfterHydration: Bool = false
     var pendingPlaySectionAfterHydration: SongSection? = nil
@@ -730,6 +730,13 @@ public final class MultitrackAudioEngine: ObservableObject {
     var activeSongHydrationTask: Task<Void, Never>? = nil
     var backgroundPrefetchTasksBySong: [UUID: Task<Void, Never>] = [:]
     var slidingWindowRebalanceTask: Task<Void, Never>? = nil
+    @Published public internal(set) var resamplingSongIds: Set<UUID> = []
+    public var isResamplingAudio: Bool { !resamplingSongIds.isEmpty }
+    public var isCurrentSongResampling: Bool { resamplingSongIds.contains(currentSong.id) }
+    var sampleRateRenormalizationGeneration: UInt64 = 0
+    var activeSampleRateRenormalizationTask: Task<Void, Never>? = nil
+    var backgroundSampleRateRenormalizationTask: Task<Void, Never>? = nil
+    var pendingResumeSeekTimeAfterRenormalization: TimeInterval? = nil
     var memoryWindowPolicyOverride: MemoryWindowPolicy? = nil
     var lastSavedBusRoutingKey: String? = nil
     var lastSavedBusRoutingData: Data? = nil

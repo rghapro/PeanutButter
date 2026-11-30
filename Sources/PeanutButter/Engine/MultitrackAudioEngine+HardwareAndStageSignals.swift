@@ -537,7 +537,8 @@ extension MultitrackAudioEngine {
     func evictSongFromMemory(
         _ songId: UUID,
         allowWaveformEviction: Bool = false,
-        forceDropTransposedWithoutDiskCache: Bool = false
+        forceDropTransposedWithoutDiskCache: Bool = false,
+        stubFormat: AVAudioFormat? = nil
     ) -> Bool {
         guard songId != currentSong.id else { return false }
         if downloadingSongProgress[songId] != nil ||
@@ -562,6 +563,7 @@ extension MultitrackAudioEngine {
                     preserveVocalFormants: song.preserveVocalFormants,
                     bpm: song.bpm,
                     originalBPM: song.originalBPM,
+                    keyChangeSignature: song.pitchKeyChangeSignature,
                     trackIds: targetTrackIds
                 )
             } else {
@@ -582,7 +584,7 @@ extension MultitrackAudioEngine {
                 }
                 return Self.hasLocalBackingAudioFile(for: track)
             }
-            if allHaveLocalFiles, let stub = makeSilentStub(format: getCanonicalProcessingFormat()) {
+            if allHaveLocalFiles, let stub = makeSilentStub(format: stubFormat ?? getCanonicalProcessingFormat()) {
                 recordTrackMetadataBackup(for: songId, tracks: existing.map { $0.track })
                 var stubbed: [(track: StemTrack, buffer: AVAudioPCMBuffer)] = []
                 stubbed.reserveCapacity(existing.count)
@@ -883,9 +885,11 @@ extension MultitrackAudioEngine {
         validateBusOutputRouting(maxChannels: dev.outputChannelCount)
     }
     
-    public func showAudioDeviceBanner(_ message: String) {
+    public func showAudioDeviceBanner(_ message: String, autoDismiss: Bool = true) {
         audioDeviceBannerDismissTask?.cancel()
+        audioDeviceBannerDismissTask = nil
         audioDeviceBannerMessage = message
+        guard autoDismiss else { return }
         audioDeviceBannerDismissTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 4_000_000_000)
             guard !Task.isCancelled else { return }
@@ -951,8 +955,13 @@ extension MultitrackAudioEngine {
         validateBusOutputRouting(maxChannels: device.outputChannelCount)
         loadStageSignalPreset(for: device)
         setupSingleClockSourceNode()
-        if previousSampleRate > 0 && abs(lastConfiguredSampleRate - previousSampleRate) >= 1.0 {
-            renormalizeLoadedBuffersForNewCanonicalFormat()
+        let sampleRateChanged = previousSampleRate > 0 && abs(lastConfiguredSampleRate - previousSampleRate) >= 1.0
+        if sampleRateChanged || !resamplingSongIds.isEmpty {
+            renormalizeLoadedBuffersForNewCanonicalFormat(
+                targetFormat: getCanonicalProcessingFormat(),
+                resumePlaybackAt: nil,
+                completionBanner: showBanner ? "Switched to \(device.name) (\(device.outputChannelCount) Outputs)" : nil
+            )
         }
         
         do {
@@ -966,7 +975,7 @@ extension MultitrackAudioEngine {
         updateMatrix(persistBusRouting: false)
         syncMixState()
         objectWillChange.send()
-        if showBanner {
+        if showBanner && !isCurrentSongResampling {
             showAudioDeviceBanner("Switched to \(device.name) (\(device.outputChannelCount) Outputs)")
         }
     }
@@ -1015,8 +1024,12 @@ extension MultitrackAudioEngine {
         setupSingleClockSourceNode()
 
         let sampleRateChanged = previousSampleRate > 0 && abs(lastConfiguredSampleRate - previousSampleRate) >= 1.0
-        if sampleRateChanged {
-            renormalizeLoadedBuffersForNewCanonicalFormat()
+        if sampleRateChanged || !resamplingSongIds.isEmpty {
+            renormalizeLoadedBuffersForNewCanonicalFormat(
+                targetFormat: getCanonicalProcessingFormat(),
+                resumePlaybackAt: wasPlaying ? savedTime : nil,
+                completionBanner: sampleRateChanged ? "Audio interface reconfigured (\(Int(round(lastConfiguredSampleRate))) Hz)" : nil
+            )
         }
 
         do {
@@ -1032,76 +1045,595 @@ extension MultitrackAudioEngine {
         updateMatrix(persistBusRouting: false)
         syncMixState()
 
-        if wasPlaying && isEngineRunning {
+        if wasPlaying && isEngineRunning && !isCurrentSongResampling {
             seek(to: savedTime)
             play()
         }
-        if sampleRateChanged {
-            showAudioDeviceBanner("Audio interface reconfigured (\(Int(lastConfiguredSampleRate)) Hz)")
+        if sampleRateChanged && !isCurrentSongResampling {
+            showAudioDeviceBanner("Audio interface reconfigured (\(Int(round(lastConfiguredSampleRate))) Hz)")
         }
     }
 
-    func renormalizeLoadedBuffersForNewCanonicalFormat() {
-        let canonicalFormat = getCanonicalProcessingFormat()
-        let targetSR = canonicalFormat.sampleRate
-        let stub = makeSilentStub(format: canonicalFormat)
+    private struct BufferResampleItem: Sendable {
+        let key: UInt
+        let bufferRef: SendablePCMBufferRef
+    }
 
-        for (trackId, buf) in pristineMasterBuffers where abs(buf.format.sampleRate - targetSR) >= 1.0 {
-            pristineMasterBuffers[trackId] = normalizeBufferToCanonical(buffer: buf, targetFormat: canonicalFormat)
-        }
-        for (songId, buf) in uploadedClickBuffers where buf.frameLength > 100 && abs(buf.format.sampleRate - targetSR) >= 1.0 {
-            uploadedClickBuffers[songId] = normalizeBufferToCanonical(buffer: buf, targetFormat: canonicalFormat)
-        }
-        for (songId, buf) in uploadedGuideBuffers where buf.frameLength > 100 && abs(buf.format.sampleRate - targetSR) >= 1.0 {
-            uploadedGuideBuffers[songId] = normalizeBufferToCanonical(buffer: buf, targetFormat: canonicalFormat)
-        }
+    private struct ActiveTransformDiskLookup: Sendable {
+        let songId: UUID
+        let semitones: Int
+        let preserveVocalFormants: Bool
+        let bpm: Double
+        let originalBPM: Double
+        let keyChangeSignature: String
+        let trackIds: [UUID]
+    }
+
+    func renormalizeLoadedBuffersForNewCanonicalFormat(
+        targetFormat: AVAudioFormat? = nil,
+        resumePlaybackAt: TimeInterval? = nil,
+        completionBanner: String? = nil,
+        forceShowResamplingBanner: Bool = true
+    ) {
+        activeSampleRateRenormalizationTask?.cancel()
+        activeSampleRateRenormalizationTask = nil
+        backgroundSampleRateRenormalizationTask?.cancel()
+        backgroundSampleRateRenormalizationTask = nil
+        sampleRateRenormalizationGeneration &+= 1
+        let generation = sampleRateRenormalizationGeneration
+        resamplingSongIds.removeAll()
+
+        slidingWindowRebalanceTask?.cancel()
+        slidingWindowRebalanceTask = nil
+        backgroundPrefetchTasksBySong.values.forEach { $0.cancel() }
+        backgroundPrefetchTasksBySong.removeAll()
+
+        transposeTasksBySong.values.forEach { $0.cancel() }
+        transposeTasksBySong.removeAll()
+        transposeTaskTokensBySong.removeAll()
+        transposeProgressBySong.removeAll()
+        transposeGeneration &+= 1
+        isTransposing = false
+        transposingSongId = nil
+        transposeProgress = 0.0
+
+        let shouldRestartActiveHydration = (activeSongHydrationTask != nil)
+        activeSongHydrationTask?.cancel()
+        activeSongHydrationTask = nil
+        hydratingSongIds.removeAll()
 
         generatedClickBuffers.removeAll()
         generatedGuideBuffers.removeAll()
         generatedGuideLoopStates.removeAll()
         songTransposedBuffersCache.removeAll()
 
-        for (songId, entries) in songBuffersCache {
-            var updated: [(track: StemTrack, buffer: AVAudioPCMBuffer)] = []
-            updated.reserveCapacity(entries.count)
-            for (trk, buf) in entries {
-                if buf.frameLength <= 100, let stub {
-                    updated.append((trk, stub))
-                } else if abs(buf.format.sampleRate - targetSR) >= 1.0 {
-                    updated.append((trk, normalizeBufferToCanonical(buffer: buf, targetFormat: canonicalFormat)))
-                } else {
-                    updated.append((trk, buf))
+        let canonicalFormat = targetFormat ?? getCanonicalProcessingFormat()
+        let targetSR = canonicalFormat.sampleRate
+        let stub = makeSilentStub(format: canonicalFormat)
+        let activeSongId = currentSong.id
+
+        // 1. Handle non-active cached songs: evict disk-backed songs immediately, defer unsaved in-memory songs
+        var deferredInMemorySongIds: [UUID] = []
+        let nonActiveSongIds = Array(songBuffersCache.keys).filter { $0 != activeSongId }
+        for songId in nonActiveSongIds {
+            let evicted = evictSongFromMemory(
+                songId,
+                allowWaveformEviction: false,
+                forceDropTransposedWithoutDiskCache: true,
+                stubFormat: canonicalFormat
+            )
+            if !evicted {
+                if let existing = songBuffersCache[songId] {
+                    if let stub {
+                        var updated: [(track: StemTrack, buffer: AVAudioPCMBuffer)] = []
+                        updated.reserveCapacity(existing.count)
+                        for (trk, buf) in existing {
+                            if buf.frameLength <= 100 {
+                                updated.append((trk, stub))
+                            } else {
+                                updated.append((trk, buf))
+                            }
+                        }
+                        songBuffersCache[songId] = updated
+                    }
+                    let hasMismatchedStem = existing.contains {
+                        $0.buffer.frameLength > 100 && abs($0.buffer.format.sampleRate - targetSR) >= 1.0
+                    }
+                    let hasMismatchedClick = (uploadedClickBuffers[songId].map {
+                        $0.frameLength > 100 && abs($0.format.sampleRate - targetSR) >= 1.0
+                    } ?? false)
+                    let hasMismatchedGuide = (uploadedGuideBuffers[songId].map {
+                        $0.frameLength > 100 && abs($0.format.sampleRate - targetSR) >= 1.0
+                    } ?? false)
+                    if hasMismatchedStem || hasMismatchedClick || hasMismatchedGuide {
+                        deferredInMemorySongIds.append(songId)
+                    }
                 }
             }
-            songBuffersCache[songId] = updated
         }
 
+        // 2. Collect deduplicated active-song buffers to resample off-main
+        var seenKeys: Set<UInt> = []
+        var workItems: [BufferResampleItem] = []
+
+        func enqueueIfNeeded(_ buf: AVAudioPCMBuffer) -> UInt? {
+            guard buf.frameLength > 100 && abs(buf.format.sampleRate - targetSR) >= 1.0 else {
+                return nil
+            }
+            let key = UInt(bitPattern: ObjectIdentifier(buf))
+            if seenKeys.insert(key).inserted {
+                workItems.append(BufferResampleItem(key: key, bufferRef: SendablePCMBufferRef(buf)))
+            }
+            return key
+        }
+
+        var pristineKeyByTrackId: [UUID: UInt] = [:]
+        for (trackId, buf) in pristineMasterBuffers {
+            if let key = enqueueIfNeeded(buf) {
+                pristineKeyByTrackId[trackId] = key
+            }
+        }
+
+        var channelOnlyKeyByTrackId: [UUID: UInt] = [:]
         for (trackId, ch) in channels {
-            if let pristine = pristineMasterBuffers[trackId] {
-                ch.buffer = pristine
-            } else if let buf = ch.buffer, buf.frameLength > 100, abs(buf.format.sampleRate - targetSR) >= 1.0 {
-                ch.buffer = normalizeBufferToCanonical(buffer: buf, targetFormat: canonicalFormat)
-            } else if let buf = ch.buffer, buf.frameLength <= 100, let stub {
-                ch.buffer = stub
+            if pristineMasterBuffers[trackId] != nil {
+                continue
+            }
+            if let buf = ch.buffer {
+                if buf.frameLength <= 100, let stub {
+                    ch.buffer = stub
+                } else if let key = enqueueIfNeeded(buf) {
+                    channelOnlyKeyByTrackId[trackId] = key
+                }
             }
         }
 
-        if !currentSong.excludesClickAndGuide {
-            if currentSong.clickSource == .generated {
-                regenerateClickTrack()
-            } else {
-                applyClickBuffer()
+        var activeCacheKeyByTrackId: [UUID: UInt] = [:]
+        if let activeCached = songBuffersCache[activeSongId] {
+            var updatedStubs: [(track: StemTrack, buffer: AVAudioPCMBuffer)] = []
+            updatedStubs.reserveCapacity(activeCached.count)
+            for (trk, buf) in activeCached {
+                if buf.frameLength <= 100, let stub {
+                    updatedStubs.append((trk, stub))
+                } else {
+                    if pristineMasterBuffers[trk.id] == nil, let key = enqueueIfNeeded(buf) {
+                        activeCacheKeyByTrackId[trk.id] = key
+                    }
+                    updatedStubs.append((trk, buf))
+                }
             }
-            if currentSong.guideSource == .generated {
-                regenerateGuideTrack()
-            } else {
-                applyGuideBuffer()
+            songBuffersCache[activeSongId] = updatedStubs
+        }
+
+        var uploadedClickKey: UInt? = nil
+        if let clickBuf = uploadedClickBuffers[activeSongId] {
+            uploadedClickKey = enqueueIfNeeded(clickBuf)
+        }
+
+        var uploadedGuideKey: UInt? = nil
+        if let guideBuf = uploadedGuideBuffers[activeSongId] {
+            uploadedGuideKey = enqueueIfNeeded(guideBuf)
+        }
+
+        let transformLookup: ActiveTransformDiskLookup? = {
+            guard currentSong.needsAudioTransform else { return nil }
+            let isTempoShifted = currentSong.isTempoShifted
+            let targetTrackIds = tracks
+                .filter { shouldRenderTransformedTrack($0, for: currentSong, tempoShifted: isTempoShifted) }
+                .map { $0.id }
+            guard !targetTrackIds.isEmpty else { return nil }
+            return ActiveTransformDiskLookup(
+                songId: activeSongId,
+                semitones: currentSong.transposeSemitones,
+                preserveVocalFormants: currentSong.preserveVocalFormants,
+                bpm: currentSong.bpm,
+                originalBPM: currentSong.originalBPM > 0 ? currentSong.originalBPM : currentSong.bpm,
+                keyChangeSignature: currentSong.pitchKeyChangeSignature,
+                trackIds: targetTrackIds
+            )
+        }()
+
+        // Fast path: active song already matches the target sample rate
+        if workItems.isEmpty {
+            for (trackId, ch) in channels {
+                if let pristine = pristineMasterBuffers[trackId] {
+                    ch.buffer = pristine
+                }
+            }
+            if !currentSong.excludesClickAndGuide {
+                if currentSong.clickSource == .generated {
+                    regenerateClickTrack()
+                } else {
+                    applyClickBuffer()
+                }
+                if currentSong.guideSource == .generated {
+                    regenerateGuideTrack()
+                } else {
+                    applyGuideBuffer()
+                }
+            }
+            if currentSong.needsAudioTransform {
+                preRenderTranspose(forSongIndex: currentSongIndex)
+            }
+            updateSMPTEState(persistDevicePreset: false)
+            if shouldRestartActiveHydration {
+                startAsyncHydrationForActiveSong(currentSong, generation: songSwitchGeneration)
+            }
+            scheduleSlidingWindowRebalance()
+
+            if !deferredInMemorySongIds.isEmpty {
+                resamplingSongIds.formUnion(deferredInMemorySongIds)
+                startBackgroundInMemorySongRenormalization(
+                    songIds: deferredInMemorySongIds,
+                    targetSR: targetSR,
+                    generation: generation
+                )
+            }
+            return
+        }
+
+        // Async active-song path
+        resamplingSongIds.insert(activeSongId)
+        resamplingSongIds.formUnion(deferredInMemorySongIds)
+
+        if let resumeTime = resumePlaybackAt {
+            pendingPlayAfterHydration = true
+            pendingPlaySectionAfterHydration = nil
+            pendingPlaySkipAnnouncement = true
+            pendingResumeSeekTimeAfterRenormalization = resumeTime
+        }
+        if forceShowResamplingBanner {
+            showAudioDeviceBanner("Resampling audio for \(Int(round(targetSR))) Hz...", autoDismiss: false)
+        }
+        objectWillChange.send()
+
+        activeSampleRateRenormalizationTask = Task.detached(priority: .userInitiated) { [weak self, workItems, targetSR, generation, activeSongId, pristineKeyByTrackId, channelOnlyKeyByTrackId, activeCacheKeyByTrackId, uploadedClickKey, uploadedGuideKey, transformLookup, completionBanner, shouldRestartActiveHydration, deferredInMemorySongIds] in
+            guard let dstFormat = AVAudioFormat(standardFormatWithSampleRate: targetSR, channels: 2) else { return }
+
+            let maxConcurrency = max(2, min(6, ProcessInfo.processInfo.activeProcessorCount))
+            var convertedPairs: [(UInt, SendablePCMBufferRef)] = []
+            convertedPairs.reserveCapacity(workItems.count)
+
+            await withTaskGroup(of: (UInt, SendablePCMBufferRef)?.self) { group in
+                var nextIndex = 0
+                while nextIndex < min(maxConcurrency, workItems.count) {
+                    let item = workItems[nextIndex]
+                    nextIndex += 1
+                    group.addTask {
+                        if Task.isCancelled { return nil }
+                        let converted = PlaybackFileManager.normalizeBuffer(item.bufferRef.buffer, to: dstFormat)
+                        if Task.isCancelled { return nil }
+                        return (item.key, SendablePCMBufferRef(converted))
+                    }
+                }
+                while let pair = await group.next() {
+                    if let pair {
+                        convertedPairs.append(pair)
+                    }
+                    if !Task.isCancelled && nextIndex < workItems.count {
+                        let item = workItems[nextIndex]
+                        nextIndex += 1
+                        group.addTask {
+                            if Task.isCancelled { return nil }
+                            let converted = PlaybackFileManager.normalizeBuffer(item.bufferRef.buffer, to: dstFormat)
+                            if Task.isCancelled { return nil }
+                            return (item.key, SendablePCMBufferRef(converted))
+                        }
+                    }
+                }
+            }
+
+            if Task.isCancelled { return }
+
+            var diskTransposedRefs: [UUID: SendablePCMBufferRef]? = nil
+            if let lookup = transformLookup {
+                if let loaded = PlaybackFileManager.shared.loadTransposedBuffersFromDisk(
+                    songId: lookup.songId,
+                    semitones: lookup.semitones,
+                    preserveVocalFormants: lookup.preserveVocalFormants,
+                    bpm: lookup.bpm,
+                    originalBPM: lookup.originalBPM,
+                    keyChangeSignature: lookup.keyChangeSignature,
+                    trackIds: lookup.trackIds,
+                    canonicalFormat: dstFormat,
+                    isCancelled: { Task.isCancelled }
+                ) {
+                    var refs: [UUID: SendablePCMBufferRef] = [:]
+                    refs.reserveCapacity(loaded.count)
+                    for (tid, buf) in loaded {
+                        refs[tid] = SendablePCMBufferRef(buf)
+                    }
+                    diskTransposedRefs = refs
+                }
+            }
+
+            if Task.isCancelled { return }
+
+            await MainActor.run { [weak self] in
+                guard let self = self,
+                      self.sampleRateRenormalizationGeneration == generation,
+                      !Task.isCancelled else {
+                    return
+                }
+                self.activeSampleRateRenormalizationTask = nil
+                self.resamplingSongIds.remove(activeSongId)
+
+                let convertedByKey: [UInt: AVAudioPCMBuffer] = Dictionary(
+                    uniqueKeysWithValues: convertedPairs.map { ($0.0, $0.1.buffer) }
+                )
+
+                if let clickKey = uploadedClickKey, let convClick = convertedByKey[clickKey] {
+                    self.uploadedClickBuffers[activeSongId] = convClick
+                }
+                if let guideKey = uploadedGuideKey, let convGuide = convertedByKey[guideKey] {
+                    self.uploadedGuideBuffers[activeSongId] = convGuide
+                }
+
+                let liveStub = self.makeSilentStub(format: dstFormat)
+                if let existingCache = self.songBuffersCache[activeSongId] {
+                    var updatedCache: [(track: StemTrack, buffer: AVAudioPCMBuffer)] = []
+                    updatedCache.reserveCapacity(existingCache.count)
+                    for (trk, buf) in existingCache {
+                        if let key = pristineKeyByTrackId[trk.id] ?? activeCacheKeyByTrackId[trk.id],
+                           let conv = convertedByKey[key] {
+                            updatedCache.append((trk, conv))
+                        } else if buf.frameLength <= 100, let liveStub {
+                            updatedCache.append((trk, liveStub))
+                        } else {
+                            updatedCache.append((trk, buf))
+                        }
+                    }
+                    self.songBuffersCache[activeSongId] = updatedCache
+                }
+
+                if self.currentSong.id == activeSongId {
+                    for (trackId, key) in pristineKeyByTrackId {
+                        if let conv = convertedByKey[key] {
+                            self.pristineMasterBuffers[trackId] = conv
+                        }
+                    }
+
+                    if let lookup = transformLookup,
+                       let diskRefs = diskTransposedRefs,
+                       !diskRefs.isEmpty,
+                       self.currentSong.needsAudioTransform,
+                       self.currentSong.transposeSemitones == lookup.semitones,
+                       self.currentSong.preserveVocalFormants == lookup.preserveVocalFormants,
+                       PlaybackFileManager.cacheBPMHundredths(self.currentSong.bpm) == PlaybackFileManager.cacheBPMHundredths(lookup.bpm),
+                       self.currentSong.pitchKeyChangeSignature == lookup.keyChangeSignature {
+                        var unwrapped: [UUID: AVAudioPCMBuffer] = [:]
+                        unwrapped.reserveCapacity(diskRefs.count)
+                        for (tid, ref) in diskRefs {
+                            unwrapped[tid] = ref.buffer
+                        }
+                        self.songTransposedBuffersCache[activeSongId] = (
+                            lookup.semitones,
+                            lookup.preserveVocalFormants,
+                            PlaybackFileManager.cacheBPMHundredths(lookup.bpm),
+                            lookup.keyChangeSignature,
+                            unwrapped
+                        )
+                    }
+
+                    let cachedTransposed = self.cachedTransformedBuffers(for: self.currentSong)
+                    for (trackId, ch) in self.channels {
+                        if let shifted = cachedTransposed?[trackId] {
+                            ch.buffer = shifted
+                        } else if let pristine = self.pristineMasterBuffers[trackId] {
+                            ch.buffer = pristine
+                        } else if let key = channelOnlyKeyByTrackId[trackId], let conv = convertedByKey[key] {
+                            ch.buffer = conv
+                        } else if let buf = ch.buffer, buf.frameLength <= 100, let liveStub {
+                            ch.buffer = liveStub
+                        }
+                    }
+
+                    if !self.currentSong.excludesClickAndGuide {
+                        if self.currentSong.clickSource == .generated {
+                            self.regenerateClickTrack()
+                        } else {
+                            self.applyClickBuffer()
+                        }
+                        if self.currentSong.guideSource == .generated {
+                            self.regenerateGuideTrack()
+                        } else {
+                            self.applyGuideBuffer()
+                        }
+                    }
+
+                    if self.currentSong.needsAudioTransform &&
+                       self.cachedTransformedBuffers(for: self.currentSong) == nil &&
+                       self.transposeTasksBySong[activeSongId] == nil {
+                        self.preRenderTranspose(forSongIndex: self.currentSongIndex)
+                    }
+
+                    self.updateSMPTEState(persistDevicePreset: false)
+                    self.updateMatrix(persistBusRouting: false)
+                    self.syncMixState()
+                    self.objectWillChange.send()
+
+                    if let banner = completionBanner {
+                        self.showAudioDeviceBanner(banner, autoDismiss: true)
+                    } else if self.audioDeviceBannerMessage?.hasPrefix("Resampling audio") == true {
+                        self.audioDeviceBannerDismissTask?.cancel()
+                        self.audioDeviceBannerDismissTask = nil
+                        self.audioDeviceBannerMessage = nil
+                    }
+
+                    if self.pendingPlayAfterHydration &&
+                       self.isEngineRunning &&
+                       !self.isCurrentSongTransposing &&
+                       !self.isCurrentSongDownloading &&
+                       !self.isCurrentSongHydrating {
+                        let queuedSection = self.pendingPlaySectionAfterHydration
+                        let skipAnnounce = self.pendingPlaySkipAnnouncement
+                        let resumeTime = self.pendingResumeSeekTimeAfterRenormalization
+                        self.pendingPlayAfterHydration = false
+                        self.pendingPlaySectionAfterHydration = nil
+                        self.pendingPlaySkipAnnouncement = false
+                        self.pendingResumeSeekTimeAfterRenormalization = nil
+                        if let sec = queuedSection {
+                            self.playSection(sec)
+                        } else {
+                            if let t = resumeTime {
+                                self.seek(to: t)
+                            }
+                            self.play(skipSongAnnouncement: skipAnnounce)
+                        }
+                    }
+
+                    if shouldRestartActiveHydration {
+                        self.startAsyncHydrationForActiveSong(self.currentSong, generation: self.songSwitchGeneration)
+                    }
+                    self.scheduleSlidingWindowRebalance()
+                } else {
+                    if !self.isCurrentSongResampling && self.audioDeviceBannerMessage?.hasPrefix("Resampling audio") == true {
+                        self.audioDeviceBannerDismissTask?.cancel()
+                        self.audioDeviceBannerDismissTask = nil
+                        self.audioDeviceBannerMessage = nil
+                    }
+                }
+
+                if !deferredInMemorySongIds.isEmpty {
+                    self.startBackgroundInMemorySongRenormalization(
+                        songIds: deferredInMemorySongIds,
+                        targetSR: targetSR,
+                        generation: generation
+                    )
+                }
             }
         }
-        if currentSong.transposeSemitones != 0 || currentSong.isTempoShifted {
-            preRenderTranspose(forSongIndex: currentSongIndex)
+    }
+
+    private func startBackgroundInMemorySongRenormalization(
+        songIds: [UUID],
+        targetSR: Double,
+        generation: UInt64
+    ) {
+        backgroundSampleRateRenormalizationTask?.cancel()
+        backgroundSampleRateRenormalizationTask = Task.detached(priority: .utility) { [weak self, songIds, targetSR, generation] in
+            guard let dstFormat = AVAudioFormat(standardFormatWithSampleRate: targetSR, channels: 2) else { return }
+            let maxConcurrency = max(1, min(2, ProcessInfo.processInfo.activeProcessorCount / 2))
+
+            for songId in songIds {
+                if Task.isCancelled { return }
+
+                let snapshot: (
+                    items: [BufferResampleItem],
+                    stemKeys: [UUID: UInt],
+                    clickKey: UInt?,
+                    guideKey: UInt?
+                )? = await MainActor.run { [weak self] in
+                    guard let self = self,
+                          self.sampleRateRenormalizationGeneration == generation,
+                          !Task.isCancelled else {
+                        return nil
+                    }
+                    var seen: Set<UInt> = []
+                    var items: [BufferResampleItem] = []
+                    func enqueue(_ buf: AVAudioPCMBuffer) -> UInt? {
+                        guard buf.frameLength > 100 && abs(buf.format.sampleRate - targetSR) >= 1.0 else {
+                            return nil
+                        }
+                        let key = UInt(bitPattern: ObjectIdentifier(buf))
+                        if seen.insert(key).inserted {
+                            items.append(BufferResampleItem(key: key, bufferRef: SendablePCMBufferRef(buf)))
+                        }
+                        return key
+                    }
+
+                    var stemKeys: [UUID: UInt] = [:]
+                    if let cached = self.songBuffersCache[songId] {
+                        for (trk, buf) in cached {
+                            if let k = enqueue(buf) {
+                                stemKeys[trk.id] = k
+                            }
+                        }
+                    }
+                    let clickKey = self.uploadedClickBuffers[songId].flatMap { enqueue($0) }
+                    let guideKey = self.uploadedGuideBuffers[songId].flatMap { enqueue($0) }
+                    return (items, stemKeys, clickKey, guideKey)
+                }
+
+                guard let snapshot else { return }
+
+                var convertedPairs: [(UInt, SendablePCMBufferRef)] = []
+                if !snapshot.items.isEmpty {
+                    convertedPairs.reserveCapacity(snapshot.items.count)
+                    await withTaskGroup(of: (UInt, SendablePCMBufferRef)?.self) { group in
+                        var nextIndex = 0
+                        while nextIndex < min(maxConcurrency, snapshot.items.count) {
+                            let item = snapshot.items[nextIndex]
+                            nextIndex += 1
+                            group.addTask {
+                                if Task.isCancelled { return nil }
+                                let converted = PlaybackFileManager.normalizeBuffer(item.bufferRef.buffer, to: dstFormat)
+                                if Task.isCancelled { return nil }
+                                return (item.key, SendablePCMBufferRef(converted))
+                            }
+                        }
+                        while let pair = await group.next() {
+                            if let pair {
+                                convertedPairs.append(pair)
+                            }
+                            if !Task.isCancelled && nextIndex < snapshot.items.count {
+                                let item = snapshot.items[nextIndex]
+                                nextIndex += 1
+                                group.addTask {
+                                    if Task.isCancelled { return nil }
+                                    let converted = PlaybackFileManager.normalizeBuffer(item.bufferRef.buffer, to: dstFormat)
+                                    if Task.isCancelled { return nil }
+                                    return (item.key, SendablePCMBufferRef(converted))
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if Task.isCancelled { return }
+
+                await MainActor.run { [weak self] in
+                    guard let self = self,
+                          self.sampleRateRenormalizationGeneration == generation,
+                          !Task.isCancelled else {
+                        return
+                    }
+                    let convertedByKey: [UInt: AVAudioPCMBuffer] = Dictionary(
+                        uniqueKeysWithValues: convertedPairs.map { ($0.0, $0.1.buffer) }
+                    )
+                    if let clickKey = snapshot.clickKey, let convClick = convertedByKey[clickKey] {
+                        self.uploadedClickBuffers[songId] = convClick
+                    }
+                    if let guideKey = snapshot.guideKey, let convGuide = convertedByKey[guideKey] {
+                        self.uploadedGuideBuffers[songId] = convGuide
+                    }
+                    if let existing = self.songBuffersCache[songId] {
+                        var updated: [(track: StemTrack, buffer: AVAudioPCMBuffer)] = []
+                        updated.reserveCapacity(existing.count)
+                        for (trk, buf) in existing {
+                            if let key = snapshot.stemKeys[trk.id], let conv = convertedByKey[key] {
+                                updated.append((trk, conv))
+                            } else {
+                                updated.append((trk, buf))
+                            }
+                        }
+                        self.songBuffersCache[songId] = updated
+                    }
+                    self.resamplingSongIds.remove(songId)
+
+                    let nextIdx = self.currentSongIndex + 1
+                    if nextIdx >= 0 && nextIdx < self.currentSetlist.songs.count &&
+                       self.currentSetlist.songs[nextIdx].id == songId {
+                        self.syncMixState()
+                    }
+                }
+            }
+
+            await MainActor.run { [weak self] in
+                guard let self = self, self.sampleRateRenormalizationGeneration == generation else { return }
+                self.backgroundSampleRateRenormalizationTask = nil
+            }
         }
-        updateSMPTEState(persistDevicePreset: false)
     }
     
     public func validateBusOutputRouting(maxChannels: Int) {

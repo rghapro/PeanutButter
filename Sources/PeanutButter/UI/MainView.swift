@@ -834,9 +834,9 @@ public struct MainView: View {
                                     tri.closeSubpath()
                                     context.stroke(tri, with: .color(greenColor), lineWidth: 1.6)
                                 }
-                                .opacity((engine.isCurrentSongDownloading || engine.isCurrentSongHydrating) ? 0.35 : 1.0)
+                                .opacity((engine.isCurrentSongDownloading || engine.isCurrentSongHydrating || engine.isCurrentSongResampling) ? 0.35 : 1.0)
 
-                                if engine.isCurrentSongHydrating {
+                                if engine.isCurrentSongHydrating || engine.isCurrentSongResampling {
                                     ProgressView()
                                         .controlSize(.small)
                                         .tint(engine.pendingPlayAfterHydration ? Color(red: 0.25, green: 0.88, blue: 0.45) : .white)
@@ -847,9 +847,11 @@ public struct MainView: View {
                         .help(
                             engine.isCurrentSongDownloading
                                 ? "Downloading stems..."
-                                : (engine.isCurrentSongHydrating
-                                    ? (engine.pendingPlayAfterHydration ? "Starting playback as soon as song audio loads..." : "Loading song audio...")
-                                    : "Play / Pause")
+                                : (engine.isCurrentSongResampling
+                                    ? (engine.pendingPlayAfterHydration ? "Starting playback as soon as resampling finishes..." : "Resampling song audio...")
+                                    : (engine.isCurrentSongHydrating
+                                        ? (engine.pendingPlayAfterHydration ? "Starting playback as soon as song audio loads..." : "Loading song audio...")
+                                        : "Play / Pause"))
                         )
                         
                         // FADE Button

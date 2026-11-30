@@ -147,6 +147,11 @@ Open **Song Card `...` → Key / Tempo** (or **Song Menu**) to adjust a song liv
 - On-device Rubber Band R3 processing shifts key by semitones with **Preserve Vocal Formants** enabled, and dials tempo within `±20 BPM` (`0.75x–1.50x`).
 - Click and Guide regenerate natively at the new tempo without pitch/time-stretch artifacts, while transformed stems cache on disk so switching back later is instant. Any song currently processing shows a progress bar directly on its setlist card without locking the UI.
 
+### Mid-Song Key Changes
+- In **Edit → Song Sections**, click `+` on the timeline and choose **Change Key...** to place a key change marker snapped to the beat grid (or click an existing key change pill on the timeline to edit or delete it).
+- **Metadata-only mode** (default) tracks songs that already modulate in the stems, updating the active key readout (respecting global song transpose) and crossfading linked Ambient Pads into the new key automatically.
+- **Pitch-Shift Audio** renders piecewise Rubber Band R3 pitch shifts per segment (combining global transposition with each local modulation delta) and caches results cleanly on disk.
+
 ---
 
 ## 10. Song Map, Non-Destructive Trimming, Click Sections & Saved Arrangements

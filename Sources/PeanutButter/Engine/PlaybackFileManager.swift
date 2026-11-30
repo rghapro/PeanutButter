@@ -129,6 +129,7 @@ public struct SongPackageMetadata: Codable, Sendable {
     public var beatGrid: [BeatGridMarker] = []
     public var timeSignatureChanges: [TimeSignatureChange] = []
     public var tempoEvents: [TempoChangeEvent] = []
+    public var keyChanges: [KeyChangeEvent] = []
     public var midiCues: [MIDICue] = []
     public var directionalCues: [DirectionalCue] = []
     public var automationPoints: [AutomationPoint] = []
@@ -199,6 +200,7 @@ public struct SongPackageMetadata: Codable, Sendable {
         beatGrid: [BeatGridMarker] = [],
         timeSignatureChanges: [TimeSignatureChange] = [],
         tempoEvents: [TempoChangeEvent] = [],
+        keyChanges: [KeyChangeEvent] = [],
         midiCues: [MIDICue] = [],
         directionalCues: [DirectionalCue] = [],
         automationPoints: [AutomationPoint] = [],
@@ -266,6 +268,7 @@ public struct SongPackageMetadata: Codable, Sendable {
         self.beatGrid = beatGrid
         self.timeSignatureChanges = timeSignatureChanges
         self.tempoEvents = tempoEvents
+        self.keyChanges = keyChanges
         self.midiCues = midiCues
         self.directionalCues = directionalCues
         self.automationPoints = automationPoints
@@ -318,7 +321,7 @@ public struct SongPackageMetadata: Codable, Sendable {
     enum CodingKeys: String, CodingKey {
         case version, id, title, artist, bpm, originalBPM, timeSignatureNumerator, timeSignatureDenominator
         case musicalKey, transposeSemitones, preserveVocalFormants, sections, defaultSections, savedArrangements, activeArrangementId, tracks
-        case beatGrid, timeSignatureChanges, tempoEvents, midiCues, directionalCues, automationPoints, smpteCue
+        case beatGrid, timeSignatureChanges, tempoEvents, keyChanges, midiCues, directionalCues, automationPoints, smpteCue
         case defaultMidiCues, defaultDirectionalCues, defaultAutomationPoints, defaultSmpteCue
         case proPresenterPlaylist, proPresenterPlaylistItem, transitionType, continuePad, continueClick, cueNextSongSection, announceSongEnabled, endFadeOutEnabled, fadeEndSectionEnabled, startPadWithSong, padPresetId, padIntroOutroOnly, artworkData
         case clickSource, guideSource, guideVoice, guideFallbackVoice, clickSound, usesDefaultClickSound, usesDefaultGuideVoice, usesDefaultGuideFallback
@@ -350,6 +353,7 @@ public struct SongPackageMetadata: Codable, Sendable {
         self.beatGrid = try container.decodeIfPresent([BeatGridMarker].self, forKey: .beatGrid) ?? []
         self.timeSignatureChanges = try container.decodeIfPresent([TimeSignatureChange].self, forKey: .timeSignatureChanges) ?? []
         self.tempoEvents = try container.decodeIfPresent([TempoChangeEvent].self, forKey: .tempoEvents) ?? []
+        self.keyChanges = try container.decodeIfPresent([KeyChangeEvent].self, forKey: .keyChanges) ?? []
         self.midiCues = try container.decodeIfPresent([MIDICue].self, forKey: .midiCues) ?? []
         self.directionalCues = try container.decodeIfPresent([DirectionalCue].self, forKey: .directionalCues) ?? []
         self.automationPoints = try container.decodeIfPresent([AutomationPoint].self, forKey: .automationPoints) ?? []
@@ -1065,12 +1069,22 @@ public final class PlaybackFileManager: @unchecked Sendable {
         Int((bpm * 100.0).rounded())
     }
     
+    private static func keyChangeHash(_ signature: String) -> String {
+        var hash: UInt64 = 14695981039346656037
+        for byte in signature.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1099511628211
+        }
+        return String(format: "%016llx", hash)
+    }
+
     public func transposedStemCacheDirectory(
         songId: UUID,
         semitones: Int,
         preserveVocalFormants: Bool = true,
         bpm: Double? = nil,
-        originalBPM: Double? = nil
+        originalBPM: Double? = nil,
+        keyChangeSignature: String = ""
     ) -> URL {
         let formantTag = preserveVocalFormants ? "vf1" : "vf0"
         let tempoChanged: Bool = {
@@ -1078,12 +1092,13 @@ public final class PlaybackFileManager: @unchecked Sendable {
             return abs(bpm - orig) > 0.005
         }()
         let enginePrefix = "rb3"
+        let kcSuffix = keyChangeSignature.isEmpty ? "" : "_kc\(Self.keyChangeHash(keyChangeSignature))"
         let folderName: String
         if tempoChanged, let bpm = bpm {
             // Versioned directory isolates combined engine+key+formant+tempo caches cleanly
-            folderName = "transposed_\(enginePrefix)3_\(songId.uuidString)_st\(semitones)_\(formantTag)_bpm\(Self.cacheBPMHundredths(bpm))"
+            folderName = "transposed_\(enginePrefix)3_\(songId.uuidString)_st\(semitones)_\(formantTag)_bpm\(Self.cacheBPMHundredths(bpm))\(kcSuffix)"
         } else {
-            folderName = "transposed_\(enginePrefix)2_\(songId.uuidString)_\(semitones)_\(formantTag)"
+            folderName = "transposed_\(enginePrefix)2_\(songId.uuidString)_\(semitones)_\(formantTag)\(kcSuffix)"
         }
         let dir = stemCacheDirectory.appendingPathComponent(folderName, isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -1096,11 +1111,12 @@ public final class PlaybackFileManager: @unchecked Sendable {
         preserveVocalFormants: Bool = true,
         bpm: Double? = nil,
         originalBPM: Double? = nil,
+        keyChangeSignature: String = "",
         buffers: [UUID: AVAudioPCMBuffer],
         overwrite: Bool = false
     ) {
         let tempoChanged = (bpm != nil && originalBPM != nil && abs(bpm! - originalBPM!) > 0.005)
-        guard semitones != 0 || tempoChanged else { return }
+        guard semitones != 0 || tempoChanged || !keyChangeSignature.isEmpty else { return }
         let validBuffers = buffers.filter { $0.value.frameLength > 100 }
         guard !validBuffers.isEmpty else { return }
         let dir = transposedStemCacheDirectory(
@@ -1108,7 +1124,8 @@ public final class PlaybackFileManager: @unchecked Sendable {
             semitones: semitones,
             preserveVocalFormants: preserveVocalFormants,
             bpm: bpm,
-            originalBPM: originalBPM
+            originalBPM: originalBPM,
+            keyChangeSignature: keyChangeSignature
         )
         cacheQueue.async { [weak self] in
             guard let self = self else { return }
@@ -1164,16 +1181,18 @@ public final class PlaybackFileManager: @unchecked Sendable {
         preserveVocalFormants: Bool = true,
         bpm: Double? = nil,
         originalBPM: Double? = nil,
+        keyChangeSignature: String = "",
         trackIds: [UUID]
     ) -> Bool {
         let tempoChanged = (bpm != nil && originalBPM != nil && abs(bpm! - originalBPM!) > 0.005)
-        guard (semitones != 0 || tempoChanged), !trackIds.isEmpty else { return false }
+        guard (semitones != 0 || tempoChanged || !keyChangeSignature.isEmpty), !trackIds.isEmpty else { return false }
         let dir = transposedStemCacheDirectory(
             songId: songId,
             semitones: semitones,
             preserveVocalFormants: preserveVocalFormants,
             bpm: bpm,
-            originalBPM: originalBPM
+            originalBPM: originalBPM,
+            keyChangeSignature: keyChangeSignature
         )
         let fm = FileManager.default
         for trackId in trackIds {
@@ -1192,19 +1211,21 @@ public final class PlaybackFileManager: @unchecked Sendable {
         preserveVocalFormants: Bool = true,
         bpm: Double? = nil,
         originalBPM: Double? = nil,
+        keyChangeSignature: String = "",
         trackIds: [UUID],
         canonicalFormat: AVAudioFormat,
         isCancelled: (() -> Bool)? = nil
     ) -> [UUID: AVAudioPCMBuffer]? {
         if isCancelled?() == true { return nil }
         let tempoChanged = (bpm != nil && originalBPM != nil && abs(bpm! - originalBPM!) > 0.005)
-        guard (semitones != 0 || tempoChanged), !trackIds.isEmpty else { return nil }
+        guard (semitones != 0 || tempoChanged || !keyChangeSignature.isEmpty), !trackIds.isEmpty else { return nil }
         let dir = transposedStemCacheDirectory(
             songId: songId,
             semitones: semitones,
             preserveVocalFormants: preserveVocalFormants,
             bpm: bpm,
-            originalBPM: originalBPM
+            originalBPM: originalBPM,
+            keyChangeSignature: keyChangeSignature
         )
         let fm = FileManager.default
         let count = trackIds.count
@@ -3108,6 +3129,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
                 stemURLs: stemURLs,
                 timeSignatureChanges: songEntry.timeSignatureChanges,
                 tempoEvents: songEntry.tempoEvents,
+                keyChanges: songEntry.keyChanges,
                 beatGrid: songEntry.beatGrid,
                 midiCues: songEntry.midiCues,
                 directionalCues: songEntry.directionalCues,
@@ -3155,6 +3177,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
             )
             song.timeSignatureChanges = songEntry.timeSignatureChanges
             song.tempoEvents = songEntry.tempoEvents
+            song.keyChanges = songEntry.keyChanges
             
             restoredSongs.append(song)
             songsPlaceholderData.append((song: song, tracks: placeholderTracks))
@@ -3816,6 +3839,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
             stemURLs: stemURLs,
             timeSignatureChanges: songEntry.timeSignatureChanges,
             tempoEvents: songEntry.tempoEvents,
+            keyChanges: songEntry.keyChanges,
             beatGrid: songEntry.beatGrid,
             midiCues: songEntry.midiCues,
             directionalCues: songEntry.directionalCues,
@@ -3888,6 +3912,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
             beatGrid: song.beatGrid,
             timeSignatureChanges: song.timeSignatureChanges,
             tempoEvents: song.tempoEvents,
+            keyChanges: song.keyChanges,
             midiCues: song.midiCues,
             directionalCues: song.directionalCues,
             automationPoints: song.automationPoints,

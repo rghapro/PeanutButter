@@ -62,6 +62,11 @@ extension MultitrackAudioEngine {
             showDownloadingWarning = true
             return
         }
+        if isCurrentSongResampling {
+            pendingPlayAfterHydration = true
+            pendingPlaySectionAfterHydration = section
+            return
+        }
         if isCurrentSongHydrating {
             pendingPlayAfterHydration = true
             pendingPlaySectionAfterHydration = section
@@ -164,6 +169,11 @@ extension MultitrackAudioEngine {
         }
         if isCurrentSongDownloading {
             showDownloadingWarning = true
+            return
+        }
+        if isCurrentSongResampling {
+            pendingPlayAfterHydration = true
+            pendingPlaySectionAfterHydration = section
             return
         }
         if isCurrentSongHydrating {
@@ -363,6 +373,10 @@ extension MultitrackAudioEngine {
               hasAllRequiredAudioHydrated(in: cached) else {
             return (.cueNextSong, 0, 0, [], [], [], false, 0, 0.0)
         }
+        guard !resamplingSongIds.contains(nextSong.id),
+              cached.allSatisfy({ $0.buffer.frameLength <= 100 || abs($0.buffer.format.sampleRate - sampleRate) < 1.0 }) else {
+            return (.cueNextSong, 0, 0, [], [], [], false, 0, 0.0)
+        }
         let nextSongItems = cached
         
         let needsPreGenClick = !nextSong.excludesClickAndGuide && nextSong.clickSource == .generated && (generatedClickBuffers[nextSong.id]?.frameLength ?? 0) <= 1
@@ -375,7 +389,7 @@ extension MultitrackAudioEngine {
         syncCachedClickAndGuideBuffers(forSongId: nextSong.id)
         let resolvedNextSongItems = songBuffersCache[nextSong.id] ?? nextSongItems
         
-        let needsPreTransform = nextSong.transposeSemitones != 0 || nextSong.isTempoShifted
+        let needsPreTransform = nextSong.needsAudioTransform
         let cachedTransposedMap = cachedTransformedBuffers(for: nextSong)
         
         if needsPreTransform && cachedTransposedMap == nil && isTransposing == false {
@@ -548,6 +562,7 @@ extension MultitrackAudioEngine {
             guard let ch = channels[track.id],
                   let buf = ch.buffer,
                   buf.frameLength > 0,
+                  buf.frameLength <= 100 || abs(buf.format.sampleRate - sampleRate) < 1.0,
                   let floatData = buf.floatChannelData else { continue }
             
             let leftPtr = floatData[0]
@@ -633,6 +648,12 @@ extension MultitrackAudioEngine {
         }
         if isCurrentSongDownloading {
             showDownloadingWarning = true
+            return
+        }
+        if isCurrentSongResampling {
+            pendingPlayAfterHydration = true
+            pendingPlaySectionAfterHydration = nil
+            pendingPlaySkipAnnouncement = skipSongAnnouncement
             return
         }
         if isCurrentSongHydrating {
@@ -899,6 +920,7 @@ extension MultitrackAudioEngine {
     public func pause() {
         pendingPlayAfterHydration = false
         pendingPlaySectionAfterHydration = nil
+        pendingResumeSeekTimeAfterRenormalization = nil
         cancelSongAnnouncement()
         guard playbackState == .playing else { return }
         mixState.cancelPreRoll()
@@ -926,6 +948,7 @@ extension MultitrackAudioEngine {
     public func stop() {
         pendingPlayAfterHydration = false
         pendingPlaySectionAfterHydration = nil
+        pendingResumeSeekTimeAfterRenormalization = nil
         cancelSongAnnouncement()
         let wasActivePlayback = (playbackState != .stopped)
         mixState.cancelPreRoll()
@@ -986,6 +1009,7 @@ extension MultitrackAudioEngine {
         if pendingPlayAfterHydration {
             pendingPlayAfterHydration = false
             pendingPlaySectionAfterHydration = nil
+            pendingResumeSeekTimeAfterRenormalization = nil
             return
         }
         if isAnnouncingSong {
@@ -1131,6 +1155,9 @@ extension MultitrackAudioEngine {
         scheduledStartOffset = clampedTime
         mixState.setPlayhead(seconds: clampedTime, resumePlaying: isPlayingNow)
         updateTransportPosition(to: clampedTime)
+        if !currentSong.keyChanges.isEmpty {
+            syncActivePadToCurrentSongIfNeeded()
+        }
         applyAutomationAtTime(clampedTime)
         if isEditAutomationMode {
             updateAutomationSelectionForPlayhead(at: clampedTime)
@@ -1346,6 +1373,17 @@ extension MultitrackAudioEngine {
         
         playbackOffsetSeconds = effectiveDisplaySec
         updateTransportPosition(to: effectiveDisplaySec)
+
+        // Follow mid-song key changes on Linked Pad in real time
+        if !currentSong.keyChanges.isEmpty, isPadLinked, let normalizedKey = linkedSongPadKey {
+            if currentPadKey != normalizedKey || (isPadActive && padPlayer.isPlaying && padPlayer.activeKey != normalizedKey) {
+                currentPadKey = normalizedKey
+                if isPadActive && padPlayer.isPlaying {
+                    let targetPackId = currentSong.padPresetId ?? PadLibraryManager.shared.activePackId
+                    padPlayer.transitionToKey(normalizedKey, packId: targetPackId)
+                }
+            }
+        }
     }
     
     // MARK: - Song Transitions
@@ -1671,8 +1709,15 @@ extension MultitrackAudioEngine {
     
     // MARK: - Ambient Pad Player Controls
 
-    /// Normalized pad key matching the current song's active transposed key (or `nil` if the song has no key set).
+    /// Normalized pad key matching the current song's active transposed key (including mid-song key changes, or `nil` if the song has no key set).
     public var linkedSongPadKey: String? {
+        if !currentSong.keyChanges.isEmpty {
+            let srcTime = audioTime(forArrangementTime: playbackOffsetSeconds)
+            let eff = currentSong.effectiveKey(atSourceTime: srcTime).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !eff.isEmpty && eff != "—" && eff != "--" {
+                return AudioSampleBank.normalizeKeyForPad(eff)
+            }
+        }
         let transposed = currentSong.currentTransposedKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let raw: String
         if !transposed.isEmpty && transposed != "—" && transposed != "--" {

@@ -142,8 +142,9 @@ public struct WaveformTimelineView: View {
     @State private var isAddingAutomationAtPlayhead: Bool = false
     @State private var editingAutomationPoint: AutomationPoint? = nil
     
-    // Time Signature & Tempo Change Badge Popover + Curve Drawing State
+    // Time Signature, Key Change & Tempo Change Badge Popover + Curve Drawing State
     @State private var editingTimeSignatureChange: TimeSignatureChange? = nil
+    @State private var editingKeyChange: KeyChangeEvent? = nil
     @State private var editingTempoEvent: TempoChangeEvent? = nil
     @State private var tempoCurveTool: TempoCurveTool = .pointer
     @State private var tempoCurveSnapToBeat: Bool = true
@@ -243,6 +244,7 @@ public struct WaveformTimelineView: View {
         isAddingAutomationAtPlayhead ||
         editingAutomationPoint != nil ||
         editingTimeSignatureChange != nil ||
+        editingKeyChange != nil ||
         editingTempoEvent != nil ||
         isAddingSMPTECueAtPlayhead ||
         editingSMPTECue != nil
@@ -377,6 +379,7 @@ public struct WaveformTimelineView: View {
                     isAddingAutomationAtPlayhead: $isAddingAutomationAtPlayhead,
                     editingAutomationPoint: $editingAutomationPoint,
                     editingTimeSignatureChange: $editingTimeSignatureChange,
+                    editingKeyChange: $editingKeyChange,
                     editingTempoEvent: $editingTempoEvent,
                     isAddingSMPTECueAtPlayhead: $isAddingSMPTECueAtPlayhead,
                     editingSMPTECue: $editingSMPTECue,
@@ -831,6 +834,51 @@ public struct WaveformTimelineView: View {
                     }
                     .buttonStyle(.plain)
                     .position(x: badgeX, y: 34)
+                    .zIndex(50)
+                }
+            }
+
+            // 1B. Key Change Badges in timeline coordinates
+            if !engine.currentSong.keyChanges.isEmpty {
+                ForEach(engine.currentSong.keyChanges) { kc in
+                    let dispTime: TimeInterval = {
+                        if let sec = engine.currentSong.sections.first(where: {
+                            kc.audioTime >= $0.sourceAudioStartTime - 0.01 &&
+                            kc.audioTime <= $0.sourceAudioStartTime + $0.duration + 0.01
+                        }) {
+                            return sec.startTime + (kc.audioTime - sec.sourceAudioStartTime)
+                        }
+                        return kc.audioTime
+                    }()
+                    let badgeX = CGFloat(dispTime) * pixelsPerSecond
+                    let tsCollision = engine.currentSong.timeSignatureChanges.contains { ts in
+                        let tsDisp: TimeInterval = {
+                            if let sec = engine.currentSong.sections.first(where: {
+                                ts.audioTime >= $0.sourceAudioStartTime - 0.01 &&
+                                ts.audioTime <= $0.sourceAudioStartTime + $0.duration + 0.01
+                            }) {
+                                return sec.startTime + (ts.audioTime - sec.sourceAudioStartTime)
+                            }
+                            return ts.audioTime
+                        }()
+                        return abs(CGFloat(tsDisp) * pixelsPerSecond - badgeX) < 44.0
+                    }
+                    let yPos: CGFloat = tsCollision ? 56.0 : 34.0
+                    let effKey = engine.currentSong.effectiveKey(atSourceTime: kc.audioTime)
+                    let labelText = kc.pitchShiftAudio ? "Key: \(effKey) ♫" : "Key: \(effKey)"
+                    Button(action: {
+                        editingKeyChange = kc
+                    }) {
+                        Text(labelText)
+                            .font(.system(size: 10, weight: .black))
+                            .foregroundColor(.black)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color(red: 0.72, green: 0.50, blue: 1.0))
+                            .cornerRadius(4)
+                    }
+                    .buttonStyle(.plain)
+                    .position(x: badgeX, y: yPos)
                     .zIndex(50)
                 }
             }
@@ -2160,6 +2208,7 @@ private struct TimelinePopoverAnchorsOverlay: View {
     @Binding var isAddingAutomationAtPlayhead: Bool
     @Binding var editingAutomationPoint: AutomationPoint?
     @Binding var editingTimeSignatureChange: TimeSignatureChange?
+    @Binding var editingKeyChange: KeyChangeEvent?
     @Binding var editingTempoEvent: TempoChangeEvent?
     @Binding var isAddingSMPTECueAtPlayhead: Bool
     @Binding var editingSMPTECue: SMPTECue?
@@ -2174,6 +2223,7 @@ private struct TimelinePopoverAnchorsOverlay: View {
             isAddingDirectionalCueAtPlayhead || editingDirectionalCue != nil ||
             isAddingAutomationAtPlayhead || editingAutomationPoint != nil ||
             editingTimeSignatureChange != nil ||
+            editingKeyChange != nil ||
             editingTempoEvent != nil ||
             isAddingSMPTECueAtPlayhead || editingSMPTECue != nil
 
@@ -2237,6 +2287,22 @@ private struct TimelinePopoverAnchorsOverlay: View {
             let rawX = CGFloat(dispTime) * pixelsPerSecond + scrollX
             let clampedX = max(24.0, min(max(48.0, geoSize.width - 24.0), rawX))
             return NSRect(x: clampedX - 18, y: 34 - 10, width: 36, height: 20)
+        }()
+
+        let activeKeyChangeTargetRect: NSRect? = {
+            guard let kc = editingKeyChange else { return nil }
+            let dispTime: TimeInterval = {
+                if let sec = engine.currentSong.sections.first(where: {
+                    kc.audioTime >= $0.sourceAudioStartTime - 0.01 &&
+                    kc.audioTime <= $0.sourceAudioStartTime + $0.duration + 0.01
+                }) {
+                    return sec.startTime + (kc.audioTime - sec.sourceAudioStartTime)
+                }
+                return kc.audioTime
+            }()
+            let rawX = CGFloat(dispTime) * pixelsPerSecond + scrollX
+            let clampedX = max(24.0, min(max(48.0, geoSize.width - 24.0), rawX))
+            return NSRect(x: clampedX - 24, y: 34 - 10, width: 48, height: 20)
         }()
 
         let activeTempoTargetRect: NSRect? = {
@@ -2321,6 +2387,14 @@ private struct TimelinePopoverAnchorsOverlay: View {
             TimeSignaturePopoverPresenter(
                 editingChange: $editingTimeSignatureChange,
                 targetRect: activeTimeSignatureTargetRect,
+                engine: engine
+            )
+            .frame(width: geoSize.width, height: geoSize.height)
+            .allowsHitTesting(false)
+
+            KeyChangePopoverPresenter(
+                editingChange: $editingKeyChange,
+                targetRect: activeKeyChangeTargetRect,
                 engine: engine
             )
             .frame(width: geoSize.width, height: geoSize.height)
@@ -4499,6 +4573,229 @@ struct TimeSignaturePopoverPresenter: NSViewRepresentable {
                 self?.onClose?()
             }
         }
+    }
+}
+
+struct KeyChangePopoverPresenter: NSViewRepresentable {
+    @Binding var editingChange: KeyChangeEvent?
+    let targetRect: NSRect?
+    let engine: MultitrackAudioEngine
+
+    func makeNSView(context: Context) -> SongSectionPopoverPresenter.PopoverAnchorNSView {
+        let view = SongSectionPopoverPresenter.PopoverAnchorNSView()
+        context.coordinator.anchorView = view
+        return view
+    }
+
+    func updateNSView(_ nsView: SongSectionPopoverPresenter.PopoverAnchorNSView, context: Context) {
+        context.coordinator.anchorView = nsView
+        context.coordinator.update(
+            editingChange: editingChange,
+            targetRect: targetRect,
+            engine: engine
+        ) {
+            DispatchQueue.main.async {
+                self.editingChange = nil
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSPopoverDelegate {
+        weak var anchorView: SongSectionPopoverPresenter.PopoverAnchorNSView?
+        var popover: NSPopover?
+        var currentlyPresentedId: UUID?
+        var onClose: (() -> Void)?
+        private var isProgrammaticClose = false
+
+        func closeProgrammatically() {
+            guard let p = popover else {
+                currentlyPresentedId = nil
+                return
+            }
+            isProgrammaticClose = true
+            p.delegate = nil
+            p.close()
+            popover = nil
+            currentlyPresentedId = nil
+            isProgrammaticClose = false
+        }
+
+        func update(
+            editingChange: KeyChangeEvent?,
+            targetRect: NSRect?,
+            engine: MultitrackAudioEngine,
+            onClose: @escaping () -> Void
+        ) {
+            self.onClose = onClose
+
+            guard let change = editingChange, let rect = targetRect else {
+                closeProgrammatically()
+                return
+            }
+
+            if let p = popover, currentlyPresentedId == change.id {
+                if p.isShown {
+                    p.positioningRect = rect
+                }
+                return
+            }
+
+            closeProgrammatically()
+
+            guard let anchorView = anchorView else { return }
+            guard anchorView.window != nil else {
+                anchorView.onMoveToWindow = { [weak self] in
+                    self?.update(editingChange: editingChange, targetRect: targetRect, engine: engine, onClose: onClose)
+                }
+                return
+            }
+
+            let p = NSPopover()
+            p.appearance = NSAppearance(named: .darkAqua)
+            p.behavior = .transient
+            p.animates = true
+            p.delegate = self
+
+            let contentView = AnyView(KeyChangeEditorPopover(
+                change: change,
+                onUpdate: { [weak self] key, pitchShiftAudio in
+                    engine.updateKeyChange(id: change.id, targetKey: key, pitchShiftAudio: pitchShiftAudio)
+                    self?.closeProgrammatically()
+                    self?.onClose?()
+                },
+                onDelete: { [weak self] in
+                    engine.removeKeyChange(id: change.id)
+                    self?.closeProgrammatically()
+                    self?.onClose?()
+                }
+            ))
+
+            let hostingController = NSHostingController(rootView: contentView)
+            hostingController.sizingOptions = .preferredContentSize
+            hostingController.view.wantsLayer = true
+            hostingController.view.layer?.backgroundColor = NSColor(red: 0.12, green: 0.13, blue: 0.15, alpha: 1.0).cgColor
+            let fittingSize = hostingController.sizeThatFits(in: NSSize(width: 240, height: 420))
+            let finalSize = NSSize(width: 240, height: max(ceil(fittingSize.height), 44))
+            hostingController.preferredContentSize = finalSize
+            p.contentSize = finalSize
+            p.contentViewController = hostingController
+            self.popover = p
+            self.currentlyPresentedId = change.id
+
+            p.show(relativeTo: rect, of: anchorView, preferredEdge: .maxY)
+        }
+
+        func popoverDidClose(_ notification: Notification) {
+            guard !isProgrammaticClose else { return }
+            popover = nil
+            currentlyPresentedId = nil
+            DispatchQueue.main.async { [weak self] in
+                self?.onClose?()
+            }
+        }
+    }
+}
+
+private struct KeyChangeEditorPopover: View {
+    let change: KeyChangeEvent
+    let onUpdate: (String, Bool) -> Void
+    let onDelete: () -> Void
+
+    @State private var selectedRoot: String
+    @State private var isMinor: Bool
+    @State private var pitchShiftAudio: Bool
+
+    init(change: KeyChangeEvent, onUpdate: @escaping (String, Bool) -> Void, onDelete: @escaping () -> Void) {
+        self.change = change
+        self.onUpdate = onUpdate
+        self.onDelete = onDelete
+        let clean = change.targetKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let minFlag = clean.lowercased().hasSuffix("m") && clean.count >= 2
+        let root = minFlag ? String(clean.dropLast()) : clean
+        let matched = MusicalKeyHelper.chromaticKeys.first(where: { $0.caseInsensitiveCompare(root) == .orderedSame })
+            ?? MusicalKeyHelper.chromaticSharpKeys.first(where: { $0.caseInsensitiveCompare(root) == .orderedSame })
+            ?? "C"
+        _selectedRoot = State(initialValue: matched)
+        _isMinor = State(initialValue: minFlag)
+        _pitchShiftAudio = State(initialValue: change.pitchShiftAudio)
+    }
+
+    var body: some View {
+        let accent = Color(red: 0.72, green: 0.50, blue: 1.0)
+        let resolvedKey = isMinor ? "\(selectedRoot)m" : selectedRoot
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Edit Key Change")
+                .font(.system(size: 12, weight: .bold))
+                .foregroundColor(.white)
+
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 5), count: 4), spacing: 5) {
+                ForEach(MusicalKeyHelper.chromaticKeys, id: \.self) { k in
+                    let isSelected = selectedRoot == k
+                    Button(action: { selectedRoot = k }) {
+                        Text(k)
+                            .font(.system(size: 11.5, weight: .bold))
+                            .foregroundColor(isSelected ? .black : .white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 5)
+                            .background(isSelected ? accent : Color(white: 0.18))
+                            .cornerRadius(4)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            HStack(spacing: 6) {
+                ForEach([false, true], id: \.self) { minOpt in
+                    let isSelected = isMinor == minOpt
+                    Button(action: { isMinor = minOpt }) {
+                        Text(minOpt ? "Minor" : "Major")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(isSelected ? .black : Color(white: 0.85))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4)
+                            .background(isSelected ? accent : Color(white: 0.18))
+                            .cornerRadius(4)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Toggle("Pitch-Shift Audio Stems", isOn: $pitchShiftAudio)
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(.white)
+
+            HStack(spacing: 8) {
+                Button(action: onDelete) {
+                    Text("Delete")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(Color(red: 1.0, green: 0.42, blue: 0.42))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background(Color(red: 1.0, green: 0.3, blue: 0.3).opacity(0.15))
+                        .cornerRadius(5)
+                }
+                .buttonStyle(.plain)
+
+                Button(action: { onUpdate(resolvedKey, pitchShiftAudio) }) {
+                    Text("Update")
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundColor(.black)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background(accent)
+                        .cornerRadius(5)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(12)
     }
 }
 

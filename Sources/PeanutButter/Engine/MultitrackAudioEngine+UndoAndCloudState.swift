@@ -980,6 +980,7 @@ extension MultitrackAudioEngine {
         let preserveVocalFormants: Bool
         let bpm: Double
         let originalBPM: Double
+        let keyChangeSignature: String
         let clickSource: ClickSource
         let guideSource: GuideSource
     }
@@ -1000,6 +1001,7 @@ extension MultitrackAudioEngine {
         let transposeSemitones: Int
         let preserveVocalFormants: Bool
         let bpmHundredths: Int
+        let keyChangeSignature: String
     }
 
     func hasAllRequiredAudioHydrated(in items: [(track: StemTrack, buffer: AVAudioPCMBuffer)]) -> Bool {
@@ -1038,7 +1040,7 @@ extension MultitrackAudioEngine {
             needsPristine = !song.stemURLs.isEmpty && song.stemURLs.contains { FileManager.default.fileExists(atPath: $0.path) }
         }
 
-        let needsTransform = (song.transposeSemitones != 0 || song.isTempoShifted)
+        let needsTransform = song.needsAudioTransform
         let needsTransposedDisk: Bool
         if needsTransform &&
            cachedTransformedBuffers(for: song) == nil &&
@@ -1058,6 +1060,7 @@ extension MultitrackAudioEngine {
                     preserveVocalFormants: song.preserveVocalFormants,
                     bpm: song.bpm,
                     originalBPM: song.originalBPM,
+                    keyChangeSignature: song.pitchKeyChangeSignature,
                     trackIds: targetTrackIds
                 )
             }
@@ -1122,6 +1125,7 @@ extension MultitrackAudioEngine {
             preserveVocalFormants: song.preserveVocalFormants,
             bpm: song.bpm,
             originalBPM: song.originalBPM,
+            keyChangeSignature: song.pitchKeyChangeSignature,
             clickSource: song.clickSource,
             guideSource: song.guideSource
         )
@@ -1295,6 +1299,7 @@ extension MultitrackAudioEngine {
                 preserveVocalFormants: request.preserveVocalFormants,
                 bpm: request.bpm,
                 originalBPM: request.originalBPM,
+                keyChangeSignature: request.keyChangeSignature,
                 trackIds: transformTrackIds,
                 canonicalFormat: request.canonicalFormat,
                 isCancelled: { flag.isCancelled }
@@ -1310,7 +1315,8 @@ extension MultitrackAudioEngine {
             loadedTransposedBuffers: loadedTransposed,
             transposeSemitones: request.transposeSemitones,
             preserveVocalFormants: request.preserveVocalFormants,
-            bpmHundredths: PlaybackFileManager.cacheBPMHundredths(request.bpm)
+            bpmHundredths: PlaybackFileManager.cacheBPMHundredths(request.bpm),
+            keyChangeSignature: request.keyChangeSignature
         )
     }
 
@@ -1402,14 +1408,16 @@ extension MultitrackAudioEngine {
         let canonicalFormat = getCanonicalProcessingFormat()
 
         if let loadedTransposed = result.loadedTransposedBuffers, !loadedTransposed.isEmpty,
-           (song.transposeSemitones != 0 || song.isTempoShifted),
+           song.needsAudioTransform,
            song.transposeSemitones == result.transposeSemitones,
            song.preserveVocalFormants == result.preserveVocalFormants,
-           PlaybackFileManager.cacheBPMHundredths(song.bpm) == result.bpmHundredths {
+           PlaybackFileManager.cacheBPMHundredths(song.bpm) == result.bpmHundredths,
+           song.pitchKeyChangeSignature == result.keyChangeSignature {
             songTransposedBuffersCache[result.songId] = (
                 song.transposeSemitones,
                 song.preserveVocalFormants,
                 result.bpmHundredths,
+                result.keyChangeSignature,
                 loadedTransposed
             )
         }
@@ -1652,7 +1660,7 @@ extension MultitrackAudioEngine {
 
             updateMatrix(persistBusRouting: false)
 
-            if (currentSong.transposeSemitones != 0 || currentSong.isTempoShifted) &&
+            if currentSong.needsAudioTransform &&
                cachedTransformedBuffers(for: currentSong) == nil &&
                transposeTasksBySong[currentSong.id] == nil {
                 setKeyAndTempo(forSongIndex: currentSongIndex)
@@ -1676,7 +1684,7 @@ extension MultitrackAudioEngine {
             if !song.excludesClickAndGuide && (song.clickSource == .generated || song.guideSource == .generated) {
                 preGenerateClickAndGuide(forSongId: song.id)
             }
-            if (song.transposeSemitones != 0 || song.isTempoShifted) &&
+            if song.needsAudioTransform &&
                cachedTransformedBuffers(for: song) == nil &&
                transposeTasksBySong[song.id] == nil {
                 preRenderTranspose(forSongIndex: songIdx)

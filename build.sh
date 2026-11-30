@@ -48,13 +48,16 @@ if [ "$NATIVE_ONLY" -eq 1 ]; then
     NATIVE_BIN_DIR=$(swift build -c "$BUILD_CONFIG" --show-bin-path)
 else
     echo "Building PeanutButter (Universal: arm64 + x86_64, $BUILD_CONFIG)..."
+    mkdir -p ".build/universal-slices"
     echo "  -> Building arm64 slice..."
     swift build -c "$BUILD_CONFIG" --arch arm64
     ARM64_BIN_DIR=$(swift build -c "$BUILD_CONFIG" --arch arm64 --show-bin-path)
+    cp "$ARM64_BIN_DIR/PeanutButter" ".build/universal-slices/PeanutButter-arm64"
 
     echo "  -> Building x86_64 slice..."
     swift build -c "$BUILD_CONFIG" --arch x86_64
     X86_64_BIN_DIR=$(swift build -c "$BUILD_CONFIG" --arch x86_64 --show-bin-path)
+    cp "$X86_64_BIN_DIR/PeanutButter" ".build/universal-slices/PeanutButter-x86_64"
 fi
 
 echo "Packaging PeanutButter.app..."
@@ -89,8 +92,8 @@ if [ "$NATIVE_ONLY" -eq 1 ]; then
     cp "$NATIVE_BIN_DIR/PeanutButter" "PeanutButter.app/Contents/MacOS/PeanutButter"
 else
     /usr/bin/lipo -create -output "PeanutButter.app/Contents/MacOS/PeanutButter" \
-        "$ARM64_BIN_DIR/PeanutButter" \
-        "$X86_64_BIN_DIR/PeanutButter"
+        ".build/universal-slices/PeanutButter-arm64" \
+        ".build/universal-slices/PeanutButter-x86_64"
 fi
 chmod +x "PeanutButter.app/Contents/MacOS/PeanutButter"
 if [ "$BUILD_CONFIG" = "release" ]; then

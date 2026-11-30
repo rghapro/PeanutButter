@@ -595,7 +595,7 @@ struct MemoryWindowAndAsyncHydrationTests {
         engine.selectSongInSetlist(at: 0)
 
         let transposedMap = [s1Track.id: s1TransposedBuf]
-        engine.songTransposedBuffersCache[song1.id] = (2, true, PlaybackFileManager.cacheBPMHundredths(120.0), transposedMap)
+        engine.songTransposedBuffersCache[song1.id] = (2, true, PlaybackFileManager.cacheBPMHundredths(120.0), "", transposedMap)
         engine.applyTransformedBuffers(transposedMap, forSongId: song1.id, atIndex: 1, bpmChanged: false)
 
         let staged = engine.buildNextSongRenderState(sampleRate: sr, currentDuration: 4.0)
