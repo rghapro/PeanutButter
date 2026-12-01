@@ -34,6 +34,8 @@ public struct PlaybackImportWizardView: View {
     @State private var selectedSinglePK: Int64? = nil
     @State private var selectedMultiplePKs: Set<Int64> = []
     @State private var searchText: String = ""
+    @State private var cachedLibrarySongsCount: Int? = nil
+    @State private var isCountingLibrarySongs: Bool = false
     
     // Step 2 state
     @State private var selectedAudioRootURL: URL? = nil
@@ -51,6 +53,7 @@ public struct PlaybackImportWizardView: View {
     @State private var importStatusText: String = "Preparing import..."
     @State private var importResult: PlaybackImportResult? = nil
     @State private var importError: String? = nil
+    @State private var alsoSaveSongsToLibrary: Bool = false
     
     private let bgDark = Color(red: 0.11, green: 0.12, blue: 0.13)
     private let cardBg = Color(red: 0.16, green: 0.17, blue: 0.19)
@@ -149,6 +152,8 @@ public struct PlaybackImportWizardView: View {
             base = allSetlists.filter { $0.isUpcoming }
         case .single, .all:
             base = allSetlists
+        case .songsToLibrary:
+            base = []
         }
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return base }
@@ -165,6 +170,8 @@ public struct PlaybackImportWizardView: View {
             return allSetlists.filter { $0.isUpcoming && selectedMultiplePKs.contains($0.pk) }
         case .all:
             return allSetlists.filter { selectedMultiplePKs.contains($0.pk) }
+        case .songsToLibrary:
+            return []
         }
     }
     
@@ -211,43 +218,47 @@ public struct PlaybackImportWizardView: View {
                     syncSelectionForScope(newScope)
                 }
                 
-                HStack(spacing: 8) {
-                    HStack {
-                        Image(systemName: "magnifyingglass")
-                            .foregroundColor(Color(white: 0.5))
-                        TextField("Search Playback setlists...", text: $searchText)
-                            .textFieldStyle(.plain)
-                            .foregroundColor(.white)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(cardBg)
-                    .cornerRadius(6)
-                    
-                    if scope != .single {
-                        Button("Select All") {
-                            selectedMultiplePKs = Set(filteredSetlists.map { $0.pk })
-                        }
-                        .buttonStyle(.bordered)
-                        Button("Clear") {
-                            selectedMultiplePKs.removeAll()
-                        }
-                        .buttonStyle(.bordered)
-                    }
-                }
-                
-                if filteredSetlists.isEmpty {
-                    Spacer()
-                    Text(scope == .upcoming ? "No upcoming playlists found in Playback. Try 'Single Playlist' or 'All Playlists'." : "No matching playlists found.")
-                        .font(.system(size: 13))
-                        .foregroundColor(Color(white: 0.6))
-                        .frame(maxWidth: .infinity, alignment: .center)
-                    Spacer()
+                if scope == .songsToLibrary {
+                    libraryImportSummaryCard
                 } else {
-                    ScrollView {
-                        LazyVStack(spacing: 6) {
-                            ForEach(filteredSetlists) { item in
-                                setlistRow(item)
+                    HStack(spacing: 8) {
+                        HStack {
+                            Image(systemName: "magnifyingglass")
+                                .foregroundColor(Color(white: 0.5))
+                            TextField("Search Playback setlists...", text: $searchText)
+                                .textFieldStyle(.plain)
+                                .foregroundColor(.white)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(cardBg)
+                        .cornerRadius(6)
+                        
+                        if scope != .single {
+                            Button("Select All") {
+                                selectedMultiplePKs = Set(filteredSetlists.map { $0.pk })
+                            }
+                            .buttonStyle(.bordered)
+                            Button("Clear") {
+                                selectedMultiplePKs.removeAll()
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                    
+                    if filteredSetlists.isEmpty {
+                        Spacer()
+                        Text(scope == .upcoming ? "No upcoming playlists found in Playback. Try 'Single Playlist' or 'All Playlists'." : "No matching playlists found.")
+                            .font(.system(size: 13))
+                            .foregroundColor(Color(white: 0.6))
+                            .frame(maxWidth: .infinity, alignment: .center)
+                        Spacer()
+                    } else {
+                        ScrollView {
+                            LazyVStack(spacing: 6) {
+                                ForEach(filteredSetlists) { item in
+                                    setlistRow(item)
+                                }
                             }
                         }
                     }
@@ -257,11 +268,54 @@ public struct PlaybackImportWizardView: View {
         .padding(18)
     }
     
+    private var libraryImportSummaryCard: some View {
+        VStack(spacing: 14) {
+            Spacer()
+            VStack(spacing: 10) {
+                Image(systemName: "music.note.list")
+                    .font(.system(size: 34))
+                    .foregroundColor(accentBlue)
+                
+                if isCountingLibrarySongs {
+                    ProgressView("Scanning Playback's local song cache...")
+                        .foregroundColor(.white)
+                } else if let count = cachedLibrarySongsCount {
+                    Text("\(count) Unique \(count == 1 ? "Song" : "Songs") Found in Playback")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(.white)
+                } else {
+                    Text("Import All Cached Playback Songs")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(.white)
+                }
+                
+                Text("Scans every song cached in Playback's local database, deduplicates repeated songs across playlists, lets you match your stem audio folder once, and exports each song as a .pbsong package into your PeanutButter Song Library (+ Add a Song).")
+                    .font(.system(size: 12.5))
+                    .foregroundColor(Color(white: 0.72))
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 480)
+                
+                Text("Note: Only songs that have been opened in a Playback setlist exist in Playback's local database. Cloud-only MultiTracks songs that were never downloaded to Playback are not stored locally.")
+                    .font(.system(size: 11))
+                    .foregroundColor(Color(white: 0.55))
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 460)
+                    .padding(.top, 2)
+            }
+            .padding(22)
+            .frame(maxWidth: .infinity)
+            .background(cardBg)
+            .cornerRadius(10)
+            Spacer()
+        }
+    }
+
     private func setlistRow(_ item: PlaybackSetlistSummary) -> some View {
         let isSelected: Bool = {
             switch scope {
             case .single: return selectedSinglePK == item.pk
             case .upcoming, .all: return selectedMultiplePKs.contains(item.pk)
+            case .songsToLibrary: return false
             }
         }()
         
@@ -275,6 +329,8 @@ public struct PlaybackImportWizardView: View {
                 } else {
                     selectedMultiplePKs.insert(item.pk)
                 }
+            case .songsToLibrary:
+                break
             }
         }) {
             HStack(spacing: 12) {
@@ -627,18 +683,30 @@ public struct PlaybackImportWizardView: View {
                 Text("Import Complete")
                     .font(.system(size: 16, weight: .bold))
                     .foregroundColor(.white)
-                Text("Imported \(res.setlistCount) \(res.setlistCount == 1 ? "setlist" : "setlists") (\(res.songCount) songs, \(res.linkedAudioFilesCount) audio tracks linked) into your Local Setlists.")
-                    .font(.system(size: 12.5))
-                    .foregroundColor(Color(white: 0.75))
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 460)
-                
-                if let firstURL = res.importedSessionURLs.first {
-                    Button("Open First Imported Setlist") {
-                        try? engine.loadSession(from: firstURL)
-                        onDismiss()
+                if res.isLibrarySongImport {
+                    Text("Imported \(res.songCount) \(res.songCount == 1 ? "song" : "songs") (\(res.linkedAudioFilesCount) audio tracks linked) into your Song Library (+ Add a Song).")
+                        .font(.system(size: 12.5))
+                        .foregroundColor(Color(white: 0.75))
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 460)
+                } else {
+                    let savedSongsSuffix = res.importedSongURLs.isEmpty
+                        ? ""
+                        : " and saved \(res.importedSongURLs.count) \(res.importedSongURLs.count == 1 ? "song" : "songs") to your Song Library."
+                    let setlistsSuffix = res.importedSongURLs.isEmpty ? " into your Local Setlists." : ""
+                    Text("Imported \(res.setlistCount) \(res.setlistCount == 1 ? "setlist" : "setlists") (\(res.songCount) songs, \(res.linkedAudioFilesCount) audio tracks linked)\(setlistsSuffix)\(savedSongsSuffix)")
+                        .font(.system(size: 12.5))
+                        .foregroundColor(Color(white: 0.75))
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 460)
+                    
+                    if let firstURL = res.importedSessionURLs.first {
+                        Button("Open First Imported Setlist") {
+                            try? engine.loadSession(from: firstURL)
+                            onDismiss()
+                        }
+                        .buttonStyle(.borderedProminent)
                     }
-                    .buttonStyle(.borderedProminent)
                 }
             }
             Spacer()
@@ -665,12 +733,21 @@ public struct PlaybackImportWizardView: View {
             
             switch currentStep {
             case .selectSetlists:
-                let count = chosenSetlists.count
-                Button("Next (\(count) selected)") {
-                    advanceFromStep1()
+                if scope == .songsToLibrary {
+                    let countLabel = cachedLibrarySongsCount.map { "\($0) \($0 == 1 ? "song" : "songs")" } ?? "All Songs"
+                    Button("Next (\(countLabel))") {
+                        advanceFromStep1()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(dbURL == nil || isLoadingDB || isCountingLibrarySongs || cachedLibrarySongsCount == 0)
+                } else {
+                    let count = chosenSetlists.count
+                    Button("Next (\(count) selected)") {
+                        advanceFromStep1()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(count == 0 || isLoadingDB)
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(count == 0 || isLoadingDB)
                 
             case .audioFolder:
                 let songsNeedingStems = uniqueSongs.filter { !$0.isClickAndPad && $0.needsAudioCount > 0 }.count
@@ -694,11 +771,25 @@ public struct PlaybackImportWizardView: View {
                 }
                 
             case .reviewMatches:
-                Button("Import \(chosenSetlists.count) \(chosenSetlists.count == 1 ? "Playlist" : "Playlists")") {
-                    startImport()
+                if scope == .songsToLibrary {
+                    Button("Import \(uniqueSongs.count) \(uniqueSongs.count == 1 ? "Song" : "Songs") to Library") {
+                        startImport()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(isScanningAudio || uniqueSongs.isEmpty)
+                } else {
+                    Toggle("Also save songs to Song Library", isOn: $alsoSaveSongsToLibrary)
+                        .toggleStyle(.checkbox)
+                        .font(.system(size: 12))
+                        .foregroundColor(Color(white: 0.82))
+                        .padding(.trailing, 8)
+                    
+                    Button("Import \(chosenSetlists.count) \(chosenSetlists.count == 1 ? "Playlist" : "Playlists")") {
+                        startImport()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(isScanningAudio)
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(isScanningAudio)
                 
             case .importing:
                 Button("Done") {
@@ -755,6 +846,21 @@ public struct PlaybackImportWizardView: View {
             selectedMultiplePKs = Set(allSetlists.filter { $0.isUpcoming }.map { $0.pk })
         case .all:
             selectedMultiplePKs = Set(allSetlists.map { $0.pk })
+        case .songsToLibrary:
+            loadCachedLibrarySongCountIfNeeded()
+        }
+    }
+
+    private func loadCachedLibrarySongCountIfNeeded() {
+        guard cachedLibrarySongsCount == nil, !isCountingLibrarySongs,
+              let dbURL = dbURL, let songsDirURL = songsDirURL else { return }
+        isCountingLibrarySongs = true
+        Task.detached(priority: .userInitiated) {
+            let unique = (try? PlaybackImporter.shared.fetchAllUniqueSongs(dbURL: dbURL, songsDirURL: songsDirURL)) ?? []
+            await MainActor.run {
+                self.cachedLibrarySongsCount = unique.count
+                self.isCountingLibrarySongs = false
+            }
         }
     }
     
@@ -774,12 +880,21 @@ public struct PlaybackImportWizardView: View {
     private func advanceFromStep1() {
         guard let dbURL = dbURL, let songsDirURL = songsDirURL else { return }
         let pks = chosenSetlists.map { $0.pk }
+        let isLibraryScope = (scope == .songsToLibrary)
         currentStep = .audioFolder
         
         Task.detached(priority: .userInitiated) {
-            let unique = (try? PlaybackImporter.shared.fetchUniqueSongs(dbURL: dbURL, songsDirURL: songsDirURL, forSetlistPKs: pks)) ?? []
+            let unique: [PlaybackUniqueSong]
+            if isLibraryScope {
+                unique = (try? PlaybackImporter.shared.fetchAllUniqueSongs(dbURL: dbURL, songsDirURL: songsDirURL)) ?? []
+            } else {
+                unique = (try? PlaybackImporter.shared.fetchUniqueSongs(dbURL: dbURL, songsDirURL: songsDirURL, forSetlistPKs: pks)) ?? []
+            }
             await MainActor.run {
                 self.uniqueSongs = unique
+                if isLibraryScope {
+                    self.cachedLibrarySongsCount = unique.count
+                }
             }
         }
     }
@@ -851,24 +966,50 @@ public struct PlaybackImportWizardView: View {
         importError = nil
         importResult = nil
         
+        let isLibraryScope = (scope == .songsToLibrary)
+        let saveSongsToLibrary = alsoSaveSongsToLibrary
         let setlistsToImport = chosenSetlists
+        let songsToImport = uniqueSongs
         let matchMap = Dictionary(uniqueKeysWithValues: songMatches.map { ($0.song.id, $0) })
         
         Task.detached(priority: .userInitiated) {
             do {
-                let res = try PlaybackImporter.shared.performImport(
-                    dbURL: dbURL,
-                    songsDirURL: songsDirURL,
-                    selectedSetlists: setlistsToImport,
-                    matchByContentKey: matchMap
-                ) { prog, status in
-                    DispatchQueue.main.async {
-                        self.importProgress = prog
-                        self.importStatusText = status
+                let res: PlaybackImportResult
+                if isLibraryScope {
+                    res = try PlaybackImporter.shared.performSongLibraryImport(
+                        dbURL: dbURL,
+                        songsDirURL: songsDirURL,
+                        uniqueSongs: songsToImport,
+                        matchByContentKey: matchMap
+                    ) { prog, status in
+                        DispatchQueue.main.async {
+                            self.importProgress = prog
+                            self.importStatusText = status
+                        }
+                    }
+                } else {
+                    res = try PlaybackImporter.shared.performImport(
+                        dbURL: dbURL,
+                        songsDirURL: songsDirURL,
+                        selectedSetlists: setlistsToImport,
+                        matchByContentKey: matchMap,
+                        alsoSaveSongsToLibrary: saveSongsToLibrary
+                    ) { prog, status in
+                        DispatchQueue.main.async {
+                            self.importProgress = prog
+                            self.importStatusText = status
+                        }
                     }
                 }
                 await MainActor.run {
-                    LibraryBrowserManager.shared.refreshSetlists()
+                    if isLibraryScope {
+                        LibraryBrowserManager.shared.refreshSongs()
+                    } else {
+                        LibraryBrowserManager.shared.refreshSetlists()
+                        if !res.importedSongURLs.isEmpty {
+                            LibraryBrowserManager.shared.refreshSongs()
+                        }
+                    }
                     self.importResult = res
                     self.isImporting = false
                 }

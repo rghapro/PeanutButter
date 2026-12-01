@@ -2444,6 +2444,12 @@ extension RemoteControlServer {
           t = Math.max(0, Math.floor(t || 0));
           return Math.floor(t / 60) + ":" + String(t % 60).padStart(2, "0");
         }
+        function fmtBpm(v) {
+          const n = Number(v);
+          if (!Number.isFinite(n) || n <= 0) return "0";
+          const rounded = Math.round(n * 100) / 100;
+          return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(2).replace(/0$/, "");
+        }
         function fmtPan(p) {
           const n = Math.round((p || 0) * 100);
           if (Math.abs(n) < 3) return "C";
@@ -2869,7 +2875,7 @@ extension RemoteControlServer {
             const t = currentDisplayTime();
             const metaEl = document.getElementById("songMeta");
             if (metaEl) {
-              metaEl.textContent = `${Math.round(lastState.bpm)} BPM • Key ${lastState.musicalKey} • ${fmt(t)} / ${fmt(lastState.duration)}`;
+              metaEl.textContent = `${fmtBpm(lastState.bpm)} BPM • Key ${lastState.musicalKey} • ${fmt(t)} / ${fmt(lastState.duration)}`;
             }
             if (timelineMode === "waveform") {
               drawWaveform(t);
@@ -3597,7 +3603,7 @@ extension RemoteControlServer {
           document.getElementById("songTitle").textContent = s.songTitle || "Untitled";
           document.getElementById("songArtist").textContent = s.artist || "";
           document.getElementById("songMeta").textContent =
-            `${Math.round(s.bpm)} BPM • Key ${s.musicalKey} • ${fmt(s.currentTime)} / ${fmt(s.duration)}`;
+            `${fmtBpm(s.bpm)} BPM • Key ${s.musicalKey} • ${fmt(s.currentTime)} / ${fmt(s.duration)}`;
           const playBtn = document.getElementById("playBtn");
           playBtn.textContent = s.isPlaying ? "PAUSE" : "PLAY";
           playBtn.className = s.isPlaying ? "play playing" : "play";
@@ -3736,7 +3742,7 @@ extension RemoteControlServer {
 
             const metaEl = document.createElement("div");
             metaEl.className = "setlist-meta";
-            metaEl.textContent = `${Math.round(item.bpm)} BPM • ${item.musicalKey || ""}`;
+            metaEl.textContent = `${fmtBpm(item.bpm)} BPM • ${item.musicalKey || ""}`;
 
             row.appendChild(leftCol);
             row.appendChild(metaEl);

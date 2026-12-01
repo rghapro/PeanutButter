@@ -2291,15 +2291,19 @@ extension MultitrackAudioEngine {
     
     public func regenerateClickTrack() {
         if currentSong.excludesClickAndGuide { return }
+        let targetSong = currentSong
+        let targetSongId = targetSong.id
+        clickRegenerationGeneration &+= 1
+        let regenGen = clickRegenerationGeneration
         let canonicalFormat = getCanonicalProcessingFormat()
         let durationToUse: TimeInterval = {
-            if !currentSong.sections.isEmpty {
-                return currentSong.sections.map { $0.endTime }.max() ?? currentSongDuration
+            if !targetSong.sections.isEmpty {
+                return targetSong.sections.map { $0.endTime }.max() ?? currentSongDuration
             }
             return currentSongDuration > 0 ? currentSongDuration : (tracks.map { $0.duration }.max() ?? 240.0)
         }()
         
-        let suppressEndCutoff = currentSong.isContinueClickEffective(isLastSongInSetlist: currentSongIndex >= currentSetlist.songs.count - 1)
+        let suppressEndCutoff = targetSong.isContinueClickEffective(isLastSongInSetlist: currentSongIndex >= currentSetlist.songs.count - 1)
         isGeneratingClick = true
         updateGenerationStatus()
         objectWillChange.send()
@@ -2308,23 +2312,23 @@ extension MultitrackAudioEngine {
         }
         
         Task {
-            let genBuf = await Task.detached(priority: .userInitiated) { [currentSong = self.currentSong, canonicalFormat, durationToUse, subdivisions = self.clickSoloedSubdivisions, suppressEndCutoff] in
+            let genBuf = await Task.detached(priority: .userInitiated) { [targetSong, canonicalFormat, durationToUse, subdivisions = self.clickSoloedSubdivisions, suppressEndCutoff] in
                 return self.clickGenerator.generateClickBuffer(
-                    bpm: currentSong.bpm,
-                    timeSignatureNumerator: currentSong.timeSignatureNumerator,
-                    timeSignatureDenominator: currentSong.timeSignatureDenominator,
+                    bpm: targetSong.bpm,
+                    timeSignatureNumerator: targetSong.timeSignatureNumerator,
+                    timeSignatureDenominator: targetSong.timeSignatureDenominator,
                     duration: durationToUse,
-                    beatGrid: currentSong.effectiveBeatGrid(totalDuration: durationToUse),
-                    sections: currentSong.sections,
-                    soundType: currentSong.clickSound,
-                    accentEnabled: currentSong.clickAccentEnabled,
-                    quarterEnabled: currentSong.clickQuarterEnabled,
-                    eighthEnabled: currentSong.clickEighthEnabled,
-                    sixteenthEnabled: currentSong.clickSixteenthEnabled,
-                    accentVolume: currentSong.clickAccentVolume,
-                    quarterVolume: currentSong.clickQuarterVolume,
-                    eighthVolume: currentSong.clickEighthVolume,
-                    sixteenthVolume: currentSong.clickSixteenthVolume,
+                    beatGrid: targetSong.effectiveBeatGrid(totalDuration: durationToUse),
+                    sections: targetSong.sections,
+                    soundType: targetSong.clickSound,
+                    accentEnabled: targetSong.clickAccentEnabled,
+                    quarterEnabled: targetSong.clickQuarterEnabled,
+                    eighthEnabled: targetSong.clickEighthEnabled,
+                    sixteenthEnabled: targetSong.clickSixteenthEnabled,
+                    accentVolume: targetSong.clickAccentVolume,
+                    quarterVolume: targetSong.clickQuarterVolume,
+                    eighthVolume: targetSong.clickEighthVolume,
+                    sixteenthVolume: targetSong.clickSixteenthVolume,
                     soloedSubdivisions: subdivisions,
                     suppressEndCutoff: suppressEndCutoff,
                     format: canonicalFormat
@@ -2332,19 +2336,21 @@ extension MultitrackAudioEngine {
             }.value
             
             await MainActor.run {
-                self.isGeneratingClick = false
-                if let buf = genBuf {
-                    if self.currentSong.id == currentSong.id && !self.currentSong.excludesClickAndGuide {
-                        self.generatedClickBuffers[currentSong.id] = buf
-                        if self.uploadedClickBuffers[currentSong.id] == nil {
+                if regenGen == self.clickRegenerationGeneration {
+                    self.isGeneratingClick = false
+                }
+                if let buf = genBuf, regenGen == self.clickRegenerationGeneration {
+                    if self.currentSong.id == targetSongId && !self.currentSong.excludesClickAndGuide {
+                        self.generatedClickBuffers[targetSongId] = buf
+                        if self.uploadedClickBuffers[targetSongId] == nil {
                             self.currentSong.clickSource = .generated
                         }
                         if self.currentSong.clickSource == .generated {
                             self.applyClickBuffer()
                         }
-                    } else if let idx = self.currentSetlist.songs.firstIndex(where: { $0.id == currentSong.id }),
+                    } else if let idx = self.currentSetlist.songs.firstIndex(where: { $0.id == targetSongId }),
                               !self.currentSetlist.songs[idx].excludesClickAndGuide {
-                        self.generatedClickBuffers[currentSong.id] = buf
+                        self.generatedClickBuffers[targetSongId] = buf
                     }
                 }
                 self.updateGenerationStatus()
@@ -2355,10 +2361,12 @@ extension MultitrackAudioEngine {
     
     public func regenerateGuideTrack() {
         if currentSong.excludesClickAndGuide { return }
+        let targetSong = currentSong
+        let targetSongId = targetSong.id
         let canonicalFormat = getCanonicalProcessingFormat()
         let durationToUse: TimeInterval = {
-            if !currentSong.sections.isEmpty {
-                return currentSong.sections.map { $0.endTime }.max() ?? currentSongDuration
+            if !targetSong.sections.isEmpty {
+                return targetSong.sections.map { $0.endTime }.max() ?? currentSongDuration
             }
             return currentSongDuration > 0 ? currentSongDuration : (tracks.map { $0.duration }.max() ?? 240.0)
         }()
@@ -2370,27 +2378,27 @@ extension MultitrackAudioEngine {
         let lMode: LoopMode = loopAct ? self.loopMode : .none
         let singleRem = (loopAct && lMode == .single) ? self.singleLoopRemaining : 0
         let queuedSec = self.queuedNextSection
-        let nextCue = resolvedNextSongSectionCue(forSongAt: currentSongIndex, song: currentSong, duration: durationToUse)
+        let nextCue = resolvedNextSongSectionCue(forSongAt: currentSongIndex, song: targetSong, duration: durationToUse)
         
-        let activeDirectionalCues = currentSong.directionalCues.filter { !isDirectionalCueTrimmedOut($0) }
+        let activeDirectionalCues = targetSong.directionalCues.filter { !isDirectionalCueTrimmedOut($0) }
         let guideSoloed = self.guideSoloedSubChannels
         isGeneratingGuide = true
         updateGenerationStatus()
         objectWillChange.send()
         
         Task {
-            let genResult = await Task.detached(priority: .userInitiated) { [currentSong = self.currentSong, activeDirectionalCues, canonicalFormat, durationToUse, loopAct, loopedSec, lMode, singleRem, queuedSec, nextCue, guideSoloed] in
+            let genResult = await Task.detached(priority: .userInitiated) { [targetSong, activeDirectionalCues, canonicalFormat, durationToUse, loopAct, loopedSec, lMode, singleRem, queuedSec, nextCue, guideSoloed] in
                 return GuideAudioGenerator.shared.generateGuideBufferWithMeterEvents(
-                    sections: currentSong.sections,
+                    sections: targetSong.sections,
                     directionalCues: activeDirectionalCues,
-                    bpm: currentSong.bpm,
-                    timeSignatureNumerator: currentSong.timeSignatureNumerator,
-                    timeSignatureDenominator: currentSong.timeSignatureDenominator,
+                    bpm: targetSong.bpm,
+                    timeSignatureNumerator: targetSong.timeSignatureNumerator,
+                    timeSignatureDenominator: targetSong.timeSignatureDenominator,
                     duration: durationToUse,
-                    beatGrid: currentSong.effectiveBeatGrid(totalDuration: durationToUse),
-                    voice: currentSong.guideVoice,
-                    fallbackVoice: currentSong.guideFallbackVoice,
-                    countInEnabled: currentSong.guideCountInEnabled,
+                    beatGrid: targetSong.effectiveBeatGrid(totalDuration: durationToUse),
+                    voice: targetSong.guideVoice,
+                    fallbackVoice: targetSong.guideFallbackVoice,
+                    countInEnabled: targetSong.guideCountInEnabled,
                     queuedNextSection: queuedSec,
                     loopedSection: loopedSec,
                     isLoopActive: loopAct,
@@ -2398,12 +2406,12 @@ extension MultitrackAudioEngine {
                     singleLoopRemaining: singleRem,
                     nextSongFirstSection: nextCue?.section,
                     nextSongCueTargetTime: nextCue?.targetTime,
-                    sectionsVolume: currentSong.guideSectionsVolume,
-                    sectionsEnabled: currentSong.guideSectionsEnabled,
-                    directionsVolume: currentSong.guideDirectionsVolume,
-                    directionsEnabled: currentSong.guideDirectionsEnabled,
-                    fallbackVolume: currentSong.guideFallbackVolume,
-                    fallbackEnabled: currentSong.guideFallbackEnabled,
+                    sectionsVolume: targetSong.guideSectionsVolume,
+                    sectionsEnabled: targetSong.guideSectionsEnabled,
+                    directionsVolume: targetSong.guideDirectionsVolume,
+                    directionsEnabled: targetSong.guideDirectionsEnabled,
+                    fallbackVolume: targetSong.guideFallbackVolume,
+                    fallbackEnabled: targetSong.guideFallbackEnabled,
                     soloedSubChannels: guideSoloed,
                     format: canonicalFormat
                 )
@@ -2413,25 +2421,24 @@ extension MultitrackAudioEngine {
                 if regenGen == self.guideRegenerationGeneration {
                     self.isGeneratingGuide = false
                 }
-                if let res = genResult {
-                    if self.currentSong.id == currentSong.id {
-                        if regenGen == self.guideRegenerationGeneration &&
-                           !self.currentSong.excludesClickAndGuide &&
+                if let res = genResult, regenGen == self.guideRegenerationGeneration {
+                    if self.currentSong.id == targetSongId {
+                        if !self.currentSong.excludesClickAndGuide &&
                            self.currentLiveGuideLoopState() == targetGuideState {
-                            self.generatedGuideBuffers[currentSong.id] = res.buffer
-                            self.generatedGuideLoopStates[currentSong.id] = targetGuideState
-                            self.guideCueMeterEvents[currentSong.id] = res.meterEvents
-                            if self.uploadedGuideBuffers[currentSong.id] == nil {
+                            self.generatedGuideBuffers[targetSongId] = res.buffer
+                            self.generatedGuideLoopStates[targetSongId] = targetGuideState
+                            self.guideCueMeterEvents[targetSongId] = res.meterEvents
+                            if self.uploadedGuideBuffers[targetSongId] == nil {
                                 self.currentSong.guideSource = .generated
                             }
                             self.applyGuideBuffer()
                         }
-                    } else if let idx = self.currentSetlist.songs.firstIndex(where: { $0.id == currentSong.id }),
+                    } else if let idx = self.currentSetlist.songs.firstIndex(where: { $0.id == targetSongId }),
                               !self.currentSetlist.songs[idx].excludesClickAndGuide,
                               targetGuideState == self.expectedDefaultGuideLoopState(forSongAt: idx, song: self.currentSetlist.songs[idx], duration: durationToUse) {
-                        self.generatedGuideBuffers[currentSong.id] = res.buffer
-                        self.generatedGuideLoopStates[currentSong.id] = targetGuideState
-                        self.guideCueMeterEvents[currentSong.id] = res.meterEvents
+                        self.generatedGuideBuffers[targetSongId] = res.buffer
+                        self.generatedGuideLoopStates[targetSongId] = targetGuideState
+                        self.guideCueMeterEvents[targetSongId] = res.meterEvents
                     }
                 }
                 self.updateGenerationStatus()

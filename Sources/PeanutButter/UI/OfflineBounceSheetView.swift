@@ -350,55 +350,56 @@ public struct OfflineBounceSheetView: View {
         panel.allowedContentTypes = [UTType(filenameExtension: selectedFormat.fileExtension) ?? .audio]
         panel.message = "Choose destination for Session Reference Track"
 
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            Task { @MainActor in
+                let chosenIds = selectedSongIds
+                errorText = nil
+                isBouncing = true
+                progressValue = 0.0
+                statusText = "Preparing offline bounce..."
+                engine.referenceBounceError = nil
+                engine.isBouncingReference = true
+                engine.referenceBounceProgress = 0.0
+                engine.referenceBounceStatus = "Preparing offline bounce..."
 
-        let chosenIds = selectedSongIds
-        errorText = nil
-        isBouncing = true
-        progressValue = 0.0
-        statusText = "Preparing offline bounce..."
-        engine.referenceBounceError = nil
-        engine.isBouncingReference = true
-        engine.referenceBounceProgress = 0.0
-        engine.referenceBounceStatus = "Preparing offline bounce..."
-
-        Task {
-            do {
-                try await OfflineBounceEngine.bounceSessionReference(
-                    engine: engine,
-                    includedSongIds: chosenIds,
-                    includeClick: includeClick,
-                    includeGuide: includeGuide,
-                    format: selectedFormat,
-                    outputURL: url,
-                    progress: { p, msg in
-                        Task { @MainActor in
-                            self.progressValue = p
-                            self.statusText = msg
-                            engine.referenceBounceProgress = p
-                            engine.referenceBounceStatus = msg
+                do {
+                    try await OfflineBounceEngine.bounceSessionReference(
+                        engine: engine,
+                        includedSongIds: chosenIds,
+                        includeClick: includeClick,
+                        includeGuide: includeGuide,
+                        format: selectedFormat,
+                        outputURL: url,
+                        progress: { p, msg in
+                            Task { @MainActor in
+                                self.progressValue = p
+                                self.statusText = msg
+                                engine.referenceBounceProgress = p
+                                engine.referenceBounceStatus = msg
+                            }
                         }
+                    )
+                    isBouncing = false
+                    engine.isBouncingReference = false
+                    engine.referenceBounceProgress = 1.0
+                    engine.referenceBounceStatus = "Reference Export Complete!"
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    if !engine.isBouncingReference {
+                        engine.referenceBounceStatus = ""
                     }
-                )
-                isBouncing = false
-                engine.isBouncingReference = false
-                engine.referenceBounceProgress = 1.0
-                engine.referenceBounceStatus = "Reference Export Complete!"
-                NSWorkspace.shared.activateFileViewerSelecting([url])
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
-                if !engine.isBouncingReference {
-                    engine.referenceBounceStatus = ""
-                }
-            } catch {
-                isBouncing = false
-                errorText = error.localizedDescription
-                engine.isBouncingReference = false
-                engine.referenceBounceError = error.localizedDescription
-                engine.referenceBounceStatus = "Export failed: \(error.localizedDescription)"
-                try? await Task.sleep(nanoseconds: 4_000_000_000)
-                if !engine.isBouncingReference {
-                    engine.referenceBounceStatus = ""
-                    engine.referenceBounceError = nil
+                } catch {
+                    isBouncing = false
+                    errorText = error.localizedDescription
+                    engine.isBouncingReference = false
+                    engine.referenceBounceError = error.localizedDescription
+                    engine.referenceBounceStatus = "Export failed: \(error.localizedDescription)"
+                    try? await Task.sleep(nanoseconds: 4_000_000_000)
+                    if !engine.isBouncingReference {
+                        engine.referenceBounceStatus = ""
+                        engine.referenceBounceError = nil
+                    }
                 }
             }
         }
@@ -412,41 +413,42 @@ public struct OfflineBounceSheetView: View {
         panel.prompt = "Export Practice Tracks"
         panel.message = "Choose a folder for the song practice mixes"
 
-        guard panel.runModal() == .OK, let folderURL = panel.url else { return }
+        panel.begin { response in
+            guard response == .OK, let folderURL = panel.url else { return }
+            Task { @MainActor in
+                let song = effectiveSong
+                let instruments = PracticeInstrument.allCases.filter { selectedInstruments.contains($0) }
 
-        let song = effectiveSong
-        let trackBuffers = engine.tracksWithBuffersForBounce(song: song)
-        let instruments = PracticeInstrument.allCases.filter { selectedInstruments.contains($0) }
+                errorText = nil
+                isBouncing = true
+                progressValue = 0.0
+                statusText = "Rendering practice tracks..."
 
-        errorText = nil
-        isBouncing = true
-        progressValue = 0.0
-        statusText = "Rendering practice tracks..."
-
-        Task {
-            do {
-                let urls = try await OfflineBounceEngine.bouncePracticeTracks(
-                    song: song,
-                    trackBuffers: trackBuffers,
-                    instruments: instruments,
-                    includeClick: includeClick,
-                    includeGuide: includeGuide,
-                    format: selectedFormat,
-                    outputDirectory: folderURL,
-                    progress: { p, msg in
-                        Task { @MainActor in
-                            self.progressValue = p
-                            self.statusText = msg
+                do {
+                    let trackBuffers = await engine.resolveTracksWithBuffersForBounce(song: song)
+                    let urls = try await OfflineBounceEngine.bouncePracticeTracks(
+                        song: song,
+                        trackBuffers: trackBuffers,
+                        instruments: instruments,
+                        includeClick: includeClick,
+                        includeGuide: includeGuide,
+                        format: selectedFormat,
+                        outputDirectory: folderURL,
+                        progress: { p, msg in
+                            Task { @MainActor in
+                                self.progressValue = p
+                                self.statusText = msg
+                            }
                         }
+                    )
+                    isBouncing = false
+                    if let first = urls.first {
+                        NSWorkspace.shared.activateFileViewerSelecting([first])
                     }
-                )
-                isBouncing = false
-                if let first = urls.first {
-                    NSWorkspace.shared.activateFileViewerSelecting([first])
+                } catch {
+                    isBouncing = false
+                    errorText = error.localizedDescription
                 }
-            } catch {
-                isBouncing = false
-                errorText = error.localizedDescription
             }
         }
     }

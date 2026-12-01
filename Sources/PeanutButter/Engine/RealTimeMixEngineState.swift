@@ -30,6 +30,9 @@ public struct RenderTrackEntry: @unchecked Sendable {
     public var peakIndex: Int
     public let leftPtr: UnsafePointer<Float>
     public let rightPtr: UnsafePointer<Float>
+    public let leftInt16Ptr: UnsafePointer<Int16>?
+    public let rightInt16Ptr: UnsafePointer<Int16>?
+    public let int16Scale: Float
     public let frameLength: Int64
     public let gainL: Float
     public let gainR: Float
@@ -43,6 +46,9 @@ public struct RenderTrackEntry: @unchecked Sendable {
         peakIndex: Int = 0,
         leftPtr: UnsafePointer<Float>,
         rightPtr: UnsafePointer<Float>,
+        leftInt16Ptr: UnsafePointer<Int16>? = nil,
+        rightInt16Ptr: UnsafePointer<Int16>? = nil,
+        int16Scale: Float = 1.0,
         frameLength: Int64,
         gainL: Float,
         gainR: Float,
@@ -55,6 +61,9 @@ public struct RenderTrackEntry: @unchecked Sendable {
         self.peakIndex = peakIndex
         self.leftPtr = leftPtr
         self.rightPtr = rightPtr
+        self.leftInt16Ptr = leftInt16Ptr
+        self.rightInt16Ptr = rightInt16Ptr
+        self.int16Scale = int16Scale
         self.frameLength = frameLength
         self.gainL = gainL
         self.gainR = gainR
@@ -69,7 +78,7 @@ public struct RenderTrackEntry: @unchecked Sendable {
 /// Guarantees 100.000% sample-accurate synchronization across 26+ stems with zero `memcpy` audio copies, zero RT heap
 /// allocations, and zero ARC reference-count traffic on the CoreAudio thread.
 public final class RealTimeMixEngineState: @unchecked Sendable {
-    private static let emptyFloatPtr: UnsafePointer<Float> = {
+    static let emptyFloatPtr: UnsafePointer<Float> = {
         let p = UnsafeMutablePointer<Float>.allocate(capacity: 1)
         p.initialize(to: 0.0)
         return UnsafePointer(p)
@@ -251,8 +260,17 @@ public final class RealTimeMixEngineState: @unchecked Sendable {
     private var transitionAnnouncementOutChL: Int = 2
     private var transitionAnnouncementOutChR: Int = 3
     private var transitionAnnouncementArmed: Bool = true
+    private let int16ScratchCapacity: Int = 8192
+    private let int16ScratchL: UnsafeMutablePointer<Float>
+    private let int16ScratchR: UnsafeMutablePointer<Float>
 
     public init() {
+        let i16L = UnsafeMutablePointer<Float>.allocate(capacity: 8192)
+        i16L.initialize(repeating: 0.0, count: 8192)
+        let i16R = UnsafeMutablePointer<Float>.allocate(capacity: 8192)
+        i16R.initialize(repeating: 0.0, count: 8192)
+        self.int16ScratchL = i16L
+        self.int16ScratchR = i16R
         let tc = 512
         let sc = 1024
         let dummyT = Self.dummyTrackEntry
@@ -317,6 +335,8 @@ public final class RealTimeMixEngineState: @unchecked Sendable {
         accumTrackPeaksR.deinitialize(count: peakCapacity); accumTrackPeaksR.deallocate()
         blockTrackPeaksL.deinitialize(count: peakCapacity); blockTrackPeaksL.deallocate()
         blockTrackPeaksR.deinitialize(count: peakCapacity); blockTrackPeaksR.deallocate()
+        int16ScratchL.deinitialize(count: int16ScratchCapacity); int16ScratchL.deallocate()
+        int16ScratchR.deinitialize(count: int16ScratchCapacity); int16ScratchR.deallocate()
     }
     
     public func setRedundancy(enabled: Bool, channelIndex: Int) {
@@ -982,6 +1002,9 @@ public final class RealTimeMixEngineState: @unchecked Sendable {
                     peakIndex: old.peakIndex,
                     leftPtr: old.leftPtr,
                     rightPtr: old.rightPtr,
+                    leftInt16Ptr: old.leftInt16Ptr,
+                    rightInt16Ptr: old.rightInt16Ptr,
+                    int16Scale: old.int16Scale,
                     frameLength: old.frameLength,
                     gainL: gainL,
                     gainR: gainR,
@@ -1030,6 +1053,9 @@ public final class RealTimeMixEngineState: @unchecked Sendable {
                     peakIndex: old.peakIndex,
                     leftPtr: old.leftPtr,
                     rightPtr: old.rightPtr,
+                    leftInt16Ptr: old.leftInt16Ptr,
+                    rightInt16Ptr: old.rightInt16Ptr,
+                    int16Scale: old.int16Scale,
                     frameLength: old.frameLength,
                     gainL: g.gainL,
                     gainR: g.gainR,
@@ -1478,35 +1504,73 @@ public final class RealTimeMixEngineState: @unchecked Sendable {
                     let chR = min(entry.outChannelR, numChannels - 1)
                     let dstL = channelPointers[chL].advanced(by: outOffset)
                     let dstR = channelPointers[chR].advanced(by: outOffset)
-                    let srcL = entry.leftPtr.advanced(by: Int(readFrame))
-                    let srcR = entry.rightPtr.advanced(by: Int(readFrame))
 
                     let validPeakIdx = entry.peakIndex >= 0 && entry.peakIndex < localPeakCount
                     var pL = validPeakIdx ? bPeaksL[entry.peakIndex] : 0.0
                     var pR = validPeakIdx ? bPeaksR[entry.peakIndex] : 0.0
 
-                    mixSingleChannel(
-                        src: srcL,
-                        dst: dstL,
-                        avail: avail,
-                        preMasterGain: preMasterGL,
-                        gain: gainL,
-                        ch: chL,
-                        writeAudio: true,
-                        markMusic: markMusic,
-                        peakOut: &pL
-                    )
-                    mixSingleChannel(
-                        src: srcR,
-                        dst: dstR,
-                        avail: avail,
-                        preMasterGain: preMasterGR,
-                        gain: gainR,
-                        ch: chR,
-                        writeAudio: (chR != chL || dstR != dstL),
-                        markMusic: markMusic,
-                        peakOut: &pR
-                    )
+                    if let i16L = entry.leftInt16Ptr, let i16R = entry.rightInt16Ptr {
+                        var scale = entry.int16Scale
+                        let writeR = (chR != chL || dstR != dstL)
+                        var done = 0
+                        while done < avail {
+                            let chunk = min(int16ScratchCapacity, avail - done)
+                            let vLen = vDSP_Length(chunk)
+                            vDSP_vflt16(i16L.advanced(by: Int(readFrame) + done), 1, int16ScratchL, 1, vLen)
+                            vDSP_vsmul(int16ScratchL, 1, &scale, int16ScratchL, 1, vLen)
+                            vDSP_vflt16(i16R.advanced(by: Int(readFrame) + done), 1, int16ScratchR, 1, vLen)
+                            vDSP_vsmul(int16ScratchR, 1, &scale, int16ScratchR, 1, vLen)
+                            mixSingleChannel(
+                                src: UnsafePointer(int16ScratchL),
+                                dst: dstL.advanced(by: done),
+                                avail: chunk,
+                                preMasterGain: preMasterGL,
+                                gain: gainL,
+                                ch: chL,
+                                writeAudio: true,
+                                markMusic: markMusic,
+                                peakOut: &pL
+                            )
+                            mixSingleChannel(
+                                src: UnsafePointer(int16ScratchR),
+                                dst: dstR.advanced(by: done),
+                                avail: chunk,
+                                preMasterGain: preMasterGR,
+                                gain: gainR,
+                                ch: chR,
+                                writeAudio: writeR,
+                                markMusic: markMusic,
+                                peakOut: &pR
+                            )
+                            done += chunk
+                        }
+                    } else {
+                        let srcL = entry.leftPtr.advanced(by: Int(readFrame))
+                        let srcR = entry.rightPtr.advanced(by: Int(readFrame))
+
+                        mixSingleChannel(
+                            src: srcL,
+                            dst: dstL,
+                            avail: avail,
+                            preMasterGain: preMasterGL,
+                            gain: gainL,
+                            ch: chL,
+                            writeAudio: true,
+                            markMusic: markMusic,
+                            peakOut: &pL
+                        )
+                        mixSingleChannel(
+                            src: srcR,
+                            dst: dstR,
+                            avail: avail,
+                            preMasterGain: preMasterGR,
+                            gain: gainR,
+                            ch: chR,
+                            writeAudio: (chR != chL || dstR != dstL),
+                            markMusic: markMusic,
+                            peakOut: &pR
+                        )
+                    }
 
                     if validPeakIdx {
                         bPeaksL[entry.peakIndex] = pL

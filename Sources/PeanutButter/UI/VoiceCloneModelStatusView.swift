@@ -34,7 +34,7 @@ struct VoiceCloneModelStatusView: View {
         if VoiceCloneModelManager.isPlatformSupported {
             content
                 .onAppear {
-                    modelManager.refreshState()
+                    modelManager.refreshStateAsync()
                 }
         }
     }

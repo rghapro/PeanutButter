@@ -446,7 +446,7 @@ extension MultitrackAudioEngine {
     }
 
     static func pcmBufferByteSize(_ buffer: AVAudioPCMBuffer) -> Int64 {
-        Int64(buffer.frameLength) * Int64(max(1, buffer.format.channelCount)) * Int64(MemoryLayout<Float>.size)
+        CompactPCMBuffer.byteSize(of: buffer)
     }
 
     func estimatedResidentPCMBytes(for songId: UUID) -> Int64 {
@@ -1109,6 +1109,7 @@ extension MultitrackAudioEngine {
 
         let canonicalFormat = targetFormat ?? getCanonicalProcessingFormat()
         let targetSR = canonicalFormat.sampleRate
+        let useCompactInt16 = shouldUseCompactInt16Buffers
         let stub = makeSilentStub(format: canonicalFormat)
         let activeSongId = currentSong.id
 
@@ -1137,13 +1138,13 @@ extension MultitrackAudioEngine {
                         songBuffersCache[songId] = updated
                     }
                     let hasMismatchedStem = existing.contains {
-                        $0.buffer.frameLength > 100 && abs($0.buffer.format.sampleRate - targetSR) >= 1.0
+                        $0.buffer.frameLength > 100 && (abs($0.buffer.format.sampleRate - targetSR) >= 1.0 || CompactPCMBuffer.isCompactInt16($0.buffer) != useCompactInt16)
                     }
                     let hasMismatchedClick = (uploadedClickBuffers[songId].map {
-                        $0.frameLength > 100 && abs($0.format.sampleRate - targetSR) >= 1.0
+                        $0.frameLength > 100 && (abs($0.format.sampleRate - targetSR) >= 1.0 || CompactPCMBuffer.isCompactInt16($0) != useCompactInt16)
                     } ?? false)
                     let hasMismatchedGuide = (uploadedGuideBuffers[songId].map {
-                        $0.frameLength > 100 && abs($0.format.sampleRate - targetSR) >= 1.0
+                        $0.frameLength > 100 && (abs($0.format.sampleRate - targetSR) >= 1.0 || CompactPCMBuffer.isCompactInt16($0) != useCompactInt16)
                     } ?? false)
                     if hasMismatchedStem || hasMismatchedClick || hasMismatchedGuide {
                         deferredInMemorySongIds.append(songId)
@@ -1157,7 +1158,7 @@ extension MultitrackAudioEngine {
         var workItems: [BufferResampleItem] = []
 
         func enqueueIfNeeded(_ buf: AVAudioPCMBuffer) -> UInt? {
-            guard buf.frameLength > 100 && abs(buf.format.sampleRate - targetSR) >= 1.0 else {
+            guard buf.frameLength > 100 && (abs(buf.format.sampleRate - targetSR) >= 1.0 || CompactPCMBuffer.isCompactInt16(buf) != useCompactInt16) else {
                 return nil
             }
             let key = UInt(bitPattern: ObjectIdentifier(buf))
@@ -1266,6 +1267,7 @@ extension MultitrackAudioEngine {
                 startBackgroundInMemorySongRenormalization(
                     songIds: deferredInMemorySongIds,
                     targetSR: targetSR,
+                    useCompactInt16: useCompactInt16,
                     generation: generation
                 )
             }
@@ -1287,7 +1289,7 @@ extension MultitrackAudioEngine {
         }
         objectWillChange.send()
 
-        activeSampleRateRenormalizationTask = Task.detached(priority: .userInitiated) { [weak self, workItems, targetSR, generation, activeSongId, pristineKeyByTrackId, channelOnlyKeyByTrackId, activeCacheKeyByTrackId, uploadedClickKey, uploadedGuideKey, transformLookup, completionBanner, shouldRestartActiveHydration, deferredInMemorySongIds] in
+        activeSampleRateRenormalizationTask = Task.detached(priority: .userInitiated) { [weak self, workItems, targetSR, useCompactInt16, generation, activeSongId, pristineKeyByTrackId, channelOnlyKeyByTrackId, activeCacheKeyByTrackId, uploadedClickKey, uploadedGuideKey, transformLookup, completionBanner, shouldRestartActiveHydration, deferredInMemorySongIds] in
             guard let dstFormat = AVAudioFormat(standardFormatWithSampleRate: targetSR, channels: 2) else { return }
 
             let maxConcurrency = max(2, min(6, ProcessInfo.processInfo.activeProcessorCount))
@@ -1301,7 +1303,7 @@ extension MultitrackAudioEngine {
                     nextIndex += 1
                     group.addTask {
                         if Task.isCancelled { return nil }
-                        let converted = PlaybackFileManager.normalizeBuffer(item.bufferRef.buffer, to: dstFormat)
+                        let converted = PlaybackFileManager.normalizeBuffer(item.bufferRef.buffer, to: dstFormat, compactInt16: useCompactInt16)
                         if Task.isCancelled { return nil }
                         return (item.key, SendablePCMBufferRef(converted))
                     }
@@ -1315,7 +1317,7 @@ extension MultitrackAudioEngine {
                         nextIndex += 1
                         group.addTask {
                             if Task.isCancelled { return nil }
-                            let converted = PlaybackFileManager.normalizeBuffer(item.bufferRef.buffer, to: dstFormat)
+                            let converted = PlaybackFileManager.normalizeBuffer(item.bufferRef.buffer, to: dstFormat, compactInt16: useCompactInt16)
                             if Task.isCancelled { return nil }
                             return (item.key, SendablePCMBufferRef(converted))
                         }
@@ -1336,7 +1338,8 @@ extension MultitrackAudioEngine {
                     keyChangeSignature: lookup.keyChangeSignature,
                     trackIds: lookup.trackIds,
                     canonicalFormat: dstFormat,
-                    isCancelled: { Task.isCancelled }
+                    isCancelled: { Task.isCancelled },
+                    compactInt16: useCompactInt16
                 ) {
                     var refs: [UUID: SendablePCMBufferRef] = [:]
                     refs.reserveCapacity(loaded.count)
@@ -1498,6 +1501,7 @@ extension MultitrackAudioEngine {
                     self.startBackgroundInMemorySongRenormalization(
                         songIds: deferredInMemorySongIds,
                         targetSR: targetSR,
+                        useCompactInt16: useCompactInt16,
                         generation: generation
                     )
                 }
@@ -1508,10 +1512,11 @@ extension MultitrackAudioEngine {
     private func startBackgroundInMemorySongRenormalization(
         songIds: [UUID],
         targetSR: Double,
+        useCompactInt16: Bool,
         generation: UInt64
     ) {
         backgroundSampleRateRenormalizationTask?.cancel()
-        backgroundSampleRateRenormalizationTask = Task.detached(priority: .utility) { [weak self, songIds, targetSR, generation] in
+        backgroundSampleRateRenormalizationTask = Task.detached(priority: .utility) { [weak self, songIds, targetSR, useCompactInt16, generation] in
             guard let dstFormat = AVAudioFormat(standardFormatWithSampleRate: targetSR, channels: 2) else { return }
             let maxConcurrency = max(1, min(2, ProcessInfo.processInfo.activeProcessorCount / 2))
 
@@ -1532,7 +1537,7 @@ extension MultitrackAudioEngine {
                     var seen: Set<UInt> = []
                     var items: [BufferResampleItem] = []
                     func enqueue(_ buf: AVAudioPCMBuffer) -> UInt? {
-                        guard buf.frameLength > 100 && abs(buf.format.sampleRate - targetSR) >= 1.0 else {
+                        guard buf.frameLength > 100 && (abs(buf.format.sampleRate - targetSR) >= 1.0 || CompactPCMBuffer.isCompactInt16(buf) != useCompactInt16) else {
                             return nil
                         }
                         let key = UInt(bitPattern: ObjectIdentifier(buf))
@@ -1567,7 +1572,7 @@ extension MultitrackAudioEngine {
                             nextIndex += 1
                             group.addTask {
                                 if Task.isCancelled { return nil }
-                                let converted = PlaybackFileManager.normalizeBuffer(item.bufferRef.buffer, to: dstFormat)
+                                let converted = PlaybackFileManager.normalizeBuffer(item.bufferRef.buffer, to: dstFormat, compactInt16: useCompactInt16)
                                 if Task.isCancelled { return nil }
                                 return (item.key, SendablePCMBufferRef(converted))
                             }
@@ -1581,7 +1586,7 @@ extension MultitrackAudioEngine {
                                 nextIndex += 1
                                 group.addTask {
                                     if Task.isCancelled { return nil }
-                                    let converted = PlaybackFileManager.normalizeBuffer(item.bufferRef.buffer, to: dstFormat)
+                                    let converted = PlaybackFileManager.normalizeBuffer(item.bufferRef.buffer, to: dstFormat, compactInt16: useCompactInt16)
                                     if Task.isCancelled { return nil }
                                     return (item.key, SendablePCMBufferRef(converted))
                                 }

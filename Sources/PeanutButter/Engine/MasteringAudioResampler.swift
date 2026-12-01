@@ -26,9 +26,10 @@ public enum MasteringAudioResampler {
     }
 
     public static func convertBuffer(
-        _ sourceBuffer: AVAudioPCMBuffer,
+        _ inputBuffer: AVAudioPCMBuffer,
         to targetFormat: AVAudioFormat
     ) -> AVAudioPCMBuffer? {
+        let sourceBuffer = CompactPCMBuffer.expandToFloat32(inputBuffer)
         if sourceBuffer.format == targetFormat {
             return sourceBuffer
         }

@@ -428,7 +428,11 @@ extension MultitrackAudioEngine {
                 effectiveBuf = buf
             }
             
-            guard effectiveBuf.frameLength > 1, let floatData = effectiveBuf.floatChannelData else { continue }
+            guard effectiveBuf.frameLength > 1 else { continue }
+            let isInt16 = CompactPCMBuffer.isCompactInt16(effectiveBuf)
+            let floatData = effectiveBuf.floatChannelData
+            let int16Data = effectiveBuf.int16ChannelData
+            guard floatData != nil || int16Data != nil else { continue }
             let dur = Double(effectiveBuf.frameLength) / effectiveBuf.format.sampleRate
             if dur > maxBufDur { maxBufDur = dur }
             
@@ -476,9 +480,27 @@ extension MultitrackAudioEngine {
                 gainR = gain
             }
             
-            let leftPtr = floatData[0]
-            let rightPtr = effectiveBuf.format.channelCount > 1 ? floatData[1] : floatData[0]
-            
+            let leftPtr: UnsafePointer<Float>
+            let rightPtr: UnsafePointer<Float>
+            let leftInt16Ptr: UnsafePointer<Int16>?
+            let rightInt16Ptr: UnsafePointer<Int16>?
+            let int16Scale: Float
+            if isInt16, let i16 = int16Data {
+                leftPtr = RealTimeMixEngineState.emptyFloatPtr
+                rightPtr = RealTimeMixEngineState.emptyFloatPtr
+                leftInt16Ptr = UnsafePointer(i16[0])
+                rightInt16Ptr = UnsafePointer(effectiveBuf.format.channelCount > 1 ? i16[1] : i16[0])
+                int16Scale = CompactPCMBuffer.peakScale(for: effectiveBuf) / 32767.0
+            } else if let fData = floatData {
+                leftPtr = UnsafePointer(fData[0])
+                rightPtr = UnsafePointer(effectiveBuf.format.channelCount > 1 ? fData[1] : fData[0])
+                leftInt16Ptr = nil
+                rightInt16Ptr = nil
+                int16Scale = 1.0
+            } else {
+                continue
+            }
+
             let (nextOutL, nextOutR) = resolvePhysicalOutputChannels(for: bus?.physicalOutputChannel ?? "Out 1/2", isMono: bus?.isMono ?? false)
             let isNextTimelineAligned = (isNextGuide && nextSong.guideSource == .generated) || (isNextClick && nextSong.clickSource == .generated)
 
@@ -487,6 +509,9 @@ extension MultitrackAudioEngine {
                 trackId: track.id,
                 leftPtr: leftPtr,
                 rightPtr: rightPtr,
+                leftInt16Ptr: leftInt16Ptr,
+                rightInt16Ptr: rightInt16Ptr,
+                int16Scale: int16Scale,
                 frameLength: Int64(effectiveBuf.frameLength),
                 gainL: gainL,
                 gainR: gainR,
@@ -562,11 +587,28 @@ extension MultitrackAudioEngine {
             guard let ch = channels[track.id],
                   let buf = ch.buffer,
                   buf.frameLength > 0,
-                  buf.frameLength <= 100 || abs(buf.format.sampleRate - sampleRate) < 1.0,
-                  let floatData = buf.floatChannelData else { continue }
-            
-            let leftPtr = floatData[0]
-            let rightPtr = buf.format.channelCount > 1 ? floatData[1] : floatData[0]
+                  buf.frameLength <= 100 || abs(buf.format.sampleRate - sampleRate) < 1.0 else { continue }
+
+            let leftPtr: UnsafePointer<Float>
+            let rightPtr: UnsafePointer<Float>
+            let leftInt16Ptr: UnsafePointer<Int16>?
+            let rightInt16Ptr: UnsafePointer<Int16>?
+            let int16Scale: Float
+            if CompactPCMBuffer.isCompactInt16(buf), let i16 = buf.int16ChannelData {
+                leftPtr = RealTimeMixEngineState.emptyFloatPtr
+                rightPtr = RealTimeMixEngineState.emptyFloatPtr
+                leftInt16Ptr = UnsafePointer(i16[0])
+                rightInt16Ptr = UnsafePointer(buf.format.channelCount > 1 ? i16[1] : i16[0])
+                int16Scale = CompactPCMBuffer.peakScale(for: buf) / 32767.0
+            } else if let floatData = buf.floatChannelData {
+                leftPtr = UnsafePointer(floatData[0])
+                rightPtr = UnsafePointer(buf.format.channelCount > 1 ? floatData[1] : floatData[0])
+                leftInt16Ptr = nil
+                rightInt16Ptr = nil
+                int16Scale = 1.0
+            } else {
+                continue
+            }
             let isClickOrGuide = Self.isClickOrGuideTrack(track)
             
             let cat = StemCategory.category(for: track.name, role: track.role)
@@ -579,6 +621,9 @@ extension MultitrackAudioEngine {
                 trackId: track.id,
                 leftPtr: leftPtr,
                 rightPtr: rightPtr,
+                leftInt16Ptr: leftInt16Ptr,
+                rightInt16Ptr: rightInt16Ptr,
+                int16Scale: int16Scale,
                 frameLength: Int64(buf.frameLength),
                 gainL: ch.effectiveGainL,
                 gainR: ch.effectiveGainR,

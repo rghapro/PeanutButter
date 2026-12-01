@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 public enum SetlistNavScreen {
     case main
     case newSetlist
+    case saveAsNew
     case setlistDetail
     case setlistsBrowser
     case librarySetlistDetail
@@ -22,6 +23,8 @@ public struct SetlistMenuPopoverView: View {
     
     // New Setlist form state (Photo 1)
     @State private var newSetlistName: String = ""
+    @State private var saveAsNewName: String = ""
+    @State private var saveAsNewNotes: String = ""
     @State private var newSetlistDate: Date = Date()
     @State private var newSetlistServiceType: String = ""
     @State private var newSetlistTime: Date = {
@@ -66,6 +69,8 @@ public struct SetlistMenuPopoverView: View {
                 mainSetlistsView
             case .newSetlist:
                 newSetlistView
+            case .saveAsNew:
+                saveAsNewView
             case .setlistDetail:
                 setlistDetailView
             case .setlistsBrowser:
@@ -391,7 +396,12 @@ public struct SetlistMenuPopoverView: View {
                         
                         // Save As New
                         menuRow(title: "Save As New", showChevron: true) {
-                            saveSessionAsNew()
+                            let baseName = engine.currentSetlist.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                            saveAsNewName = baseName.isEmpty ? "Untitled Session" : "\(baseName) Copy"
+                            saveAsNewNotes = ""
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                currentScreen = .saveAsNew
+                            }
                         }
 
                         switch currentSetlistLocation {
@@ -494,6 +504,126 @@ public struct SetlistMenuPopoverView: View {
         }
     }
     
+    // MARK: - Save As New View
+
+    private var saveAsNewView: some View {
+        let isCloud = (currentSetlistLocation == .cloud && library.cloudSetlistsDirectory != nil)
+        let isSaveEnabled = !saveAsNewName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        return VStack(spacing: 0) {
+            HStack {
+                Button(action: {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        currentScreen = .main
+                    }
+                }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text("Back")
+                            .font(.system(size: 14))
+                    }
+                    .foregroundColor(Color(red: 0.28, green: 0.68, blue: 0.98))
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                Text("Save As New")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundColor(.white)
+
+                Spacer()
+
+                Color.clear
+                    .frame(width: 48, height: 1)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
+            Divider()
+                .background(Color.white.opacity(0.12))
+
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 14) {
+                    VStack(spacing: 0) {
+                        HStack {
+                            Text("Name")
+                                .font(.system(size: 13.5))
+                                .foregroundColor(.white)
+
+                            Spacer()
+
+                            TextField("Setlist Name", text: $saveAsNewName)
+                                .font(.system(size: 13.5))
+                                .multilineTextAlignment(.trailing)
+                                .textFieldStyle(.plain)
+                                .foregroundColor(.white)
+                                .frame(maxWidth: 185)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 11)
+
+                        rowDivider
+
+                        HStack {
+                            Text("Destination")
+                                .font(.system(size: 13.5))
+                                .foregroundColor(.white)
+
+                            Spacer()
+
+                            HStack(spacing: 5) {
+                                Image(systemName: isCloud ? "icloud" : "internaldrive")
+                                    .font(.system(size: 12, weight: .medium))
+                                Text(isCloud ? "Cloud Library" : "Local Library")
+                                    .font(.system(size: 12.5, weight: .medium))
+                            }
+                            .foregroundColor(isCloud ? Color(red: 0.28, green: 0.68, blue: 0.98) : Color(white: 0.72))
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 11)
+
+                        if isCloud {
+                            rowDivider
+
+                            HStack {
+                                Text("Notes")
+                                    .font(.system(size: 13.5))
+                                    .foregroundColor(.white)
+
+                                Spacer()
+
+                                TextField("Optional", text: $saveAsNewNotes)
+                                    .font(.system(size: 13.5))
+                                    .multilineTextAlignment(.trailing)
+                                    .textFieldStyle(.plain)
+                                    .foregroundColor(.white)
+                                    .frame(maxWidth: 185)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 11)
+                        }
+                    }
+                    .background(Color(red: 0.16, green: 0.17, blue: 0.19))
+                    .cornerRadius(10)
+
+                    Button(action: {
+                        commitSaveSessionAsNew()
+                    }) {
+                        Text(isCloud ? "Save to Cloud Library" : "Save to Local Library")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 9)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!isSaveEnabled)
+                }
+                .padding(16)
+            }
+        }
+    }
+
     // MARK: - 2. New Setlist View (Matching Photo 1)
     
     private var newSetlistView: some View {
@@ -1724,29 +1854,55 @@ public struct SetlistMenuPopoverView: View {
         engine.saveQuickSession(changeDescription: changeDescription)
     }
     
-    private func saveSessionAsNew() {
-        let panel = NSSavePanel()
-        panel.treatsFilePackagesAsDirectories = false
-        if let sessionType = UTType(filenameExtension: "pbsession") {
-            panel.allowedContentTypes = [sessionType]
+    private func commitSaveSessionAsNew() {
+        let isCloud = (currentSetlistLocation == .cloud && library.cloudSetlistsDirectory != nil)
+        guard let targetDir = isCloud ? library.cloudSetlistsDirectory : library.setlistsDirectory else {
+            statusMessage = "Cloud Library is not connected."
+            return
         }
-        let defaultName = engine.currentSetlist.name.isEmpty ? "Untitled Session" : engine.currentSetlist.name
-        panel.nameFieldStringValue = LibraryBrowserManager.sanitizedPackageFilename(defaultName, ext: "pbsession")
-        panel.message = "Save Playback Session File (.pbsession)"
-        panel.prompt = "Save Session"
-        
-        if panel.runModal() == .OK, let url = panel.url {
-            let revisionId = UUID()
-            engine.clearSaveAndCloudUpdateIndicators(revisionId: revisionId, targetURLs: [url])
-            onDismiss()
-            Task { @MainActor in
-                do {
-                    try await engine.saveSessionAsync(to: url, revisionId: revisionId)
-                    library.refreshSetlists()
-                } catch {
-                    print("Save error: \(error.localizedDescription)")
-                }
+        let trimmedName = saveAsNewName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalName = trimmedName.isEmpty ? "Untitled Session" : trimmedName
+        let trimmedNotes = saveAsNewNotes.trimmingCharacters(in: .whitespacesAndNewlines)
+        let changeDescription: String? = (isCloud && !trimmedNotes.isEmpty) ? trimmedNotes : nil
+
+        let destURL = uniqueSessionURL(baseName: finalName, in: targetDir)
+        let prev = engine.currentSetlist
+        engine.currentSetlist = Setlist(
+            name: finalName,
+            date: prev.date,
+            serviceType: prev.serviceType,
+            scheduledDate: prev.scheduledDate,
+            songs: prev.songs
+        )
+
+        let revisionId = UUID()
+        engine.clearSaveAndCloudUpdateIndicators(revisionId: revisionId, targetURLs: [destURL])
+        onDismiss()
+        Task { @MainActor in
+            do {
+                try await engine.saveSessionAsync(to: destURL, changeDescription: changeDescription, revisionId: revisionId)
+                library.refreshSetlists()
+            } catch {
+                print("Save error: \(error.localizedDescription)")
             }
+        }
+    }
+
+    private func uniqueSessionURL(baseName: String, in directory: URL) -> URL {
+        let fm = FileManager.default
+        let primary = LibraryBrowserManager.sanitizedPackageFilename(baseName, ext: "pbsession")
+        let primaryURL = directory.appendingPathComponent(primary)
+        if !fm.fileExists(atPath: primaryURL.path) {
+            return primaryURL
+        }
+        let stem = URL(fileURLWithPath: primary).deletingPathExtension().lastPathComponent
+        var counter = 2
+        while true {
+            let candidate = directory.appendingPathComponent("\(stem) (\(counter)).pbsession")
+            if !fm.fileExists(atPath: candidate.path) {
+                return candidate
+            }
+            counter += 1
         }
     }
 

@@ -106,20 +106,38 @@ public final class PadLibraryManager: ObservableObject, @unchecked Sendable {
             }
         }
         
-        try? FileManager.default.createDirectory(at: customPadsDirectory, withIntermediateDirectories: true)
-        
-        reloadPacks()
+        if customPadsDirectoryOverride != nil {
+            try? FileManager.default.createDirectory(at: customPadsDirectory, withIntermediateDirectories: true)
+            reloadPacks()
+        } else {
+            self.availablePacks = Self.bundledPacks
+            Task.detached(priority: .utility) { [weak self] in
+                guard let self else { return }
+                try? FileManager.default.createDirectory(at: self.customPadsDirectory, withIntermediateDirectories: true)
+                self.reloadPacks()
+            }
+        }
+    }
+
+    private static var bundledPacks: [PadSoundPack] {
+        [
+            PadSoundPack(id: "simple", name: "Simple", subtitle: "PeanutButterPads", isBundled: true),
+            PadSoundPack(id: "soft", name: "Soft", subtitle: "PeanutButterPads", isBundled: true)
+        ]
     }
     
     public var activePack: PadSoundPack {
         resolvePack(for: activePackId) ?? availablePacks.first ?? PadSoundPack(id: "simple", name: "Simple", subtitle: "PeanutButterPads", isBundled: true)
     }
+
+    public func reloadPacksAsync() {
+        Task.detached(priority: .utility) { [weak self] in
+            self?.reloadPacks()
+        }
+    }
     
     public func reloadPacks() {
-        var packs: [PadSoundPack] = [
-            PadSoundPack(id: "simple", name: "Simple", subtitle: "PeanutButterPads", isBundled: true),
-            PadSoundPack(id: "soft", name: "Soft", subtitle: "PeanutButterPads", isBundled: true)
-        ]
+        var packs: [PadSoundPack] = Self.bundledPacks
         
         // Scan custom pads folder (Local Application Support + optional Cloud Pads)
         let fm = FileManager.default

@@ -29,32 +29,44 @@ public final class AudioSampleBank: @unchecked Sendable {
     private var bufferCache: [String: AVAudioPCMBuffer] = [:]
     private var ritaPhraseCache: [String: SpokenPhraseData] = [:]
     private var customPhraseCache: [String: SpokenPhraseData] = [:]
+    private var cachedAudioBaseURL: URL??
+    private var cachedHasSampledClicks: Bool?
+    private var cachedHasSampledGuides: Bool?
     
     private init() {}
     
     // MARK: - Resource Directory Resolution
     
     public func audioBaseURL() -> URL? {
+        if let cached = lock.withLock({ cachedAudioBaseURL }) {
+            return cached
+        }
+
         let fm = FileManager.default
+        var resolved: URL? = nil
         
         // 1. App Bundle Resources
         if let resURL = Bundle.main.resourceURL {
             let audioInRes = resURL.appendingPathComponent("Audio")
             if fm.fileExists(atPath: audioInRes.path) {
-                return audioInRes
-            }
-            if fm.fileExists(atPath: resURL.appendingPathComponent("Click").path) {
-                return resURL
+                resolved = audioInRes
+            } else if fm.fileExists(atPath: resURL.appendingPathComponent("Click").path) {
+                resolved = resURL
             }
         }
         
         // 2. Relative to working directory in development / testing
-        let localAudio = URL(fileURLWithPath: "Sources/PeanutButter/Resources/Audio")
-        if fm.fileExists(atPath: localAudio.path) {
-            return localAudio
+        if resolved == nil {
+            let localAudio = URL(fileURLWithPath: "Sources/PeanutButter/Resources/Audio")
+            if fm.fileExists(atPath: localAudio.path) {
+                resolved = localAudio
+            }
         }
-        
-        return nil
+
+        lock.withLock {
+            cachedAudioBaseURL = .some(resolved)
+        }
+        return resolved
     }
     
     // MARK: - Pad Audio Sample Loading
@@ -259,34 +271,48 @@ public final class AudioSampleBank: @unchecked Sendable {
     /// On a fresh open-source download (without MultiTracks WAVs), this returns false
     /// and the app defaults cleanly to synthesized clicks.
     public var hasSampledClicks: Bool {
+        if let cached = lock.withLock({ cachedHasSampledClicks }) {
+            return cached
+        }
         let fm = FileManager.default
-        if let base = audioBaseURL(),
+        let base = audioBaseURL()
+        var found = false
+        if let base,
            fm.fileExists(atPath: base.appendingPathComponent("Click/New Click -  Classic-accents.wav").path) {
-            return true
+            found = true
+        } else if let res = Bundle.main.resourceURL,
+                  fm.fileExists(atPath: res.appendingPathComponent("Audio/Click/New Click -  Classic-accents.wav").path) {
+            found = true
         }
-        if let res = Bundle.main.resourceURL,
-           fm.fileExists(atPath: res.appendingPathComponent("Audio/Click/New Click -  Classic-accents.wav").path) {
-            return true
+        lock.withLock {
+            cachedHasSampledClicks = found
         }
-        return false
+        return found
     }
 
     /// True when the local/bundled Rita Guide WAVs are present on disk.
     /// On a fresh open-source download (without MultiTracks WAVs), this returns false
     /// so Rita is hidden from the voice menus.
     public var hasSampledGuides: Bool {
+        if let cached = lock.withLock({ cachedHasSampledGuides }) {
+            return cached
+        }
         let fm = FileManager.default
-        if let base = audioBaseURL(),
+        let base = audioBaseURL()
+        var found = false
+        if let base,
            fm.fileExists(atPath: base.appendingPathComponent("Song Sections").path) ||
            fm.fileExists(atPath: base.appendingPathComponent("Dynamic Cues").path) {
-            return true
+            found = true
+        } else if let res = Bundle.main.resourceURL,
+                  fm.fileExists(atPath: res.appendingPathComponent("Audio/Song Sections").path) ||
+                  fm.fileExists(atPath: res.appendingPathComponent("Audio/Dynamic Cues").path) {
+            found = true
         }
-        if let res = Bundle.main.resourceURL,
-           fm.fileExists(atPath: res.appendingPathComponent("Audio/Song Sections").path) ||
-           fm.fileExists(atPath: res.appendingPathComponent("Audio/Dynamic Cues").path) {
-            return true
+        lock.withLock {
+            cachedHasSampledGuides = found
         }
-        return false
+        return found
     }
     
     private func clickFilename(for sound: ClickSoundType, subdivision: ClickSubdivision) -> String? {

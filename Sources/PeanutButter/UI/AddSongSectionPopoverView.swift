@@ -317,9 +317,7 @@ public struct AddSongSectionPopoverView: View {
             ))
 
             // Sections actually in the song (excluding Click Sections)
-            let sourceSections = !engine.currentSong.defaultSections.isEmpty
-                ? engine.currentSong.defaultSections
-                : engine.currentSong.sections
+            let sourceSections = engine.currentSong.songMapSourceSections
 
             for sec in sourceSections where !sec.effectiveIsClickSection {
                 results.append(SectionPresetItem(
@@ -380,9 +378,7 @@ public struct AddSongSectionPopoverView: View {
         }
 
         // Append any custom section labels used in this song that aren't in the standard list
-        let sourceSections = !engine.currentSong.defaultSections.isEmpty
-            ? engine.currentSong.defaultSections
-            : engine.currentSong.sections
+        let sourceSections = engine.currentSong.songMapSourceSections
         for sec in sourceSections where !sec.effectiveIsClickSection {
             let key = sec.name.trimmingCharacters(in: .whitespaces).lowercased()
             if !key.isEmpty && !seenNames.contains(key) {

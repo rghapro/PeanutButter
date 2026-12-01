@@ -962,6 +962,7 @@ public struct WaveformTimelineView: View {
                 midiCues: visibleMIDICues,
                 liveSections: liveSections,
                 pixelsPerSecond: pixelsPerSecond,
+                totalContentWidth: totalContentWidth,
                 totalHeight: geo.size.height,
                 laneHeight: laneHeight,
                 showSMPTECueOnLane: engine.isSMPTEEnabled || (engine.isEditSMPTEMode && engine.isEditDrawerOpen && engine.selectedEditDrawerItem == .smpte),
@@ -3257,6 +3258,7 @@ struct TimelineCuesLaneLayerView: View, Equatable {
     let midiCues: [MIDICue]
     let liveSections: [SongSection]
     let pixelsPerSecond: CGFloat
+    let totalContentWidth: CGFloat
     let totalHeight: CGFloat
     let laneHeight: CGFloat
     let showSMPTECueOnLane: Bool
@@ -3299,6 +3301,7 @@ struct TimelineCuesLaneLayerView: View, Equatable {
         lhs.midiCues == rhs.midiCues &&
         lhs.liveSections == rhs.liveSections &&
         lhs.pixelsPerSecond == rhs.pixelsPerSecond &&
+        lhs.totalContentWidth == rhs.totalContentWidth &&
         lhs.totalHeight == rhs.totalHeight &&
         lhs.laneHeight == rhs.laneHeight &&
         lhs.showSMPTECueOnLane == rhs.showSMPTECueOnLane &&
@@ -3386,55 +3389,78 @@ struct TimelineCuesLaneLayerView: View, Equatable {
         let isAnyCueInteractiveMode = isEditAutomationMode || isEditDirectionalCuesMode || isEditMIDICuesMode || isEditSMPTEMode
         
         if !isAnyCueInteractiveMode {
-            // Fast single-layer Canvas pass during normal playback/viewing and section editing
-            Canvas { context, _ in
-                let autoColor = Color(red: 0.25, green: 0.88, blue: 0.45)
-                for point in automationPoints {
-                    let isTrimmedOut = engine.isAutomationPointTrimmedOut(point)
-                    if isTrimmedOut && !isEditingArrangement { continue }
-                    let cueX = CGFloat(engine.displayTime(forAutomationPoint: point)) * pixelsPerSecond
-                    let rect = CGRect(x: cueX - 3.5, y: upperRowY - 3.5, width: 7.0, height: 7.0)
-                    context.fill(Path(ellipseIn: rect), with: .color(autoColor.opacity(isTrimmedOut ? 0.32 : 1.0)))
-                }
-                
-                let dirColor = Color(red: 0.0, green: 0.85, blue: 0.98)
-                for cue in directionalCues {
-                    let isTrimmedOut = engine.isDirectionalCueTrimmedOut(cue)
-                    if isTrimmedOut && !isEditingArrangement { continue }
-                    let cueX = CGFloat(engine.displayTime(forDirectionalCue: cue)) * pixelsPerSecond
-                    var diamond = Path()
-                    diamond.move(to: CGPoint(x: cueX, y: upperRowY - 4.5))
-                    diamond.addLine(to: CGPoint(x: cueX + 4.5, y: upperRowY))
-                    diamond.addLine(to: CGPoint(x: cueX, y: upperRowY + 4.5))
-                    diamond.addLine(to: CGPoint(x: cueX - 4.5, y: upperRowY))
-                    diamond.closeSubpath()
-                    context.fill(diamond, with: .color(dirColor.opacity(isTrimmedOut ? 0.32 : 1.0)))
-                }
-                
-                if showSMPTECueOnLane, let smpte = smpteCue {
-                    let cueX = CGFloat(smpte.time) * pixelsPerSecond
-                    var diamond = Path()
-                    diamond.move(to: CGPoint(x: cueX, y: upperRowY - 4.8))
-                    diamond.addLine(to: CGPoint(x: cueX + 4.8, y: upperRowY))
-                    diamond.addLine(to: CGPoint(x: cueX, y: upperRowY + 4.8))
-                    diamond.addLine(to: CGPoint(x: cueX - 4.8, y: upperRowY))
-                    diamond.closeSubpath()
-                    context.fill(diamond, with: .color(autoColor))
-                }
-                
-                for cue in midiCues {
-                    let isTrimmedOut = engine.isMIDICueTrimmedOut(cue)
-                    if isTrimmedOut && !isEditingArrangement { continue }
-                    let cueX = CGFloat(engine.displayTime(forMIDICue: cue)) * pixelsPerSecond
-                    var tri = Path()
-                    tri.move(to: CGPoint(x: cueX, y: lowerRowY - 3.5))
-                    tri.addLine(to: CGPoint(x: cueX + 5.0, y: lowerRowY + 3.5))
-                    tri.addLine(to: CGPoint(x: cueX - 5.0, y: lowerRowY + 3.5))
-                    tri.closeSubpath()
-                    context.fill(tri, with: .color(cue.bus.color.opacity(isTrimmedOut ? 0.32 : 1.0)))
+            // Horizontally tiled Canvas pass during normal playback/viewing and section editing
+            // (keeps each Canvas well below macOS Metal's 16,384 px / 8,192 pt @2x texture limit)
+            let tileWidth: CGFloat = 2048
+            let safeTotalWidth = max(1, totalContentWidth)
+            let tileCount = max(1, Int(ceil(safeTotalWidth / tileWidth)))
+            let autoColor = Color(red: 0.25, green: 0.88, blue: 0.45)
+            let dirColor = Color(red: 0.0, green: 0.85, blue: 0.98)
+            
+            HStack(spacing: 0) {
+                ForEach(0..<tileCount, id: \.self) { tileIndex in
+                    let tileStartX = CGFloat(tileIndex) * tileWidth
+                    let thisTileWidth = min(tileWidth, safeTotalWidth - tileStartX)
+                    let tileEndX = tileStartX + thisTileWidth
+                    Canvas { context, _ in
+                        let margin: CGFloat = 16
+                        for point in automationPoints {
+                            let isTrimmedOut = engine.isAutomationPointTrimmedOut(point)
+                            if isTrimmedOut && !isEditingArrangement { continue }
+                            let rawX = CGFloat(engine.displayTime(forAutomationPoint: point)) * pixelsPerSecond
+                            guard rawX >= tileStartX - margin && rawX <= tileEndX + margin else { continue }
+                            let cueX = rawX - tileStartX
+                            let rect = CGRect(x: cueX - 3.5, y: upperRowY - 3.5, width: 7.0, height: 7.0)
+                            context.fill(Path(ellipseIn: rect), with: .color(autoColor.opacity(isTrimmedOut ? 0.32 : 1.0)))
+                        }
+                        
+                        for cue in directionalCues {
+                            let isTrimmedOut = engine.isDirectionalCueTrimmedOut(cue)
+                            if isTrimmedOut && !isEditingArrangement { continue }
+                            let rawX = CGFloat(engine.displayTime(forDirectionalCue: cue)) * pixelsPerSecond
+                            guard rawX >= tileStartX - margin && rawX <= tileEndX + margin else { continue }
+                            let cueX = rawX - tileStartX
+                            var diamond = Path()
+                            diamond.move(to: CGPoint(x: cueX, y: upperRowY - 4.5))
+                            diamond.addLine(to: CGPoint(x: cueX + 4.5, y: upperRowY))
+                            diamond.addLine(to: CGPoint(x: cueX, y: upperRowY + 4.5))
+                            diamond.addLine(to: CGPoint(x: cueX - 4.5, y: upperRowY))
+                            diamond.closeSubpath()
+                            context.fill(diamond, with: .color(dirColor.opacity(isTrimmedOut ? 0.32 : 1.0)))
+                        }
+                        
+                        if showSMPTECueOnLane, let smpte = smpteCue {
+                            let rawX = CGFloat(smpte.time) * pixelsPerSecond
+                            if rawX >= tileStartX - margin && rawX <= tileEndX + margin {
+                                let cueX = rawX - tileStartX
+                                var diamond = Path()
+                                diamond.move(to: CGPoint(x: cueX, y: upperRowY - 4.8))
+                                diamond.addLine(to: CGPoint(x: cueX + 4.8, y: upperRowY))
+                                diamond.addLine(to: CGPoint(x: cueX, y: upperRowY + 4.8))
+                                diamond.addLine(to: CGPoint(x: cueX - 4.8, y: upperRowY))
+                                diamond.closeSubpath()
+                                context.fill(diamond, with: .color(autoColor))
+                            }
+                        }
+                        
+                        for cue in midiCues {
+                            let isTrimmedOut = engine.isMIDICueTrimmedOut(cue)
+                            if isTrimmedOut && !isEditingArrangement { continue }
+                            let rawX = CGFloat(engine.displayTime(forMIDICue: cue)) * pixelsPerSecond
+                            guard rawX >= tileStartX - margin && rawX <= tileEndX + margin else { continue }
+                            let cueX = rawX - tileStartX
+                            var tri = Path()
+                            tri.move(to: CGPoint(x: cueX, y: lowerRowY - 3.5))
+                            tri.addLine(to: CGPoint(x: cueX + 5.0, y: lowerRowY + 3.5))
+                            tri.addLine(to: CGPoint(x: cueX - 5.0, y: lowerRowY + 3.5))
+                            tri.closeSubpath()
+                            context.fill(tri, with: .color(cue.bus.color.opacity(isTrimmedOut ? 0.32 : 1.0)))
+                        }
+                    }
+                    .frame(width: thisTileWidth, height: totalHeight)
                 }
             }
-            .frame(height: totalHeight, alignment: .topLeading)
+            .frame(width: safeTotalWidth, height: totalHeight, alignment: .topLeading)
             .allowsHitTesting(false)
         } else {
         ZStack(alignment: .topLeading) {

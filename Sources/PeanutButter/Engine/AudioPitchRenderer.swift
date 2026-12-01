@@ -43,17 +43,18 @@ public enum AudioPitchRenderer {
         guard totalFrames > 0 else { return sourceBuffer }
         
         // Ensure standard non-interleaved Float32 PCM format before passing channel pointers to C++
+        let expandedSource = CompactPCMBuffer.expandToFloat32(sourceBuffer)
         let workingBuffer: AVAudioPCMBuffer
-        if sourceBuffer.format.commonFormat == .pcmFormatFloat32 && !sourceBuffer.format.isInterleaved,
-           sourceBuffer.floatChannelData != nil {
-            workingBuffer = sourceBuffer
+        if expandedSource.format.commonFormat == .pcmFormatFloat32 && !expandedSource.format.isInterleaved,
+           expandedSource.floatChannelData != nil {
+            workingBuffer = expandedSource
         } else {
             guard let targetFormat = AVAudioFormat(
-                standardFormatWithSampleRate: sourceBuffer.format.sampleRate,
-                channels: sourceBuffer.format.channelCount
+                standardFormatWithSampleRate: expandedSource.format.sampleRate,
+                channels: expandedSource.format.channelCount
             ),
-                  let converter = AVAudioConverter(from: sourceBuffer.format, to: targetFormat),
-                  let converted = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: sourceBuffer.frameLength) else {
+                  let converter = AVAudioConverter(from: expandedSource.format, to: targetFormat),
+                  let converted = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: expandedSource.frameLength) else {
                 throw NSError(
                     domain: "PlaybackPitch",
                     code: -1,
@@ -159,17 +160,18 @@ public enum AudioPitchRenderer {
         }
 
         // Ensure standard Float32 non-interleaved format
+        let expandedSource = CompactPCMBuffer.expandToFloat32(sourceBuffer)
         let workingBuffer: AVAudioPCMBuffer
-        if sourceBuffer.format.commonFormat == .pcmFormatFloat32 && !sourceBuffer.format.isInterleaved,
-           sourceBuffer.floatChannelData != nil {
-            workingBuffer = sourceBuffer
+        if expandedSource.format.commonFormat == .pcmFormatFloat32 && !expandedSource.format.isInterleaved,
+           expandedSource.floatChannelData != nil {
+            workingBuffer = expandedSource
         } else {
             guard let targetFormat = AVAudioFormat(
                 standardFormatWithSampleRate: sampleRate,
-                channels: sourceBuffer.format.channelCount
+                channels: expandedSource.format.channelCount
             ),
-                  let converter = AVAudioConverter(from: sourceBuffer.format, to: targetFormat),
-                  let converted = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: sourceBuffer.frameLength) else {
+                  let converter = AVAudioConverter(from: expandedSource.format, to: targetFormat),
+                  let converted = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: expandedSource.frameLength) else {
                 throw NSError(
                     domain: "PlaybackPitch",
                     code: -1,

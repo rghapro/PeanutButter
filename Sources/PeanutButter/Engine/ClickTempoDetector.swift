@@ -26,11 +26,12 @@ public final class ClickTempoDetector: Sendable {
     
     /// Analyzes an isolated Click / Metronome audio buffer and builds a sample-accurate `BeatGridMarker` map.
     public static func analyzeClickTrack(
-        clickBuffer: AVAudioPCMBuffer,
+        clickBuffer inputBuffer: AVAudioPCMBuffer,
         preferredTimeSignatureNumerator: Int = 4,
         preferredTimeSignatureDenominator: Int = 4,
         totalSongDuration: TimeInterval
     ) -> ClickTempoAnalysisResult? {
+        let clickBuffer = CompactPCMBuffer.expandToFloat32(inputBuffer)
         guard let floatData = clickBuffer.floatChannelData,
               clickBuffer.frameLength > 0 else {
             return nil

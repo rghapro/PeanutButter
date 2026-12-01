@@ -491,8 +491,18 @@ extension MultitrackAudioEngine {
         currentSong.sections[idx].playSectionGuideCue = playGuideCue
         currentSong.sections[idx].playSectionCountIn = playCountIn
         currentSong.sections[idx].includeNumberInGuide = includeNumberInGuide
+        if let defIdx = currentSong.defaultSections.firstIndex(where: { $0.id == id }) {
+            currentSong.defaultSections[defIdx].name = name
+            currentSong.defaultSections[defIdx].abbreviation = abbreviation
+            currentSong.defaultSections[defIdx].playSectionGuideCue = playGuideCue
+            currentSong.defaultSections[defIdx].playSectionCountIn = playCountIn
+            currentSong.defaultSections[defIdx].includeNumberInGuide = includeNumberInGuide
+        } else if currentSong.activeArrangementId == nil {
+            currentSong.defaultSections = currentSong.sections.filter { !$0.effectiveIsClickSection }
+        }
         if currentSongIndex >= 0 && currentSongIndex < currentSetlist.songs.count {
             currentSetlist.songs[currentSongIndex].sections = currentSong.sections
+            currentSetlist.songs[currentSongIndex].defaultSections = currentSong.defaultSections
         }
         regenerateGuideTrack()
         regenerateClickTrack()
@@ -567,6 +577,12 @@ extension MultitrackAudioEngine {
         currentSong.sections.remove(at: index)
         
         reindexArrangement()
+        if currentSong.activeArrangementId == nil {
+            currentSong.defaultSections = currentSong.sections.filter { !$0.effectiveIsClickSection }
+            if currentSongIndex >= 0 && currentSongIndex < currentSetlist.songs.count {
+                currentSetlist.songs[currentSongIndex].defaultSections = currentSong.defaultSections
+            }
+        }
         if wasLoopedOnMerged {
             loopedSection = currentSong.sections.first(where: { $0.id == prevId })
         }
@@ -1898,12 +1914,14 @@ extension MultitrackAudioEngine {
             ensureCuesTaggedToSections(in: &currentSong, rebindByCurrentTime: true)
         }
         
+        reindexArrangement()
+        if currentSong.activeArrangementId == nil {
+            currentSong.defaultSections = currentSong.sections.filter { !$0.effectiveIsClickSection }
+        }
         if currentSongIndex >= 0 && currentSongIndex < currentSetlist.songs.count {
             currentSetlist.songs[currentSongIndex].sections = currentSong.sections
             currentSetlist.songs[currentSongIndex].defaultSections = currentSong.defaultSections
         }
-        
-        reindexArrangement()
         updateArrangementWaveform()
         regenerateGuideTrack()
         regenerateClickTrack()

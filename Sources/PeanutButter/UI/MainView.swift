@@ -1825,7 +1825,12 @@ public struct MainView: View {
                                 .font(.system(size: 20, weight: .semibold))
                                 .foregroundColor(Color(white: 0.78))
                                 .overlay(alignment: .topTrailing) {
-                                    if engine.hasCloudSetlistUpdate {
+                                    if engine.isSavingSession {
+                                        ProgressView()
+                                            .controlSize(.mini)
+                                            .tint(.white)
+                                            .offset(x: 6, y: -6)
+                                    } else if engine.hasCloudSetlistUpdate {
                                         Circle()
                                             .fill(Color(red: 0.30, green: 0.88, blue: 0.98))
                                             .frame(width: 7, height: 7)
@@ -1847,7 +1852,7 @@ public struct MainView: View {
                         }
                         .buttonStyle(.plain)
                         .frame(width: 69, height: 67)
-                        .help("Setlists Menu")
+                        .help(engine.isSavingSession ? "Saving setlist..." : "Setlists Menu")
                         .popover(isPresented: $isSetlistMenuOpen, arrowEdge: .bottom) {
                             SetlistMenuPopoverView(engine: engine) {
                                 isSetlistMenuOpen = false

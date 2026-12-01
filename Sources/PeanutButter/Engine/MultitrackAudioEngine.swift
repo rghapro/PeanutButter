@@ -294,7 +294,8 @@ public final class MultitrackAudioEngine: ObservableObject {
         )
     }
 
-    /// Returns `(StemTrack, AVAudioPCMBuffer)` pairs for offline bouncing of any song in the setlist.
+    /// Returns `(StemTrack, AVAudioPCMBuffer)` pairs for offline bouncing of any song in the setlist,
+    /// substituting cached pitch/tempo-transformed buffers when the song is transposed or tempo-shifted.
     public func tracksWithBuffersForBounce(song: Song) -> [(track: StemTrack, buffer: AVAudioPCMBuffer)] {
         if song.id == currentSong.id {
             return tracks.compactMap { track in
@@ -305,10 +306,44 @@ public final class MultitrackAudioEngine: ObservableObject {
             }
         }
         rehydrateEvictedSongBuffersIfNeeded(for: song)
+        let transformed = cachedTransformedBuffers(for: song)
         if let cached = songBuffersCache[song.id] {
-            return cached.map { ($0.0, $0.1) }
+            return cached.map { (track, rawBuf) in
+                (track, transformed?[track.id] ?? rawBuf)
+            }
         }
         return []
+    }
+
+    /// Ensures pitch/tempo-transformed buffers are loaded or rendered before returning bounce buffers.
+    public func resolveTracksWithBuffersForBounce(song: Song) async -> [(track: StemTrack, buffer: AVAudioPCMBuffer)] {
+        if song.id == currentSong.id {
+            if let inFlight = transposeTasksBySong[song.id] {
+                _ = await inFlight.value
+            }
+            return tracksWithBuffersForBounce(song: song)
+        }
+
+        rehydrateEvictedSongBuffersIfNeeded(for: song)
+        if song.needsAudioTransform && cachedTransformedBuffers(for: song) == nil {
+            if let inFlight = transposeTasksBySong[song.id] {
+                _ = await inFlight.value
+            }
+            if cachedTransformedBuffers(for: song) == nil,
+               let idx = currentSetlist.songs.firstIndex(where: { $0.id == song.id }) {
+                setKeyAndTempo(
+                    semitones: song.transposeSemitones,
+                    preserveVocalFormants: song.preserveVocalFormants,
+                    tempoBPM: song.bpm,
+                    forSongIndex: idx,
+                    forceRerender: false
+                )
+                if let spawned = transposeTasksBySong[song.id] {
+                    _ = await spawned.value
+                }
+            }
+        }
+        return tracksWithBuffersForBounce(song: song)
     }
     @Published public var isEditSMPTEMode: Bool = false
     @Published public var isNudgingSMPTECue: Bool = false
@@ -610,6 +645,7 @@ public final class MultitrackAudioEngine: ObservableObject {
     
     // Unsaved Changes & Cloud Update Tracking (Setlist Menu Indicator Dot)
     @Published public var hasUnsavedChanges: Bool = false
+    @Published public internal(set) var isSavingSession: Bool = false
     @Published public var hasCloudSetlistUpdate: Bool = false
     var acknowledgedCloudRevisionIds: Set<UUID> = []
     var acknowledgedCloudModDatesByFileName: [String: Date] = [:]
@@ -738,6 +774,20 @@ public final class MultitrackAudioEngine: ObservableObject {
     var backgroundSampleRateRenormalizationTask: Task<Void, Never>? = nil
     var pendingResumeSeekTimeAfterRenormalization: TimeInterval? = nil
     var memoryWindowPolicyOverride: MemoryWindowPolicy? = nil
+    var physicalMemoryBytesOverride: UInt64? = nil
+    private static let audioBufferMemoryModeDefaultsKey = "Playback_AudioBufferMemoryMode"
+    @Published public var audioBufferMemoryMode: AudioBufferMemoryMode = {
+        if let raw = UserDefaults.standard.string(forKey: "Playback_AudioBufferMemoryMode"),
+           let mode = AudioBufferMemoryMode(rawValue: raw) {
+            return mode
+        }
+        return .automatic
+    }()
+    public var shouldUseCompactInt16Buffers: Bool {
+        audioBufferMemoryMode.shouldUseCompactInt16(
+            physicalMemoryBytes: physicalMemoryBytesOverride ?? ProcessInfo.processInfo.physicalMemory
+        )
+    }
     var lastSavedBusRoutingKey: String? = nil
     var lastSavedBusRoutingData: Data? = nil
 
@@ -931,6 +981,7 @@ public final class MultitrackAudioEngine: ObservableObject {
         }
     }
     var generatedGuideLoopStates: [UUID: GeneratedGuideLoopState] = [:]
+    var clickRegenerationGeneration: UInt64 = 0
     var guideRegenerationGeneration: UInt64 = 0
     var preGeneratingClickGuideSongIds: Set<UUID> = []
     var preGeneratingClickGuideCompletions: [UUID: [() -> Void]] = [:]
@@ -1199,36 +1250,26 @@ public final class MultitrackAudioEngine: ObservableObject {
         return AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2)!
     }
     
+    public func setAudioBufferMemoryMode(_ mode: AudioBufferMemoryMode) {
+        let wasCompact = shouldUseCompactInt16Buffers
+        audioBufferMemoryMode = mode
+        UserDefaults.standard.set(mode.rawValue, forKey: Self.audioBufferMemoryModeDefaultsKey)
+        let isCompact = shouldUseCompactInt16Buffers
+        if wasCompact != isCompact {
+            renormalizeLoadedBuffersForNewCanonicalFormat(
+                targetFormat: getCanonicalProcessingFormat(),
+                resumePlaybackAt: nil,
+                completionBanner: "Stems Quality: \(mode.displayName)",
+                forceShowResamplingBanner: true
+            )
+        } else {
+            objectWillChange.send()
+        }
+    }
+
     /// Normalizes any input buffer (mono/stereo, any sample rate) to the engine's canonical stereo format
     func normalizeBufferToCanonical(buffer: AVAudioPCMBuffer, targetFormat: AVAudioFormat) -> AVAudioPCMBuffer {
-        // Step 1: ensure 2 channels (stereo)
-        let stereoBuffer: AVAudioPCMBuffer
-        if buffer.format.channelCount == 1 {
-            let stereoFormat = AVAudioFormat(standardFormatWithSampleRate: buffer.format.sampleRate, channels: 2)!
-            if let sBuf = AVAudioPCMBuffer(pcmFormat: stereoFormat, frameCapacity: buffer.frameLength) {
-                sBuf.frameLength = buffer.frameLength
-                if let mono = buffer.floatChannelData?[0],
-                   let left = sBuf.floatChannelData?[0],
-                   let right = sBuf.floatChannelData?[1] {
-                    let bytes = Int(buffer.frameLength) * MemoryLayout<Float>.size
-                    memcpy(left, mono, bytes)
-                    memcpy(right, mono, bytes)
-                }
-                stereoBuffer = sBuf
-            } else {
-                stereoBuffer = buffer
-            }
-        } else {
-            stereoBuffer = buffer
-        }
-        
-        // Step 2: if sample rate matches canonical format, we're done
-        if stereoBuffer.format.sampleRate == targetFormat.sampleRate && stereoBuffer.format.channelCount == targetFormat.channelCount {
-            return stereoBuffer
-        }
-        
-        // Step 3: resample cleanly with MasteringAudioResampler
-        return MasteringAudioResampler.convertBuffer(stereoBuffer, to: targetFormat) ?? stereoBuffer
+        PlaybackFileManager.normalizeBuffer(buffer, to: targetFormat, compactInt16: shouldUseCompactInt16Buffers)
     }
     
     /// Loads an audio file from disk into a stem track, converting it into a sample-accurate RAM buffer

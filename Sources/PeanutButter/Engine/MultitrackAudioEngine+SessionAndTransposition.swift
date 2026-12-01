@@ -207,6 +207,8 @@ extension MultitrackAudioEngine {
 
     public func loadSong(_ song: Song) {
         songSwitchGeneration &+= 1
+        clickRegenerationGeneration &+= 1
+        guideRegenerationGeneration &+= 1
         let activeGeneration = songSwitchGeneration
         activeSongHydrationTask?.cancel()
         activeSongHydrationTask = nil
@@ -769,7 +771,8 @@ extension MultitrackAudioEngine {
                originalBPM: origBPM,
                keyChangeSignature: keyChangeSig,
                trackIds: targetTrackIds,
-               canonicalFormat: getCanonicalProcessingFormat()
+               canonicalFormat: getCanonicalProcessingFormat(),
+               compactInt16: shouldUseCompactInt16Buffers
            ) {
             cancelTransposeTask(for: targetSongId)
             transposeGeneration &+= 1
@@ -845,7 +848,8 @@ extension MultitrackAudioEngine {
         
         let sendableSnapshot = snapshot.map { ($0.0, $0.1, $0.2, SendablePCMBufferRef($0.3), $0.4) }
         let songSnapshotForSegments = song
-        let task = Task.detached(priority: .userInitiated) { [weak self, sendableSnapshot, songSnapshotForSegments, hasPitchKeyChanges, keyChangeSig, canonicalFormat, targetSongId, clampedSemitones, newPreserveFormants, targetBPM, origBPM, tempoScale, bpmHundredths, activeGeneration, taskToken, idx, forceRerender] in
+        let useCompactInt16 = shouldUseCompactInt16Buffers
+        let task = Task.detached(priority: .userInitiated) { [weak self, sendableSnapshot, songSnapshotForSegments, useCompactInt16, hasPitchKeyChanges, keyChangeSig, canonicalFormat, targetSongId, clampedSemitones, newPreserveFormants, targetBPM, origBPM, tempoScale, bpmHundredths, activeGeneration, taskToken, idx, forceRerender] in
             @Sendable func cleanupCancelledIfTokenMatches() async {
                 await MainActor.run { [weak self] in
                     guard let self = self,
@@ -942,7 +946,15 @@ extension MultitrackAudioEngine {
                 await cleanupCancelledIfTokenMatches()
                 return
             }
-            let finalRendered = rendered
+            let finalRendered: [UUID: AVAudioPCMBuffer] = {
+                guard useCompactInt16 else { return rendered }
+                var compact: [UUID: AVAudioPCMBuffer] = [:]
+                compact.reserveCapacity(rendered.count)
+                for (tid, buf) in rendered {
+                    compact[tid] = CompactPCMBuffer.compressToCompactInt16(buf)
+                }
+                return compact
+            }()
             let finalSourceLabel: String = {
                 if actualWavCount > 0 && actualM4aCount == 0 { return "WAV" }
                 if actualWavCount > 0 && actualM4aCount > 0 { return "WAV + M4A" }
@@ -2295,9 +2307,12 @@ extension MultitrackAudioEngine {
         let isAutoSave = (url.standardizedFileURL == autoSaveURL.standardizedFileURL)
         let effectiveRevisionId = isAutoSave ? currentSessionLoadedRevisionId : (revisionId ?? UUID())
 
-        if !isAutoSave, let revId = effectiveRevisionId {
+        if !isAutoSave {
             await MainActor.run {
-                _ = acknowledgedCloudRevisionIds.insert(revId)
+                self.isSavingSession = true
+                if let revId = effectiveRevisionId {
+                    _ = self.acknowledgedCloudRevisionIds.insert(revId)
+                }
             }
         }
 
@@ -2315,40 +2330,33 @@ extension MultitrackAudioEngine {
             transposedBuffersMap: transposedSnapshot
         )
 
-        try await Task.detached(priority: .userInitiated) {
-            try PlaybackFileManager.shared.exportSession(
-                setlist: payload.setlist,
-                currentSongIndex: payload.currentSongIndex,
-                allSongsData: payload.allSongsData,
-                transposedBuffersMap: payload.transposedBuffersMap,
-                to: url,
-                asDirectoryPackage: asDirectoryPackage,
-                associatedSessionPath: associatedSessionPath,
-                changeDescription: changeDescription,
-                revisionId: effectiveRevisionId
-            )
-            if recordAsLastSession, url.standardizedFileURL != autoSaveURL.standardizedFileURL {
-                do {
-                    try PlaybackFileManager.shared.exportSession(
-                        setlist: payload.setlist,
-                        currentSongIndex: payload.currentSongIndex,
-                        allSongsData: payload.allSongsData,
-                        transposedBuffersMap: payload.transposedBuffersMap,
-                        to: autoSaveURL,
-                        asDirectoryPackage: true,
-                        associatedSessionPath: url.path,
-                        changeDescription: changeDescription,
-                        revisionId: effectiveRevisionId
-                    )
-                } catch {
-                    PeanutButterLog.storage.error("Failed syncing AutoSave mirror session: \(error.localizedDescription, privacy: .public)")
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                try PlaybackFileManager.shared.exportSession(
+                    setlist: payload.setlist,
+                    currentSongIndex: payload.currentSongIndex,
+                    allSongsData: payload.allSongsData,
+                    transposedBuffersMap: payload.transposedBuffersMap,
+                    to: url,
+                    asDirectoryPackage: asDirectoryPackage,
+                    associatedSessionPath: associatedSessionPath,
+                    changeDescription: changeDescription,
+                    revisionId: effectiveRevisionId
+                )
+            }.value
+        } catch {
+            if !isAutoSave {
+                await MainActor.run {
+                    self.isSavingSession = false
                 }
             }
-        }.value
+            throw error
+        }
 
         if !isAutoSave {
             let savedModDate = LibraryBrowserManager.packageModificationDate(at: url)
             await MainActor.run {
+                self.isSavingSession = false
                 if recordAsLastSession {
                     self.currentSessionURL = url
                     UserDefaults.standard.set(url.path, forKey: "Playback_LastSessionPath")
@@ -2359,6 +2367,25 @@ extension MultitrackAudioEngine {
                 } else {
                     self.hasCloudSetlistUpdate = false
                     self.markSessionSaved()
+                }
+            }
+            if recordAsLastSession && url.standardizedFileURL != autoSaveURL.standardizedFileURL {
+                Task.detached(priority: .utility) {
+                    do {
+                        try PlaybackFileManager.shared.exportSession(
+                            setlist: payload.setlist,
+                            currentSongIndex: payload.currentSongIndex,
+                            allSongsData: payload.allSongsData,
+                            transposedBuffersMap: payload.transposedBuffersMap,
+                            to: autoSaveURL,
+                            asDirectoryPackage: true,
+                            associatedSessionPath: url.path,
+                            changeDescription: changeDescription,
+                            revisionId: effectiveRevisionId
+                        )
+                    } catch {
+                        PeanutButterLog.storage.error("Failed syncing AutoSave mirror session: \(error.localizedDescription, privacy: .public)")
+                    }
                 }
             }
         }

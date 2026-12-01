@@ -18,7 +18,7 @@ public struct SettingsMenuPopoverView: View {
     @State private var isZoomExpanded: Bool = false
     @State private var isCustomPreRoll: Bool = false
     @State private var customPreRollText: String = ""
-    @State private var installedVoices: [InstalledVoiceInfo] = GuideAudioGenerator.shared.installedVoiceList().filter { !$0.isNovelty }
+    @State private var installedVoices: [InstalledVoiceInfo] = GuideAudioGenerator.shared.cachedInstalledVoiceList().filter { !$0.isNovelty }
     @FocusState private var isRemotePasswordFocused: Bool
     
     public init(
@@ -194,6 +194,35 @@ public struct SettingsMenuPopoverView: View {
                         isPresented = false
                         onOpenBusses()
                     }
+
+                    HStack(spacing: 10) {
+                        Image(systemName: "memorychip")
+                            .font(.system(size: 12))
+                            .foregroundColor(Color(white: 0.70))
+                            .frame(width: 20)
+                        Text("Stems Quality")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                        Spacer()
+                        Picker("", selection: Binding(
+                            get: { engine.audioBufferMemoryMode },
+                            set: { val in
+                                engine.setAudioBufferMemoryMode(val)
+                                onStatus("Stems Quality: \(val.displayName)")
+                            }
+                        )) {
+                            ForEach(AudioBufferMemoryMode.menuOrder, id: \.self) { mode in
+                                Text(mode.displayName).tag(mode)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .frame(width: 108)
+                    }
+                    .help(engine.audioBufferMemoryMode.resolvedSummary())
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
                     
                     Divider()
                         .background(Color(white: 0.18))
@@ -1281,7 +1310,12 @@ public struct SettingsMenuPopoverView: View {
         .onAppear {
             isCustomPreRoll = ![1, 2, 4, 8].contains(engine.sectionPreRollLengthBars)
             customPreRollText = "\(engine.sectionPreRollLengthBars)"
-            installedVoices = GuideAudioGenerator.shared.installedVoiceList().filter { !$0.isNovelty }
+            GuideAudioGenerator.shared.refreshInstalledVoiceListAsync { voices in
+                let filtered = voices.filter { !$0.isNovelty }
+                if filtered != installedVoices {
+                    installedVoices = filtered
+                }
+            }
         }
         .onDisappear {
             remoteServer.commitPendingPassword()
@@ -1299,11 +1333,7 @@ public struct SettingsMenuPopoverView: View {
         if current.isCustom {
             return current.rawValue
         }
-        let sysId = engine.guideAudioGenerator.systemVoiceIdentifier(for: current)
-        if installedVoices.contains(where: { $0.id == sysId }) {
-            return sysId
-        }
-        return installedVoices.first?.id ?? GuideVoice.rita.rawValue
+        return engine.guideAudioGenerator.cachedSystemVoiceIdentifier(for: current, in: installedVoices) ?? GuideVoice.rita.rawValue
     }
 
     private func resolvedPreferredCloneVoice() -> GuideVoice {
@@ -1335,11 +1365,7 @@ public struct SettingsMenuPopoverView: View {
 
     private func resolvedDefaultSystemFallbackTag() -> String {
         let sysVoice = customSamples.defaultSystemFallbackVoice
-        let sysId = engine.guideAudioGenerator.systemVoiceIdentifier(for: sysVoice)
-        if installedVoices.contains(where: { $0.id == sysId }) {
-            return sysId
-        }
-        return installedVoices.first?.id ?? GuideVoice.zoe.rawValue
+        return engine.guideAudioGenerator.cachedSystemVoiceIdentifier(for: sysVoice, in: installedVoices) ?? GuideVoice.zoe.rawValue
     }
     
     private func menuRow(icon: String, title: String, action: @escaping () -> Void) -> some View {

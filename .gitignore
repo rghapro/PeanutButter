@@ -32,3 +32,19 @@ Sources/PeanutButter/Resources/Audio/Guides/*
 Sources/PeanutButter/Resources/Audio/Pads/*
 !Sources/PeanutButter/Resources/Audio/Pads/Simple/
 !Sources/PeanutButter/Resources/Audio/Pads/Soft/
+
+# Secrets, certificates, and local session/database files
+.env
+.env.*
+*.p12
+*.pem
+*.key
+*.cer
+*.mobileprovision
+*.keystore
+*.pbsession
+*.pbsong
+*.pbstems
+*.storedata
+*.sqlite
+*.sqlite3

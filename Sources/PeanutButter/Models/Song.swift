@@ -1397,6 +1397,45 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         return max(1, Int((duration / max(0.1, barDur)).rounded()))
     }
     
+    /// Returns all non-Click sections available for the Setlist / Song Map `+` picker and Click Section mirroring,
+    /// merging `defaultSections` with any additional labeled sections present in `sections` (handles legacy songs
+    /// whose `defaultSections` was frozen at `[Count Off]` before labeling).
+    public var songMapSourceSections: [SongSection] {
+        let activeNonClick = sections.filter { !$0.effectiveIsClickSection }
+        var distinctActiveMids: [TimeInterval] = []
+        for sec in activeNonClick {
+            let mid = sec.sourceAudioStartTime + sec.duration * 0.5
+            if !distinctActiveMids.contains(where: { abs($0 - mid) < 0.25 }) {
+                distinctActiveMids.append(mid)
+            }
+        }
+
+        var merged = defaultSections.filter { def in
+            guard !def.effectiveIsClickSection else { return false }
+            let defStart = def.sourceAudioStartTime
+            let defEnd = defStart + def.duration
+            let containedCount = distinctActiveMids.filter { $0 >= defStart - 0.05 && $0 <= defEnd + 0.05 }.count
+            return containedCount < 2
+        }
+        if merged.isEmpty {
+            return activeNonClick
+        }
+        var seenIds = Set(merged.map { $0.id })
+        for sec in activeNonClick {
+            if seenIds.contains(sec.id) { continue }
+            let cleanName = sec.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let alreadyMatched = merged.contains { existing in
+                existing.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == cleanName &&
+                abs(existing.sourceAudioStartTime - sec.sourceAudioStartTime) < 0.25
+            }
+            if !alreadyMatched {
+                merged.append(sec)
+                seenIds.insert(sec.id)
+            }
+        }
+        return merged
+    }
+
     /// Recomputes `measureCount` and `startMeasure` for `sections`, `defaultSections`, and `savedArrangements`
     /// using `sourceBeatGrid()` (or base `bpm` and time signature when no mid-song overrides exist).
     public mutating func reconcileSectionMeasuresWithBeatGrid() {

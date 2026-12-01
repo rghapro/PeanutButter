@@ -11,7 +11,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         expandMainWindowOnFirstLargeLaunchIfNeeded()
         DispatchQueue.main.async { [weak self] in
             self?.expandMainWindowOnFirstLargeLaunchIfNeeded()
+            GuideAudioGenerator.shared.prewarmInstalledVoices()
+            _ = PadLibraryManager.shared
             MainActor.assumeIsolated {
+                _ = VoiceCloneModelManager.shared
                 AppUpdateManager.shared.promptMoveToApplicationsIfNeeded()
             }
         }

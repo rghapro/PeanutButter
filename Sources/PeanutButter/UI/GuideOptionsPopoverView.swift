@@ -9,7 +9,7 @@ public struct GuideOptionsPopoverView: View {
     let onDismiss: () -> Void
     
     @State private var voiceFilter: String = ""
-    @State private var installedVoices: [InstalledVoiceInfo] = []
+    @State private var installedVoices: [InstalledVoiceInfo] = GuideAudioGenerator.shared.cachedInstalledVoiceList()
     @State private var previewPhase: GuideFallbackPreviewPhase = .idle
     
     public init(engine: MultitrackAudioEngine, onDismiss: @escaping () -> Void) {
@@ -26,7 +26,17 @@ public struct GuideOptionsPopoverView: View {
     }
     
     private func reloadVoices() {
-        installedVoices = engine.guideAudioGenerator.installedVoiceList()
+        if installedVoices.isEmpty {
+            let cached = engine.guideAudioGenerator.cachedInstalledVoiceList()
+            if !cached.isEmpty {
+                installedVoices = cached
+            }
+        }
+        engine.guideAudioGenerator.refreshInstalledVoiceListAsync { voices in
+            if voices != installedVoices {
+                installedVoices = voices
+            }
+        }
     }
     
     private var effectiveGuideVoice: GuideVoice {

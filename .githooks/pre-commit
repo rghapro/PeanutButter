@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+import os
+import re
+import subprocess
+import sys
+from typing import List, Optional
+
+BLOCKED_BASENAMES = {
+    ".env",
+    ".netrc",
+    "id_rsa",
+    "id_ed25519",
+}
+
+BLOCKED_EXTENSIONS = {
+    ".p12",
+    ".pem",
+    ".key",
+    ".cer",
+    ".mobileprovision",
+    ".keystore",
+    ".pbsession",
+    ".pbsong",
+    ".pbstems",
+    ".storedata",
+    ".sqlite",
+    ".sqlite3",
+}
+
+BLOCKED_PREFIXES = (
+    "Sources/PeanutButter/Resources/Audio/Click/",
+    "Sources/PeanutButter/Resources/Audio/Dynamic Cues/",
+    "Sources/PeanutButter/Resources/Audio/Song Sections/",
+)
+
+SECRET_PATTERNS = [
+    ("GitHub token", re.compile(r"(gh[pous]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})")),
+    ("OpenAI/Anthropic/Stripe key", re.compile(r"(sk-ant-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{20,}|rk_live_[A-Za-z0-9]{16,}|pk_live_[A-Za-z0-9]{16,})")),
+    ("Google/Firebase API key", re.compile(r"AIza[0-9A-Za-z_-]{35}")),
+    ("AWS access key", re.compile(r"AKIA[0-9A-Z]{16}")),
+    ("Slack token", re.compile(r"xox[baprs]-[0-9A-Za-z-]{10,}")),
+    ("HuggingFace token", re.compile(r"hf_[A-Za-z0-9]{20,}")),
+    ("Private key header", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----")),
+    (
+        "Hardcoded credential assignment",
+        re.compile(
+            r"""(?i)\b(api_key|apiKey|secret_key|access_token|private_key|apple_app_specific_password)\b\s*[:=]\s*["'](?!\s*$|your[-_ ]|placeholder|example|dummy|\$\{\{)[^"'\s]{16,}["']"""
+        ),
+    ),
+]
+
+HOME_PATH_PATTERN = re.compile(r"/Users/[A-Za-z0-9._-]+/")
+
+
+def git_output(args):
+    return subprocess.check_output(["git", *args], text=True, errors="replace")
+
+
+def is_blocked_path(path: str) -> Optional[str]:
+    base = os.path.basename(path)
+    if base in BLOCKED_BASENAMES or base.startswith(".env."):
+        return f"Blocked sensitive filename: {path}"
+    _, ext = os.path.splitext(base)
+    if ext.lower() in BLOCKED_EXTENSIONS:
+        return f"Blocked sensitive extension ({ext}): {path}"
+    for prefix in BLOCKED_PREFIXES:
+        if path.startswith(prefix):
+            return f"Blocked non-redistributable audio asset path: {path}"
+    return None
+
+
+def scan_added_lines(path: str, diff_text: str) -> List[str]:
+    findings: List[str] = []
+    current_line = 0
+    check_home_path = not (path.startswith("Tests/") or path.startswith(".githooks/"))
+
+    for raw_line in diff_text.splitlines():
+        if raw_line.startswith("@@"):
+            m = re.search(r"\+(\d+)", raw_line)
+            if m:
+                current_line = int(m.group(1))
+            continue
+        if not raw_line.startswith("+") or raw_line.startswith("+++"):
+            continue
+
+        line = raw_line[1:]
+        line_no = current_line
+        current_line += 1
+
+        if "secret-scan: ignore" in line:
+            continue
+
+        for label, pattern in SECRET_PATTERNS:
+            if pattern.search(line):
+                findings.append(f"{path}:{line_no}: matched {label}")
+
+        if check_home_path and HOME_PATH_PATTERN.search(line):
+            findings.append(f"{path}:{line_no}: hardcoded macOS home path (/Users/.../)")
+
+    return findings
+
+
+def main() -> int:
+    staged_raw = git_output(["diff", "--cached", "--name-only", "--diff-filter=ACMR"])
+    staged_files = [p for p in staged_raw.splitlines() if p.strip()]
+    if not staged_files:
+        return 0
+
+    errors: List[str] = []
+    for path in staged_files:
+        blocked = is_blocked_path(path)
+        if blocked:
+            errors.append(blocked)
+            continue
+
+        diff_text = git_output(["diff", "--cached", "-U0", "--", path])
+        errors.extend(scan_added_lines(path, diff_text))
+
+    if errors:
+        print("ERROR: pre-commit secret/asset guard blocked this commit:\n", file=sys.stderr)
+        for err in errors:
+            print(f"  - {err}", file=sys.stderr)
+        print(
+            "\nIf a line is an intentional false positive, add 'secret-scan: ignore' on that line or pass --no-verify.",
+            file=sys.stderr,
+        )
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

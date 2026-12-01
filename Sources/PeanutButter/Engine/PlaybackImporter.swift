@@ -9,6 +9,7 @@ public enum PlaybackImportScope: String, CaseIterable, Identifiable {
     case single = "Single Playlist"
     case upcoming = "Upcoming Playlists"
     case all = "All Playlists"
+    case songsToLibrary = "Songs to Library"
     public var id: String { rawValue }
 }
 
@@ -154,6 +155,24 @@ public struct PlaybackImportResult {
     public let setlistCount: Int
     public let songCount: Int
     public let linkedAudioFilesCount: Int
+    public let importedSongURLs: [URL]
+    public let isLibrarySongImport: Bool
+
+    public init(
+        importedSessionURLs: [URL],
+        setlistCount: Int,
+        songCount: Int,
+        linkedAudioFilesCount: Int,
+        importedSongURLs: [URL] = [],
+        isLibrarySongImport: Bool = false
+    ) {
+        self.importedSessionURLs = importedSessionURLs
+        self.setlistCount = setlistCount
+        self.songCount = songCount
+        self.linkedAudioFilesCount = linkedAudioFilesCount
+        self.importedSongURLs = importedSongURLs
+        self.isLibrarySongImport = isLibrarySongImport
+    }
 }
 
 public enum PlaybackImporterError: LocalizedError {
@@ -501,7 +520,7 @@ public final class PlaybackImporter {
         var result = ParsedClickSubdivisions()
         for slot in slots {
             let fnLower = slot.filename.lowercased()
-            let vol = min(1.0, max(0.0, slot.volume * 0.80))
+            let vol = min(1.0, max(0.0, slot.volume))
             let enabled = !slot.isMuted && slot.volume > 0.001
             if fnLower == "quarter" {
                 result.quarterVol = vol
@@ -564,6 +583,122 @@ public final class PlaybackImporter {
     
     // MARK: - Step 2/3: Inspect Unique Songs in Selected Setlists
     
+    public func fetchAllUniqueSongs(dbURL: URL, songsDirURL: URL, includeClickAndPad: Bool = false) throws -> [PlaybackUniqueSong] {
+        return try withReadOnlySnapshot(dbURL: dbURL) { db in
+            let keyMap = loadKeyMap(db: db)
+            let timeSigMap = loadTimeSignatureMetadataMap(db: db)
+            
+            let sql = """
+            SELECT Z_PK, COALESCE(ZTITLE, 'Untitled Song'), COALESCE(ZARTISTNAME, ''),
+                   COALESCE(ZCONTENTID, 0), COALESCE(ZCONTENTTYPEID, 0),
+                   COALESCE(ZBPM, 120.0), COALESCE(ZKEYID, 0),
+                   COALESCE(ZWORKINGCOPYARRANGEMENTID, 0), ZARTWORKDATA,
+                   ZCUSTOMNAME, COALESCE(ZSTOREDBEHAVIORTYPE, 0), ZTIMESIGNATURESDATA,
+                   COALESCE(ZSTOREDTIMESIGNATUREIDORIGINAL, 0), ZSTOREDARRANGEMENTSNAPSHOTS
+            FROM ZSONG
+            ORDER BY COALESCE(Z_PK, 0) DESC
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw PlaybackImporterError.databaseOpenFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            
+            var seenKeys = Set<String>()
+            var uniqueSongs: [PlaybackUniqueSong] = []
+            
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let songPK = sqlite3_column_int64(stmt, 0)
+                let title = columnString(stmt, 1) ?? "Untitled Song"
+                let artist = columnString(stmt, 2) ?? ""
+                let contentId = sqlite3_column_int64(stmt, 3)
+                let contentTypeId = sqlite3_column_int64(stmt, 4)
+                let bpm = sqlite3_column_double(stmt, 5)
+                let keyId = sqlite3_column_int64(stmt, 6)
+                let workingArrId = sqlite3_column_int64(stmt, 7)
+                let artwork = columnData(stmt, 8)
+                let customName = columnString(stmt, 9)
+                let behaviorType = sqlite3_column_int64(stmt, 10)
+                let timeSignaturesData = columnData(stmt, 11)
+                let storedTimeSigId = sqlite3_column_int64(stmt, 12)
+                let snapshotsData = columnData(stmt, 13)
+                
+                if Self.isClickAndPadSong(contentTypeId: contentTypeId, storedBehaviorType: behaviorType) {
+                    guard includeClickAndPad else { continue }
+                    let safeBpm = max(20.0, min(300.0, bpm > 0 ? bpm : 120.0))
+                    let ts = resolveClickAndPadTimeSignature(
+                        timeSignaturesData: timeSignaturesData,
+                        storedTimeSigId: storedTimeSigId,
+                        rawTitle: title,
+                        timeSigMap: timeSigMap
+                    )
+                    let displayTitle = resolveClickAndPadTitle(
+                        customName: customName,
+                        snapshotsData: snapshotsData,
+                        rawTitle: title,
+                        bpm: safeBpm,
+                        tsNum: ts.num,
+                        tsDen: ts.den
+                    )
+                    let arrPK = resolveWorkingArrangementPK(db: db, songPK: songPK, workingArrId: workingArrId)
+                    let arrSettings = arrPK.flatMap { fetchArrangementSettings(db: db, arrangementPK: $0) }
+                    let ambientPadEnabled = arrSettings?.includePad ?? false
+                    let effectiveKey = ambientPadEnabled ? (keyMap[keyId] ?? "C") : ""
+                    let contentKey = "clickpad|\(displayTitle.lowercased())|\(Int((safeBpm * 100.0).rounded()))|\(ts.num)/\(ts.den)|\(effectiveKey)"
+                    guard !seenKeys.contains(contentKey) else { continue }
+                    seenKeys.insert(contentKey)
+                    
+                    uniqueSongs.append(PlaybackUniqueSong(
+                        id: contentKey,
+                        representativeSongPK: songPK,
+                        title: displayTitle,
+                        artist: "",
+                        contentId: contentId,
+                        contentTypeId: contentTypeId,
+                        bpm: safeBpm,
+                        musicalKey: effectiveKey,
+                        artworkData: nil,
+                        tracks: [],
+                        isClickAndPad: true,
+                        timeSignatureNumerator: ts.num,
+                        timeSignatureDenominator: ts.den
+                    ))
+                    continue
+                }
+                
+                let contentKey = Self.makeContentKey(contentTypeId: contentTypeId, contentId: contentId, title: title, artist: artist)
+                guard !seenKeys.contains(contentKey) else { continue }
+                seenKeys.insert(contentKey)
+                
+                let arrPK = resolveWorkingArrangementPK(db: db, songPK: songPK, workingArrId: workingArrId)
+                let tracks = arrPK.map {
+                    fetchTrackSlots(db: db, arrangementPK: $0, songsDirURL: songsDirURL, contentTypeId: contentTypeId, contentId: contentId)
+                } ?? []
+                let firstTS = parseTimeSignaturesJSON(timeSignaturesData).first
+                
+                uniqueSongs.append(PlaybackUniqueSong(
+                    id: contentKey,
+                    representativeSongPK: songPK,
+                    title: title,
+                    artist: artist,
+                    contentId: contentId,
+                    contentTypeId: contentTypeId,
+                    bpm: bpm > 0 ? bpm : 120.0,
+                    musicalKey: keyMap[keyId] ?? "C",
+                    artworkData: artwork,
+                    tracks: tracks,
+                    isClickAndPad: false,
+                    timeSignatureNumerator: firstTS?.numerator ?? 4,
+                    timeSignatureDenominator: firstTS?.denominator ?? 4
+                ))
+            }
+            
+            return uniqueSongs.sorted {
+                $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
+            }
+        }
+    }
+
     public func fetchUniqueSongs(dbURL: URL, songsDirURL: URL, forSetlistPKs pks: [Int64]) throws -> [PlaybackUniqueSong] {
         guard !pks.isEmpty else { return [] }
         return try withReadOnlySnapshot(dbURL: dbURL) { db in
@@ -733,7 +868,7 @@ public final class PlaybackImporter {
         var stmt: OpaquePointer?
         let sql = """
         SELECT Z_PK, COALESCE(ZTITLE, ''), COALESCE(ZSTOREDABBREVIATION, ''),
-               COALESCE(ZVOLUME, 1.0), COALESCE(ZISMUTED, 0), COALESCE(ZISCLICKORGUIDE, 0),
+               COALESCE(ZVOLUME, 0.8), COALESCE(ZISMUTED, 0), COALESCE(ZISCLICKORGUIDE, 0),
                COALESCE(ZFILENAME, ''), COALESCE(ZORDERBY, 0), COALESCE(ZSTOREDUUID, ''),
                COALESCE(ZPARTID, 0)
         FROM ZSONGTRACK
@@ -960,7 +1095,7 @@ public final class PlaybackImporter {
         return bestURL
     }
     
-    private func autoMatchTracks(audioFiles: [URL], tracks: [PlaybackTrackSlot]) -> [Int64: URL] {
+    func autoMatchTracks(audioFiles: [URL], tracks: [PlaybackTrackSlot]) -> [Int64: URL] {
         var result: [Int64: URL] = [:]
         var usedFiles = Set<URL>()
         
@@ -974,15 +1109,43 @@ public final class PlaybackImporter {
             }
         }
         
-        // Pass 2: token / alias similarity match
+        // Pass 1b: space-stripped exact match (e.g. "VoxChop" <-> "Vox Chop", "SynthBass" <-> "Synth Bass")
+        // Also checks Playback's stored filename as a fallback candidate.
+        for track in tracks where track.needsUserAudio && result[track.pk] == nil {
+            let titleSquashed = squashedStemName(track.title)
+            let storedFileBase = track.isSilencePlaceholder
+                ? ""
+                : URL(fileURLWithPath: track.filename).deletingPathExtension().lastPathComponent
+            let fileSquashed = squashedStemName(storedFileBase)
+            guard !titleSquashed.isEmpty || !fileSquashed.isEmpty else { continue }
+            
+            if let matched = audioFiles.first(where: { file in
+                guard !usedFiles.contains(file) else { return false }
+                let candidateSquashed = squashedStemName(file.deletingPathExtension().lastPathComponent)
+                guard !candidateSquashed.isEmpty else { return false }
+                return (!titleSquashed.isEmpty && candidateSquashed == titleSquashed) ||
+                       (!fileSquashed.isEmpty && candidateSquashed == fileSquashed)
+            }) {
+                result[track.pk] = matched
+                usedFiles.insert(matched)
+            }
+        }
+        
+        // Pass 2: camelCase/number-split token & alias similarity match (with numeric-part guard)
         for track in tracks where track.needsUserAudio && result[track.pk] == nil {
             let trackTokens = stemAliasTokens(track.title)
             guard !trackTokens.isEmpty else { continue }
+            let trackNums = extractNumericTokens(track.title)
             
             var bestFile: URL? = nil
             var bestScore: Double = 0.0
             for file in audioFiles where !usedFiles.contains(file) {
-                let fileTokens = stemAliasTokens(file.deletingPathExtension().lastPathComponent)
+                let fileBase = file.deletingPathExtension().lastPathComponent
+                let fileNums = extractNumericTokens(fileBase)
+                if !trackNums.isEmpty && !fileNums.isEmpty && trackNums.isDisjoint(with: fileNums) {
+                    continue
+                }
+                let fileTokens = stemAliasTokens(fileBase)
                 guard !fileTokens.isEmpty else { continue }
                 let overlap = trackTokens.intersection(fileTokens).count
                 guard overlap > 0 else { continue }
@@ -990,6 +1153,36 @@ public final class PlaybackImporter {
                 let score = Double(overlap) / Double(max(1, union))
                 if score > bestScore && score >= 0.45 {
                     bestScore = score
+                    bestFile = file
+                }
+            }
+            if let matched = bestFile {
+                result[track.pk] = matched
+                usedFiles.insert(matched)
+            }
+        }
+        
+        // Pass 3: tight fuzzy fallback on squashed names (catches minor spelling differences like Tambourine/Tamborine)
+        for track in tracks where track.needsUserAudio && result[track.pk] == nil {
+            let trackSquashed = squashedStemName(track.title)
+            guard trackSquashed.count >= 4 else { continue }
+            let trackNums = extractNumericTokens(track.title)
+            
+            var bestFile: URL? = nil
+            var bestSimilarity: Double = 0.0
+            for file in audioFiles where !usedFiles.contains(file) {
+                let fileBase = file.deletingPathExtension().lastPathComponent
+                let fileNums = extractNumericTokens(fileBase)
+                if !trackNums.isEmpty && !fileNums.isEmpty && trackNums.isDisjoint(with: fileNums) {
+                    continue
+                }
+                let fileSquashed = squashedStemName(fileBase)
+                let maxLen = max(trackSquashed.count, fileSquashed.count)
+                guard maxLen >= 4 else { continue }
+                let dist = levenshteinDistance(trackSquashed, fileSquashed)
+                let similarity = 1.0 - (Double(dist) / Double(maxLen))
+                if similarity >= 0.85 && similarity > bestSimilarity {
+                    bestSimilarity = similarity
                     bestFile = file
                 }
             }
@@ -1013,30 +1206,93 @@ public final class PlaybackImporter {
         return Set(words.filter { $0.count > 1 && !stopWords.contains($0) })
     }
     
+    private func splitWordBoundaries(_ s: String) -> String {
+        var out = s
+        out = out.replacingOccurrences(of: "([a-z0-9])([A-Z])", with: "$1 $2", options: .regularExpression)
+        out = out.replacingOccurrences(of: "([A-Z]+)([A-Z][a-z])", with: "$1 $2", options: .regularExpression)
+        out = out.replacingOccurrences(of: "([A-Za-z])([0-9])", with: "$1 $2", options: .regularExpression)
+        out = out.replacingOccurrences(of: "([0-9])([A-Za-z])", with: "$1 $2", options: .regularExpression)
+        return out
+    }
+    
     private func normalizedStemName(_ s: String) -> String {
         // Strip leading track numbers like "01 ", "01_", "1 - "
         let stripped = s.replacingOccurrences(of: "^\\d+\\s*[-_.]*\\s*", with: "", options: .regularExpression)
         return normalizedString(stripped)
     }
     
+    private func squashedStemName(_ s: String) -> String {
+        let stripped = s.replacingOccurrences(of: "^\\d+\\s*[-_.]*\\s*", with: "", options: .regularExpression)
+        return stripped.lowercased()
+            .replacingOccurrences(of: "[^a-z0-9]", with: "", options: .regularExpression)
+    }
+    
+    private func extractNumericTokens(_ s: String) -> Set<String> {
+        let words = normalizedStemName(splitWordBoundaries(s)).split(separator: " ").map(String.init)
+        var nums = Set<String>()
+        for word in words {
+            if let val = Int(word), word.allSatisfy({ $0.isNumber }) {
+                nums.insert(String(val))
+            }
+        }
+        return nums
+    }
+    
     private func stemAliasTokens(_ s: String) -> Set<String> {
-        var tokens = Set(normalizedStemName(s).split(separator: " ").map(String.init))
+        let rawWords = normalizedStemName(splitWordBoundaries(s)).split(separator: " ").map(String.init)
+        let singularMap: [String: String] = [
+            "synths": "synth",
+            "guitars": "guitar",
+            "vocals": "vocal",
+            "drums": "drum",
+            "strings": "string",
+            "claps": "clap",
+            "shakers": "shaker",
+            "pads": "pad",
+            "chops": "chop",
+            "loops": "loop",
+            "keys": "key",
+            "choirs": "choir",
+            "bgvs": "bgv",
+            "horns": "horn"
+        ]
+        var tokens = Set<String>()
+        for w in rawWords {
+            tokens.insert(w)
+            if let singular = singularMap[w] {
+                tokens.insert(singular)
+            }
+        }
         let replacements: [String: [String]] = [
             "eg": ["electric", "guitar"],
             "ag": ["acoustic", "guitar"],
-            "bgv": ["background", "vocals", "bgvs", "backing", "vox"],
-            "bgvs": ["background", "vocals", "bgv", "backing", "vox"],
+            "bgv": ["background", "vocal", "vocals", "bgvs", "backing", "vox"],
+            "bgvs": ["background", "vocal", "vocals", "bgv", "backing", "vox"],
             "background": ["bgv", "bgvs", "backing"],
-            "vocals": ["bgv", "bgvs", "vox"],
-            "vox": ["vocals", "lead", "bgv", "bgvs"],
+            "vocal": ["bgv", "bgvs", "vox", "vocals"],
+            "vocals": ["bgv", "bgvs", "vox", "vocal"],
+            "vox": ["vocal", "vocals", "lead", "bgv", "bgvs"],
             "sax": ["saxophone"],
             "saxophone": ["sax"],
             "perc": ["percussion"],
             "percussion": ["perc"],
             "md": ["guide", "cue"],
-            "kb": ["keys", "keyboard"],
-            "kbd": ["keys", "keyboard"],
-            "synth": ["keys", "synth"],
+            "kb": ["key", "keys", "keyboard"],
+            "kbd": ["key", "keys", "keyboard"],
+            "pno": ["piano"],
+            "org": ["organ"],
+            "gtr": ["guitar"],
+            "drm": ["drum", "drums"],
+            "fx": ["sfx", "effect", "effects"],
+            "sfx": ["fx", "effect", "effects"],
+            "pad": ["pads", "keys"],
+            "sub": ["bass", "subbass"],
+            "arp": ["arpeggio", "arpeggiator"],
+            "ld": ["lead"],
+            "rh": ["rhythm"],
+            "ch": ["choir"],
+            "syn": ["synth", "keys"],
+            "synth": ["keys", "synth", "syn"],
             "b": ["bass"]
         ]
         for (abbr, expanded) in replacements {
@@ -1045,6 +1301,28 @@ public final class PlaybackImporter {
             }
         }
         return tokens
+    }
+    
+    private func levenshteinDistance(_ a: String, _ b: String) -> Int {
+        let aChars = Array(a)
+        let bChars = Array(b)
+        if aChars.isEmpty { return bChars.count }
+        if bChars.isEmpty { return aChars.count }
+        var prev = Array(0...bChars.count)
+        var curr = Array(repeating: 0, count: bChars.count + 1)
+        for i in 1...aChars.count {
+            curr[0] = i
+            for j in 1...bChars.count {
+                let cost = (aChars[i - 1] == bChars[j - 1]) ? 0 : 1
+                curr[j] = min(
+                    prev[j] + 1,
+                    curr[j - 1] + 1,
+                    prev[j - 1] + cost
+                )
+            }
+            prev = curr
+        }
+        return prev[bChars.count]
     }
     
     // MARK: - Step 4: Execute Full Import into .pbsession Packages
@@ -1056,6 +1334,8 @@ public final class PlaybackImporter {
         matchByContentKey: [String: PlaybackSongMatch],
         overrideSetlistTitle: String? = nil,
         destinationDirectory: URL? = nil,
+        alsoSaveSongsToLibrary: Bool = false,
+        destinationSongsDirectory: URL? = nil,
         progressHandler: ((Double, String) -> Void)? = nil
     ) throws -> PlaybackImportResult {
         guard !selectedSetlists.isEmpty else {
@@ -1065,6 +1345,10 @@ public final class PlaybackImporter {
         let fm = FileManager.default
         let setlistsDir = destinationDirectory ?? LibraryBrowserManager.localSetlistsDirectoryURL
         try fm.createDirectory(at: setlistsDir, withIntermediateDirectories: true)
+        let songsDir = destinationSongsDirectory ?? LibraryBrowserManager.localSongsDirectoryURL
+        if alsoSaveSongsToLibrary {
+            try fm.createDirectory(at: songsDir, withIntermediateDirectories: true)
+        }
         
         return try withReadOnlySnapshot(dbURL: dbURL) { db in
             let keyMap = loadKeyMap(db: db)
@@ -1073,6 +1357,8 @@ public final class PlaybackImporter {
             let padTitleMap = loadPadTitleMap(db: db)
             
             var importedURLs: [URL] = []
+            var importedSongURLs: [URL] = []
+            var savedLibrarySongKeys = Set<String>()
             var totalSongsImported = 0
             var totalAudioFilesLinked = 0
             
@@ -1117,6 +1403,35 @@ public final class PlaybackImporter {
                     asDirectoryPackage: true
                 )
                 importedURLs.append(destURL)
+                
+                if alsoSaveSongsToLibrary {
+                    for item in importedSongsData {
+                        let isClickAndPad = item.tracks.isEmpty &&
+                            item.song.artist.isEmpty &&
+                            (item.song.autoInfiniteLoop || item.song.title.lowercased().hasPrefix("click"))
+                        if isClickAndPad { continue }
+                        
+                        let dedupeKey = "\(item.song.title.lowercased())|\(item.song.artist.lowercased())|\(Int(item.song.bpm.rounded()))"
+                        guard !savedLibrarySongKeys.contains(dedupeKey) else { continue }
+                        savedLibrarySongKeys.insert(dedupeKey)
+                        
+                        let songFileName = uniquePackageFilename(
+                            baseName: item.song.title,
+                            ext: "pbsong",
+                            fallbackName: "Imported Song",
+                            in: songsDir
+                        )
+                        let songDestURL = songsDir.appendingPathComponent(songFileName)
+                        try PlaybackFileManager.shared.exportSongPackage(
+                            song: item.song,
+                            tracks: item.tracks,
+                            buffers: item.buffers,
+                            to: songDestURL,
+                            asDirectoryPackage: true
+                        )
+                        importedSongURLs.append(songDestURL)
+                    }
+                }
             }
             
             progressHandler?(1.0, "Finalizing library...")
@@ -1124,13 +1439,115 @@ public final class PlaybackImporter {
                 importedSessionURLs: importedURLs,
                 setlistCount: importedURLs.count,
                 songCount: totalSongsImported,
-                linkedAudioFilesCount: totalAudioFilesLinked
+                linkedAudioFilesCount: totalAudioFilesLinked,
+                importedSongURLs: importedSongURLs
             )
         }
     }
     
+    public static func mapPlaybackTransition(_ storedTransition: Int, fallback: SongTransitionType = .cueNextSong) -> SongTransitionType {
+        switch storedTransition {
+        case 0: return .cueNextSong
+        case 1: return .autoLink
+        case 2: return .overlap
+        case 3: return .crossfade
+        case 4: return .stayInSong
+        case 5: return .cueFirstSong
+        default: return fallback
+        }
+    }
+
+    public func performSongLibraryImport(
+        dbURL: URL,
+        songsDirURL: URL,
+        uniqueSongs: [PlaybackUniqueSong],
+        matchByContentKey: [String: PlaybackSongMatch],
+        destinationSongsDir: URL = LibraryBrowserManager.localSongsDirectoryURL,
+        progressHandler: ((Double, String) -> Void)? = nil
+    ) throws -> PlaybackImportResult {
+        let fm = FileManager.default
+        try fm.createDirectory(at: destinationSongsDir, withIntermediateDirectories: true)
+        
+        return try withReadOnlySnapshot(dbURL: dbURL) { db in
+            let keyMap = loadKeyMap(db: db)
+            let sectionMetaMap = loadSectionMetadataMap(db: db)
+            let timeSigMap = loadTimeSignatureMetadataMap(db: db)
+            let padTitleMap = loadPadTitleMap(db: db)
+            
+            var importedSongURLs: [URL] = []
+            var totalAudioFilesLinked = 0
+            
+            let sql = """
+            SELECT Z_PK, COALESCE(ZTITLE, 'Untitled Song'), COALESCE(ZARTISTNAME, ''),
+                   COALESCE(ZCONTENTID, 0), COALESCE(ZCONTENTTYPEID, 0),
+                   COALESCE(ZBPM, 120.0), COALESCE(ZBPMORIGINAL, 120.0),
+                   COALESCE(ZKEYID, 0), COALESCE(ZKEYIDORIGINAL, 0), COALESCE(ZSTOREDOFFICIALKEYID, 0),
+                   COALESCE(ZWORKINGCOPYARRANGEMENTID, 0), ZARTWORKDATA, ZTIMESIGNATURESDATA,
+                   ZSTOREDARRANGEMENTSNAPSHOTS,
+                   COALESCE(ZMIDIPROPRESENTERPLAYLIST, 0), COALESCE(ZMIDIPROPRESENTERPLAYLISTITEM, 0),
+                   ZCUSTOMNAME, COALESCE(ZSTOREDBEHAVIORTYPE, 0),
+                   COALESCE(ZCLICKSONGMEASURECOUNT, -1), COALESCE(ZSTOREDTIMESIGNATUREIDORIGINAL, 0)
+            FROM ZSONG
+            WHERE Z_PK = ?
+            LIMIT 1
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw PlaybackImporterError.databaseOpenFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            
+            let totalCount = max(1, uniqueSongs.count)
+            for (idx, uniqueSong) in uniqueSongs.enumerated() {
+                progressHandler?(Double(idx) / Double(totalCount), "Exporting \(uniqueSong.title)...")
+                sqlite3_reset(stmt)
+                sqlite3_clear_bindings(stmt)
+                sqlite3_bind_int64(stmt, 1, uniqueSong.representativeSongPK)
+                
+                guard sqlite3_step(stmt) == SQLITE_ROW else { continue }
+                let item = buildSongFromRow(
+                    db: db,
+                    stmt: stmt,
+                    songsDirURL: songsDirURL,
+                    keyMap: keyMap,
+                    sectionMetaMap: sectionMetaMap,
+                    timeSigMap: timeSigMap,
+                    padTitleMap: padTitleMap,
+                    matchByContentKey: matchByContentKey
+                )
+                
+                let fileName = uniquePackageFilename(baseName: item.song.title, ext: "pbsong", fallbackName: "Imported Song", in: destinationSongsDir)
+                let destURL = destinationSongsDir.appendingPathComponent(fileName)
+                
+                try PlaybackFileManager.shared.exportSongPackage(
+                    song: item.song,
+                    tracks: item.tracks,
+                    buffers: item.buffers,
+                    to: destURL,
+                    asDirectoryPackage: true
+                )
+                importedSongURLs.append(destURL)
+                totalAudioFilesLinked += item.tracks.filter { $0.fileURL != nil }.count
+            }
+            
+            progressHandler?(1.0, "Finalizing song library...")
+            return PlaybackImportResult(
+                importedSessionURLs: [],
+                setlistCount: 0,
+                songCount: importedSongURLs.count,
+                linkedAudioFilesCount: totalAudioFilesLinked,
+                importedSongURLs: importedSongURLs,
+                isLibrarySongImport: true
+            )
+        }
+    }
+
     private func uniqueSessionFilename(baseName: String, in directory: URL) -> String {
-        let sanitized = LibraryBrowserManager.sanitizedPackageFilename(baseName.isEmpty ? "Imported Setlist" : baseName, ext: "pbsession")
+        uniquePackageFilename(baseName: baseName, ext: "pbsession", fallbackName: "Imported Setlist", in: directory)
+    }
+
+    private func uniquePackageFilename(baseName: String, ext: String, fallbackName: String, in directory: URL) -> String {
+        let sanitized = LibraryBrowserManager.sanitizedPackageFilename(baseName.isEmpty ? fallbackName : baseName, ext: ext)
         let fm = FileManager.default
         if !fm.fileExists(atPath: directory.appendingPathComponent(sanitized).path) {
             return sanitized
@@ -1138,7 +1555,7 @@ public final class PlaybackImporter {
         let stem = URL(fileURLWithPath: sanitized).deletingPathExtension().lastPathComponent
         var counter = 2
         while true {
-            let candidate = "\(stem) (\(counter)).pbsession"
+            let candidate = "\(stem) (\(counter)).\(ext)"
             if !fm.fileExists(atPath: directory.appendingPathComponent(candidate).path) {
                 return candidate
             }
@@ -1180,6 +1597,31 @@ public final class PlaybackImporter {
         var result: [(song: Song, tracks: [StemTrack], buffers: [UUID: AVAudioPCMBuffer])] = []
         
         while sqlite3_step(stmt) == SQLITE_ROW {
+            let item = buildSongFromRow(
+                db: db,
+                stmt: stmt,
+                songsDirURL: songsDirURL,
+                keyMap: keyMap,
+                sectionMetaMap: sectionMetaMap,
+                timeSigMap: timeSigMap,
+                padTitleMap: padTitleMap,
+                matchByContentKey: matchByContentKey
+            )
+            result.append(item)
+        }
+        return result
+    }
+
+    private func buildSongFromRow(
+        db: OpaquePointer,
+        stmt: OpaquePointer?,
+        songsDirURL: URL,
+        keyMap: [Int64: String],
+        sectionMetaMap: [Int64: (title: String, abbr: String)],
+        timeSigMap: [Int64: (num: Int, den: Int)],
+        padTitleMap: [Int64: String],
+        matchByContentKey: [String: PlaybackSongMatch]
+    ) -> (song: Song, tracks: [StemTrack], buffers: [UUID: AVAudioPCMBuffer]) {
             let songPK = sqlite3_column_int64(stmt, 0)
             let title = columnString(stmt, 1) ?? "Untitled Song"
             let artist = columnString(stmt, 2) ?? ""
@@ -1211,7 +1653,7 @@ public final class PlaybackImporter {
             } ?? []
             
             if Self.isClickAndPadSong(contentTypeId: contentTypeId, storedBehaviorType: behaviorType) {
-                let clickPadItem = buildClickAndPadSong(
+                return buildClickAndPadSong(
                     db: db,
                     songPK: songPK,
                     rawTitle: title,
@@ -1231,8 +1673,6 @@ public final class PlaybackImporter {
                     timeSigMap: timeSigMap,
                     padTitleMap: padTitleMap
                 )
-                result.append(clickPadItem)
-                continue
             }
             
             let contentKey = Self.makeContentKey(contentTypeId: contentTypeId, contentId: contentId, title: title, artist: artist)
@@ -1284,8 +1724,8 @@ public final class PlaybackImporter {
                     continue
                 }
                 
-                // Playback stores linear 0..1 volume where 1.0 = unity; our fader uses 0.80 = 0dB
-                let normalizedFader = min(1.0, max(0.0, slot.volume * 0.80))
+                // Playback stores 0..1 fader positions with 0.80 = 0 dB unity (matching our fader scale)
+                let normalizedFader = min(1.0, max(0.0, slot.volume))
                 let trackDisplayName = (role == .click) ? "Click" : slot.title
                 if role == .click && stemTracks.contains(where: { $0.role == .click }) {
                     continue
@@ -1391,15 +1831,7 @@ public final class PlaybackImporter {
                 automationPoints: automationPoints,
                 proPresenterPlaylist: (ppPlaylistRaw > 0 && ppPlaylistRaw <= 127) ? ppPlaylistRaw : nil,
                 proPresenterPlaylistItem: (ppItemRaw > 0 && ppItemRaw <= 127) ? ppItemRaw : nil,
-                transitionType: {
-                    switch arrSettings?.storedTransition ?? 0 {
-                    case 1: return .autoLink
-                    case 2: return .overlap
-                    case 3: return .crossfade
-                    case 4: return .stayInSong
-                    default: return (arrSettings?.transitionContinuePad == true) ? .overlap : .cueNextSong
-                    }
-                }(),
+                transitionType: Self.mapPlaybackTransition(arrSettings?.storedTransition ?? 0, fallback: .cueNextSong),
                 continuePad: arrSettings?.transitionContinuePad ?? false,
                 endFadeOutEnabled: arrSettings?.endFade ?? false,
                 startPadWithSong: globalStartPad || (arrSettings?.includePad ?? false),
@@ -1419,9 +1851,7 @@ public final class PlaybackImporter {
                 excludesClickAndGuide: excludesClickAndGuide
             )
             
-            result.append((song: song, tracks: stemTracks, buffers: [:]))
-        }
-        return result
+            return (song: song, tracks: stemTracks, buffers: [:])
     }
 
     private func buildClickAndPadSong(
@@ -1485,10 +1915,10 @@ public final class PlaybackImporter {
             if slot.isGeneratedClickSubdivision { continue }
             let lowerTitle = slot.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if slot.partId == 44 || lowerTitle == "click" {
-                clickTrackVol = min(1.0, max(0.0, slot.volume * 0.80))
+                clickTrackVol = min(1.0, max(0.0, slot.volume))
                 clickTrackMuted = slot.isMuted
             } else if slot.partId == 51 || lowerTitle.contains("guide") {
-                guideTrackVol = min(1.0, max(0.0, slot.volume * 0.80))
+                guideTrackVol = min(1.0, max(0.0, slot.volume))
                 guideTrackMuted = slot.isMuted
             }
         }
@@ -1522,15 +1952,10 @@ public final class PlaybackImporter {
             }
             return PadLibraryManager.shared.activePackId
         }()
-        let resolvedTransition: SongTransitionType = {
-            switch arrSettings?.storedTransition ?? 0 {
-            case 1: return .autoLink
-            case 2: return .overlap
-            case 3: return .crossfade
-            case 4: return .stayInSong
-            default: return (arrSettings == nil && infiniteLoop) ? .stayInSong : .cueNextSong
-            }
-        }()
+        let resolvedTransition = Self.mapPlaybackTransition(
+            arrSettings?.storedTransition ?? 0,
+            fallback: (arrSettings == nil && infiniteLoop) ? .stayInSong : .cueNextSong
+        )
         let resolvedContinuePad = arrSettings?.transitionContinuePad ?? ambientPadEnabled
 
         let rawMidiCues = fetchMIDICues(db: db, songPK: songPK, sections: sections)
@@ -1948,7 +2373,7 @@ public final class PlaybackImporter {
                         } else if autoId.hasPrefix("TrackVolume_SongTrack_"),
                                   let orderNum = Int(autoId.replacingOccurrences(of: "TrackVolume_SongTrack_", with: "")),
                                   let trackID = trackOrderMap[orderNum] {
-                            trackFaders[trackID] = min(1.0, max(0.0, val * 0.80))
+                            trackFaders[trackID] = min(1.0, max(0.0, val))
                         } else if autoId.hasPrefix("TrackMute_Bus_"),
                                   let busNum = Int(autoId.replacingOccurrences(of: "TrackMute_Bus_", with: "")),
                                   let busName = Self.playbackBusName(for: busNum) {
@@ -1956,11 +2381,11 @@ public final class PlaybackImporter {
                         } else if autoId.hasPrefix("TrackVolume_Bus_"),
                                   let busNum = Int(autoId.replacingOccurrences(of: "TrackVolume_Bus_", with: "")),
                                   let busName = Self.playbackBusName(for: busNum) {
-                            busFaders[busName] = min(1.0, max(0.0, val * 0.80))
+                            busFaders[busName] = min(1.0, max(0.0, val))
                         } else if autoId == "MixerMuteMIDIButton" {
                             midiMuted = val >= 0.5
                         } else if let trackID = trackMap[autoId] {
-                            trackFaders[trackID] = min(1.0, max(0.0, val * 0.80))
+                            trackFaders[trackID] = min(1.0, max(0.0, val))
                         }
                     }
                 }

@@ -143,13 +143,10 @@ public final class VoiceCloneModelManager: ObservableObject {
         if !Self.isPlatformSupported {
             self.state = .unsupportedIntel
             self.setModelReadyFlag(false)
-        } else if Self.areModelFilesComplete(in: modelDir) {
-            let sizeMB = Double(Self.directorySizeBytes(modelDir)) / 1_000_000.0
-            self.state = .ready(sizeMB: sizeMB)
-            self.setModelReadyFlag(true)
         } else {
             self.state = .notInstalled
             self.setModelReadyFlag(false)
+            refreshStateAsync()
         }
     }
 
@@ -195,16 +192,49 @@ public final class VoiceCloneModelManager: ObservableObject {
         if case .downloading = state { return }
         guard Self.isPlatformSupported else {
             setModelReadyFlag(false)
-            state = .unsupportedIntel
+            if state != .unsupportedIntel {
+                state = .unsupportedIntel
+            }
             return
         }
+        let newState: ModelState
         if Self.areModelFilesComplete(in: modelDirectoryURL) {
             setModelReadyFlag(true)
             let sizeMB = Double(Self.directorySizeBytes(modelDirectoryURL)) / 1_000_000.0
-            state = .ready(sizeMB: sizeMB)
+            newState = .ready(sizeMB: sizeMB)
         } else {
             setModelReadyFlag(false)
-            state = .notInstalled
+            newState = .notInstalled
+        }
+        if state != newState {
+            state = newState
+        }
+    }
+
+    /// Checks model files on a background thread so UI popovers open without main-thread disk I/O.
+    public func refreshStateAsync() {
+        if case .downloading = state { return }
+        guard Self.isPlatformSupported else {
+            setModelReadyFlag(false)
+            if state != .unsupportedIntel {
+                state = .unsupportedIntel
+            }
+            return
+        }
+        let dir = modelDirectoryURL
+        Task { [weak self] in
+            let (isComplete, sizeMB): (Bool, Double) = await Task.detached(priority: .utility) {
+                let complete = Self.areModelFilesComplete(in: dir)
+                let size = complete ? Double(Self.directorySizeBytes(dir)) / 1_000_000.0 : 0.0
+                return (complete, size)
+            }.value
+            guard let self else { return }
+            if case .downloading = self.state { return }
+            self.setModelReadyFlag(isComplete)
+            let newState: ModelState = isComplete ? .ready(sizeMB: sizeMB) : .notInstalled
+            if self.state != newState {
+                self.state = newState
+            }
         }
     }
 

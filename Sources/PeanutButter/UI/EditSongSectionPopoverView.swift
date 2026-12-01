@@ -22,7 +22,7 @@ public struct EditSongSectionPopoverView: View {
     @State private var clickSourceSectionId: UUID?
     
     private var availableSourceSections: [SongSection] {
-        let base = !engine.currentSong.defaultSections.isEmpty ? engine.currentSong.defaultSections : engine.currentSong.sections
+        let base = engine.currentSong.songMapSourceSections
         return base.filter { !$0.effectiveIsClickSection && $0.id != section.id }
     }
     
@@ -45,7 +45,7 @@ public struct EditSongSectionPopoverView: View {
         let isDefaultClick = section.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "click section"
         self._clickIsMirrored = State(initialValue: section.effectiveIsClickSection && !isDefaultClick)
         self._clickMeasures = State(initialValue: max(1, section.measureCount))
-        let base = !engine.currentSong.defaultSections.isEmpty ? engine.currentSong.defaultSections : engine.currentSong.sections
+        let base = engine.currentSong.songMapSourceSections
         let nonClick = base.filter { !$0.effectiveIsClickSection && $0.id != section.id }
         let matched = nonClick.first(where: { section.name.lowercased().hasPrefix($0.name.lowercased()) })
         self._clickSourceSectionId = State(initialValue: matched?.id ?? nonClick.first?.id)
@@ -56,10 +56,12 @@ public struct EditSongSectionPopoverView: View {
             if isSelectingSectionType {
                 sectionTypeSelectionView
             } else {
-                mainEditView
+                ScrollView(showsIndicators: false) {
+                    mainEditView
+                }
             }
         }
-        .frame(width: 310)
+        .frame(width: 325, height: 495, alignment: .top)
         .background(Color(red: 0.12, green: 0.13, blue: 0.15))
         .cornerRadius(12)
     }
@@ -269,6 +271,7 @@ public struct EditSongSectionPopoverView: View {
                 .font(.system(size: 11, weight: .regular))
                 .foregroundColor(Color(white: 0.50))
                 .lineSpacing(2)
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 18)
             
             // Section Header: TRIM
@@ -293,6 +296,7 @@ public struct EditSongSectionPopoverView: View {
                             Text("Trim measures from the song section to shorten it.")
                                 .font(.system(size: 10, weight: .regular))
                                 .foregroundColor(Color(white: 0.50))
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                         
                         Spacer()
@@ -325,6 +329,7 @@ public struct EditSongSectionPopoverView: View {
                             Text("Merges this section into the section before it.")
                                 .font(.system(size: 10, weight: .regular))
                                 .foregroundColor(Color(white: 0.50))
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 18)
@@ -471,7 +476,7 @@ public struct EditSongSectionPopoverView: View {
                 .padding(.horizontal, 10)
                 .padding(.bottom, 14)
             }
-            .frame(maxHeight: 280)
+            .frame(maxHeight: .infinity)
         }
     }
     

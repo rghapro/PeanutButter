@@ -9,6 +9,8 @@ public final class GuideAudioGenerator: @unchecked Sendable {
     
     // In-memory cache of synthesized speech audio buffers keyed by "[voice]_[phrase]"
     private var speechCache: [String: SpokenPhraseData] = [:]
+    private var cachedInstalledVoices: [InstalledVoiceInfo]?
+    private var voicePrewarmStarted: Bool = false
     private let cacheLock = NSLock()
     
     private let cacheDirectory: URL
@@ -22,6 +24,8 @@ public final class GuideAudioGenerator: @unchecked Sendable {
         // Clean up legacy caches to guarantee fresh synthesis with slow tempo & neural Siri
         try? fileManager.removeItem(at: caches.appendingPathComponent("PeanutButterGuideSpeech", isDirectory: true))
         try? fileManager.removeItem(at: caches.appendingPathComponent("PeanutButterGuideSpeech_v2", isDirectory: true))
+
+        prewarmInstalledVoices()
     }
     
     /// Siri voice aliases mapping directly to real macOS AVSpeechSynthesisVoice identifiers
@@ -94,6 +98,28 @@ public final class GuideAudioGenerator: @unchecked Sendable {
     public func systemVoiceIdentifier(for voice: GuideVoice) -> String {
         return resolveSystemVoice(for: voice)?.identifier ?? voice.rawValue
     }
+
+    /// Resolves a GuideVoice to an identifier in `voices` purely in memory without touching AVSpeechSynthesisVoice.
+    public func cachedSystemVoiceIdentifier(for voice: GuideVoice, in voices: [InstalledVoiceInfo]) -> String? {
+        let key = voice.rawValue
+        let lower = key.lowercased()
+        if let mapped = Self.siriVoiceKeyMap[lower], voices.contains(where: { $0.id == mapped }) {
+            return mapped
+        }
+        if voices.contains(where: { $0.id == key }) {
+            return key
+        }
+        if let byName = voices.first(where: { $0.name.caseInsensitiveCompare(key) == .orderedSame }) {
+            return byName.id
+        }
+        if let byIdSub = voices.first(where: { $0.id.localizedCaseInsensitiveContains(key) }) {
+            return byIdSub.id
+        }
+        if let samantha = voices.first(where: { $0.id == "com.apple.voice.compact.en-US.Samantha" }) {
+            return samantha.id
+        }
+        return voices.first?.id
+    }
     
     /// Returns the human-readable system voice name
     public func systemVoiceName(for voice: GuideVoice) -> String {
@@ -156,8 +182,45 @@ public final class GuideAudioGenerator: @unchecked Sendable {
         return voice.rawValue
     }
     
+    /// Pre-warms the macOS voice list on a background thread so popovers open without blocking.
+    public func prewarmInstalledVoices() {
+        let shouldStart = cacheLock.withLock { () -> Bool in
+            if cachedInstalledVoices != nil || voicePrewarmStarted {
+                return false
+            }
+            voicePrewarmStarted = true
+            return true
+        }
+        guard shouldStart else { return }
+        Task.detached(priority: .utility) { [self] in
+            _ = self.installedVoiceList(forceRefresh: true)
+        }
+    }
+
+    /// Returns cached English voices immediately without blocking; kicks off background pre-warm if needed.
+    public func cachedInstalledVoiceList() -> [InstalledVoiceInfo] {
+        if let cached = cacheLock.withLock({ cachedInstalledVoices }) {
+            return cached
+        }
+        prewarmInstalledVoices()
+        return []
+    }
+
+    /// Refreshes the installed English voice list off the main thread and delivers it on the main actor.
+    public func refreshInstalledVoiceListAsync(completion: (@MainActor @Sendable ([InstalledVoiceInfo]) -> Void)? = nil) {
+        Task.detached(priority: .utility) { [self] in
+            let voices = self.installedVoiceList(forceRefresh: true)
+            if let completion {
+                await completion(voices)
+            }
+        }
+    }
+
     /// Returns downloaded and installed English voices on the user's macOS system
-    public func installedVoiceList() -> [InstalledVoiceInfo] {
+    public func installedVoiceList(forceRefresh: Bool = false) -> [InstalledVoiceInfo] {
+        if !forceRefresh, let cached = cacheLock.withLock({ cachedInstalledVoices }) {
+            return cached
+        }
         var list: [InstalledVoiceInfo] = []
         let all = AVSpeechSynthesisVoice.speechVoices().filter { $0.language.starts(with: "en") }
         
@@ -225,6 +288,9 @@ public final class GuideAudioGenerator: @unchecked Sendable {
             ))
         }
         
+        cacheLock.withLock {
+            cachedInstalledVoices = list
+        }
         return list
     }
     

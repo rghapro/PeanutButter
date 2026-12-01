@@ -68,7 +68,8 @@ public final class GuideSectionDetector: @unchecked Sendable {
     // MARK: - 1. Vocal Burst Detection
     
     /// Scans the PCM buffer in 40ms windows to find distinct spoken voice bursts in the guide track
-    public static func detectVocalSegments(in buffer: AVAudioPCMBuffer) -> [VocalSegment] {
+    public static func detectVocalSegments(in inputBuffer: AVAudioPCMBuffer) -> [VocalSegment] {
+        let buffer = CompactPCMBuffer.expandToFloat32(inputBuffer)
         guard let channelData = buffer.floatChannelData?[0], buffer.frameLength > 0 else {
             return []
         }

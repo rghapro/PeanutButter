@@ -119,6 +119,33 @@ public final class OfflineBounceEngine {
         }
     }
 
+    public static func nextSongStartOffsetSeconds(
+        from currentSong: Song,
+        currentDuration: TimeInterval,
+        to nextSong: Song
+    ) -> (startOffset: TimeInterval, crossfadeDuration: TimeInterval) {
+        switch currentSong.transitionType {
+        case .stayInSong, .cueNextSong, .cueFirstSong:
+            return (currentDuration + stopCueGapSeconds, 0.0)
+        case .autoLink:
+            return (currentDuration, 0.0)
+        case .overlap:
+            let startSec = MultitrackAudioEngine.overlapTransitionStartTime(
+                from: currentSong,
+                currentDuration: currentDuration,
+                to: nextSong
+            )
+            return (startSec, 0.0)
+        case .crossfade:
+            let nextBPM = nextSong.bpm > 20.0 ? nextSong.bpm : 120.0
+            let beatsPerBar = Double(max(1, nextSong.timeSignatureNumerator))
+            let secPerBar = (60.0 / nextBPM) * (4.0 / Double(max(1, nextSong.timeSignatureDenominator))) * beatsPerBar
+            let twoBarsSec = max(0.5, secPerBar * 2.0)
+            let fadeSec = min(currentDuration, twoBarsSec)
+            return (max(0.0, currentDuration - fadeSec), fadeSec)
+        }
+    }
+
     // MARK: - Session Reference Track Bounce (5.3A)
 
     @MainActor
@@ -142,7 +169,8 @@ public final class OfflineBounceEngine {
             throw NSError(domain: "OfflineBounceEngine", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
         }
 
-        let sampleRate: Double = 44100.0
+        let canonicalSR = engine.getCanonicalProcessingFormat().sampleRate
+        let sampleRate: Double = canonicalSR > 0 ? canonicalSR : 44100.0
         let padFormat = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2)!
         let padFadeIn = engine.padPlayer.fadeInSeconds
         let padFadeOut = engine.padPlayer.fadeOutSeconds
@@ -161,15 +189,18 @@ public final class OfflineBounceEngine {
         let defaultPackId = PadLibraryManager.shared.activePackId
 
         let totalSongs = songs.count
-        var songMixes: [(song: Song, left: [Float], right: [Float])] = []
-        var prevEndedWithPad = false
+        var preparedSongs: [(
+            song: Song,
+            trackBuffers: [(track: StemTrack, buffer: AVAudioPCMBuffer)],
+            baseKey: String,
+            basePack: String,
+            padBuffers: [String: AVAudioPCMBuffer]
+        )] = []
+        preparedSongs.reserveCapacity(totalSongs)
 
         for (idx, song) in songs.enumerated() {
-            progress(Double(idx) / Double(totalSongs) * 0.85, "Rendering \(song.title)...")
-            let trackBuffers = engine.tracksWithBuffersForBounce(song: song)
-
-            let wasContinuingFromPrevSong = idx > 0 && songs[idx - 1].continuePad && prevEndedWithPad
-            let initialPadActive = song.startPadWithSong || wasContinuingFromPrevSong
+            progress(Double(idx) / Double(totalSongs) * 0.25, "Preparing \(song.title)...")
+            let trackBuffers = await engine.resolveTracksWithBuffersForBounce(song: song)
             let songBaseKey = AudioSampleBank.normalizeKeyForPad(
                 (!song.currentTransposedKey.isEmpty && song.currentTransposedKey != "—")
                     ? song.currentTransposedKey
@@ -177,7 +208,7 @@ public final class OfflineBounceEngine {
             )
             let songBasePack = song.padPresetId ?? defaultPackId
 
-            // Pre-load pad buffers needed for this song's base key/pack and any pad automation points
+            // Pre-load pad buffers needed for this song's base key/pack, mid-song key changes, and pad automation points
             var padBuffers: [String: AVAudioPCMBuffer] = [:]
             let loadPadBuf: (String, String) -> Void = { key, pack in
                 let norm = AudioSampleBank.normalizeKeyForPad(key)
@@ -188,72 +219,207 @@ public final class OfflineBounceEngine {
                 }
             }
             loadPadBuf(songBaseKey, songBasePack)
+            for kc in song.keyChanges {
+                let effectiveKCKey = MusicalKeyHelper.transposedKey(originalKey: kc.targetKey, semitones: song.transposeSemitones)
+                loadPadBuf(effectiveKCKey, songBasePack)
+            }
             for pt in song.automationPoints {
                 if pt.padKey != nil || pt.padPackId != nil {
                     loadPadBuf(pt.padKey ?? songBaseKey, pt.padPackId ?? songBasePack)
                 }
             }
 
-            let shouldContinueAfterSong = (idx < songs.count - 1) && song.continuePad
-            let (renderedMix, endedWithPad) = await Task.detached(priority: .userInitiated) {
-                var mix = Self.renderSongMix(
-                    song: song,
-                    trackBuffers: trackBuffers,
-                    sampleRate: sampleRate,
-                    applyAutomation: true,
-                    gainProvider: { track in
-                        if track.role == .click { return includeClick ? track.volume : 0.0 }
-                        if track.role == .guide { return includeGuide ? track.volume : 0.0 }
-                        return track.isMuted ? 0.0 : track.volume
+            preparedSongs.append((song, trackBuffers, songBaseKey, songBasePack, padBuffers))
+        }
+
+        progress(0.30, "Mixing \(totalSongs) \(totalSongs == 1 ? "song" : "songs")...")
+        var rawMixes: [(left: [Float], right: [Float])?] = Array(repeating: nil, count: totalSongs)
+        await withTaskGroup(of: (Int, [Float], [Float]).self) { group in
+            for (idx, item) in preparedSongs.enumerated() {
+                group.addTask(priority: .userInitiated) {
+                    let mix = Self.renderSongMix(
+                        song: item.song,
+                        trackBuffers: item.trackBuffers,
+                        sampleRate: sampleRate,
+                        applyAutomation: true,
+                        gainProvider: { track in
+                            if track.role == .click { return includeClick ? track.volume : 0.0 }
+                            if track.role == .guide { return includeGuide ? track.volume : 0.0 }
+                            return track.isMuted ? 0.0 : track.volume
+                        }
+                    )
+                    return (idx, mix.left, mix.right)
+                }
+            }
+            var completed = 0
+            for await (idx, left, right) in group {
+                rawMixes[idx] = (left, right)
+                completed += 1
+                progress(0.30 + (Double(completed) / Double(totalSongs)) * 0.45, "Mixed \(preparedSongs[idx].song.title)...")
+            }
+        }
+
+        progress(0.76, "Aligning transitions & mixing pads...")
+        var songStartFrames = [Int](repeating: 0, count: totalSongs)
+        var crossfadeOutFrames = [Int](repeating: 0, count: totalSongs)
+        var crossfadeInFrames = [Int](repeating: 0, count: totalSongs)
+        let songFrameCounts = (0..<totalSongs).map { rawMixes[$0]?.left.count ?? 0 }
+
+        for idx in 0..<max(0, totalSongs - 1) {
+            let durSec = Double(songFrameCounts[idx]) / sampleRate
+            let (offsetSec, fadeSec) = Self.nextSongStartOffsetSeconds(
+                from: preparedSongs[idx].song,
+                currentDuration: durSec,
+                to: preparedSongs[idx + 1].song
+            )
+            songStartFrames[idx + 1] = songStartFrames[idx] + max(0, Int((offsetSec * sampleRate).rounded()))
+            if fadeSec > 0.0 {
+                let fadeSamples = Int((fadeSec * sampleRate).rounded())
+                crossfadeOutFrames[idx] = min(songFrameCounts[idx], fadeSamples)
+                crossfadeInFrames[idx + 1] = min(songFrameCounts[idx + 1], fadeSamples)
+            }
+        }
+
+        var songSegments: [(song: Song, startFrame: Int, left: [Float], right: [Float], gapLeft: [Float], gapRight: [Float])] = []
+        songSegments.reserveCapacity(totalSongs)
+        var currentPadState: PadContinuationState? = nil
+
+        for (idx, item) in preparedSongs.enumerated() {
+            let initialMix = rawMixes[idx] ?? ([], [])
+            rawMixes[idx] = nil
+            let incomingPad = currentPadState
+            let wasContinuingFromPrevSong = (incomingPad?.isActive == true)
+            let initialPadActive = item.song.startPadWithSong || wasContinuingFromPrevSong
+            let shouldContinueAfterSong = (idx < songs.count - 1) && item.song.continuePad
+            let xfadeInCount = crossfadeInFrames[idx]
+            let xfadeOutCount = crossfadeOutFrames[idx]
+            let padFrameLimit: Int? = {
+                guard idx < preparedSongs.count - 1 else { return nil }
+                let nextStart = songStartFrames[idx + 1]
+                let currentEnd = songStartFrames[idx] + initialMix.left.count
+                if nextStart < currentEnd {
+                    return max(0, nextStart - songStartFrames[idx])
+                }
+                return nil
+            }()
+
+            let (outL, outR, endPadState) = await Task.detached(priority: .userInitiated) {
+                var left = initialMix.left
+                var right = initialMix.right
+
+                // Apply equal-power stem crossfade ramps before mixing continuous pad
+                if xfadeInCount > 0 && xfadeInCount <= left.count {
+                    for i in 0..<xfadeInCount {
+                        let t = Float(i) / Float(max(1, xfadeInCount))
+                        let gain = sin(t * (Float.pi * 0.5))
+                        left[i] *= gain
+                        right[i] *= gain
                     }
-                )
-                let endedActive = Self.mixPadIntoSong(
-                    left: &mix.left,
-                    right: &mix.right,
-                    song: song,
+                }
+                if xfadeOutCount > 0 && xfadeOutCount <= left.count {
+                    let startIdx = left.count - xfadeOutCount
+                    for i in 0..<xfadeOutCount {
+                        let t = Float(i) / Float(max(1, xfadeOutCount))
+                        let gain = cos(t * (Float.pi * 0.5))
+                        left[startIdx + i] *= gain
+                        right[startIdx + i] *= gain
+                    }
+                }
+
+                let nextState = Self.mixPadIntoSong(
+                    left: &left,
+                    right: &right,
+                    song: item.song,
                     sampleRate: sampleRate,
                     initialPadActive: initialPadActive,
-                    wasContinuingFromPrevSong: wasContinuingFromPrevSong,
+                    incomingState: incomingPad,
                     shouldContinueAfterSong: shouldContinueAfterSong,
-                    baseKey: songBaseKey,
-                    basePackId: songBasePack,
-                    padBuffers: padBuffers,
+                    baseKey: item.baseKey,
+                    basePackId: item.basePack,
+                    padBuffers: item.padBuffers,
                     fadeInSeconds: padFadeIn,
                     fadeOutSeconds: padFadeOut,
                     basePadVolume: basePadVolume,
                     basePadPan: basePadPan,
                     basePadMuted: basePadMuted,
-                    padBusGain: padBusGain
+                    padBusGain: padBusGain,
+                    padFrameLimit: padFrameLimit
                 )
-                return (mix, endedActive)
+                return (left, right, nextState)
             }.value
-            prevEndedWithPad = endedWithPad
-            songMixes.append((song, renderedMix.left, renderedMix.right))
+
+            var gapL: [Float] = []
+            var gapR: [Float] = []
+            if idx < preparedSongs.count - 1 {
+                let currentEnd = songStartFrames[idx] + outL.count
+                let gapCount = max(0, songStartFrames[idx + 1] - currentEnd)
+                if gapCount > 0 {
+                    if item.song.continuePad && endPadState.isActive {
+                        let nextItem = preparedSongs[idx + 1]
+                        let nextKey = nextItem.baseKey
+                        let nextPack = nextItem.basePack
+                        let nextBuf = nextItem.padBuffers["\(nextKey)|\(nextPack)"]
+                        let (gL, gR, postGapState) = await Task.detached(priority: .userInitiated) {
+                            Self.renderPadGap(
+                                frameCount: gapCount,
+                                sampleRate: sampleRate,
+                                incomingState: endPadState,
+                                nextKey: nextKey,
+                                nextPackId: nextPack,
+                                nextBuffer: nextBuf,
+                                padBusGain: padBusGain
+                            )
+                        }.value
+                        gapL = gL
+                        gapR = gR
+                        currentPadState = postGapState
+                    } else {
+                        currentPadState = nil
+                    }
+                } else {
+                    currentPadState = (item.song.continuePad && endPadState.isActive) ? endPadState : nil
+                }
+            } else {
+                currentPadState = nil
+            }
+
+            songSegments.append((item.song, songStartFrames[idx], outL, outR, gapL, gapR))
         }
 
         progress(0.88, "Assembling continuous service track...")
-        let gapFrames = Int(stopCueGapSeconds * sampleRate)
-
-        let totalFrames = songMixes.enumerated().reduce(0) { acc, pair in
-            let (idx, item) = pair
-            let gap = (idx < songMixes.count - 1) ? Int(transitionGapSeconds(for: item.song.transitionType) * sampleRate) : 0
-            return acc + item.left.count + gap
+        let totalFrames = songSegments.reduce(0) { acc, seg in
+            max(acc, seg.startFrame + seg.left.count + seg.gapLeft.count)
         }
 
         var outLeft = [Float](repeating: 0, count: totalFrames)
         var outRight = [Float](repeating: 0, count: totalFrames)
-        var cursor = 0
 
-        for (idx, item) in songMixes.enumerated() {
-            let count = item.left.count
-            if count > 0 {
-                outLeft.replaceSubrange(cursor..<(cursor + count), with: item.left)
-                outRight.replaceSubrange(cursor..<(cursor + count), with: item.right)
-                cursor += count
-            }
-            if idx < songMixes.count - 1 {
-                let gap = Int(transitionGapSeconds(for: item.song.transitionType) * sampleRate)
-                cursor += min(gap, gapFrames)
+        outLeft.withUnsafeMutableBufferPointer { dstLPtr in
+            outRight.withUnsafeMutableBufferPointer { dstRPtr in
+                guard let dstLBase = dstLPtr.baseAddress, let dstRBase = dstRPtr.baseAddress else { return }
+                for seg in songSegments {
+                    let count = seg.left.count
+                    if count > 0 {
+                        seg.left.withUnsafeBufferPointer { srcLPtr in
+                            seg.right.withUnsafeBufferPointer { srcRPtr in
+                                guard let srcLBase = srcLPtr.baseAddress, let srcRBase = srcRPtr.baseAddress else { return }
+                                vDSP_vadd(dstLBase.advanced(by: seg.startFrame), 1, srcLBase, 1, dstLBase.advanced(by: seg.startFrame), 1, vDSP_Length(count))
+                                vDSP_vadd(dstRBase.advanced(by: seg.startFrame), 1, srcRBase, 1, dstRBase.advanced(by: seg.startFrame), 1, vDSP_Length(count))
+                            }
+                        }
+                    }
+                    let gapCount = seg.gapLeft.count
+                    if gapCount > 0 {
+                        let gapStart = seg.startFrame + count
+                        seg.gapLeft.withUnsafeBufferPointer { gLPtr in
+                            seg.gapRight.withUnsafeBufferPointer { gRPtr in
+                                guard let gLBase = gLPtr.baseAddress, let gRBase = gRPtr.baseAddress else { return }
+                                vDSP_vadd(dstLBase.advanced(by: gapStart), 1, gLBase, 1, dstLBase.advanced(by: gapStart), 1, vDSP_Length(gapCount))
+                                vDSP_vadd(dstRBase.advanced(by: gapStart), 1, gRBase, 1, dstRBase.advanced(by: gapStart), 1, vDSP_Length(gapCount))
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -283,7 +449,8 @@ public final class OfflineBounceEngine {
             throw NSError(domain: "OfflineBounceEngine", code: 2, userInfo: [NSLocalizedDescriptionKey: "Select at least one practice instrument."])
         }
 
-        let sampleRate: Double = 44100.0
+        let detectedSR = trackBuffers.first?.buffer.format.sampleRate ?? 44100.0
+        let sampleRate: Double = detectedSR > 0 ? detectedSR : 44100.0
         var writtenURLs: [URL] = []
 
         for (idx, instrument) in instruments.enumerated() {
@@ -367,7 +534,7 @@ public final class OfflineBounceEngine {
             if abs(rawBuffer.format.sampleRate - sampleRate) > 0.5 {
                 buffer = PlaybackFileManager.normalizeBuffer(rawBuffer, to: bounceStereoFormat)
             } else {
-                buffer = rawBuffer
+                buffer = CompactPCMBuffer.expandToFloat32(rawBuffer)
             }
             guard let channelData = buffer.floatChannelData else { continue }
 
@@ -394,14 +561,34 @@ public final class OfflineBounceEngine {
                 let effectiveSourceStartSec = isTimelineAligned ? slice.startSec : slice.sourceStartSec
                 let srcStartSample = Int((effectiveSourceStartSec * bufRate).rounded())
                 let rateRatio = bufRate / sampleRate
+                let isUnityRate = abs(rateRatio - 1.0) < 1e-6
 
                 if !hasTrackAutomation {
-                    for i in 0..<sliceFrameCount {
-                        let srcIdx = srcStartSample + Int(Double(i) * rateRatio)
-                        guard srcIdx >= 0 && srcIdx < bufFrames else { continue }
-                        let dIdx = destStartFrame + i
-                        outLeft[dIdx] += srcLeft[srcIdx] * staticLeftGain
-                        outRight[dIdx] += srcRight[srcIdx] * staticRightGain
+                    if isUnityRate {
+                        let validStart = max(0, -srcStartSample)
+                        let validEnd = min(sliceFrameCount, bufFrames - srcStartSample)
+                        let count = validEnd - validStart
+                        if count > 0 {
+                            var lGain = staticLeftGain
+                            var rGain = staticRightGain
+                            let srcOffset = srcStartSample + validStart
+                            let dstOffset = destStartFrame + validStart
+                            outLeft.withUnsafeMutableBufferPointer { dstLPtr in
+                                outRight.withUnsafeMutableBufferPointer { dstRPtr in
+                                    guard let dstLBase = dstLPtr.baseAddress, let dstRBase = dstRPtr.baseAddress else { return }
+                                    vDSP_vsma(srcLeft.advanced(by: srcOffset), 1, &lGain, dstLBase.advanced(by: dstOffset), 1, dstLBase.advanced(by: dstOffset), 1, vDSP_Length(count))
+                                    vDSP_vsma(srcRight.advanced(by: srcOffset), 1, &rGain, dstRBase.advanced(by: dstOffset), 1, dstRBase.advanced(by: dstOffset), 1, vDSP_Length(count))
+                                }
+                            }
+                        }
+                    } else {
+                        for i in 0..<sliceFrameCount {
+                            let srcIdx = srcStartSample + Int(Double(i) * rateRatio)
+                            guard srcIdx >= 0 && srcIdx < bufFrames else { continue }
+                            let dIdx = destStartFrame + i
+                            outLeft[dIdx] += srcLeft[srcIdx] * staticLeftGain
+                            outRight[dIdx] += srcRight[srcIdx] * staticRightGain
+                        }
                     }
                 } else {
                     var i = 0
@@ -416,14 +603,31 @@ public final class OfflineBounceEngine {
                         )
                         if !effMuted && effVol > 0.0001 {
                             let pan = max(-1.0, min(1.0, effPan))
-                            let lGain = effVol * cosf((pan + 1.0) * Float.pi * 0.25) * 1.4142135
-                            let rGain = effVol * sinf((pan + 1.0) * Float.pi * 0.25) * 1.4142135
-                            for j in i..<blockEnd {
-                                let srcIdx = srcStartSample + Int(Double(j) * rateRatio)
-                                guard srcIdx >= 0 && srcIdx < bufFrames else { continue }
-                                let dIdx = destStartFrame + j
-                                outLeft[dIdx] += srcLeft[srcIdx] * lGain
-                                outRight[dIdx] += srcRight[srcIdx] * rGain
+                            var lGain = effVol * cosf((pan + 1.0) * Float.pi * 0.25) * 1.4142135
+                            var rGain = effVol * sinf((pan + 1.0) * Float.pi * 0.25) * 1.4142135
+                            if isUnityRate {
+                                let validStart = max(i, -srcStartSample)
+                                let validEnd = min(blockEnd, bufFrames - srcStartSample)
+                                let count = validEnd - validStart
+                                if count > 0 {
+                                    let srcOffset = srcStartSample + validStart
+                                    let dstOffset = destStartFrame + validStart
+                                    outLeft.withUnsafeMutableBufferPointer { dstLPtr in
+                                        outRight.withUnsafeMutableBufferPointer { dstRPtr in
+                                            guard let dstLBase = dstLPtr.baseAddress, let dstRBase = dstRPtr.baseAddress else { return }
+                                            vDSP_vsma(srcLeft.advanced(by: srcOffset), 1, &lGain, dstLBase.advanced(by: dstOffset), 1, dstLBase.advanced(by: dstOffset), 1, vDSP_Length(count))
+                                            vDSP_vsma(srcRight.advanced(by: srcOffset), 1, &rGain, dstRBase.advanced(by: dstOffset), 1, dstRBase.advanced(by: dstOffset), 1, vDSP_Length(count))
+                                        }
+                                    }
+                                }
+                            } else {
+                                for j in i..<blockEnd {
+                                    let srcIdx = srcStartSample + Int(Double(j) * rateRatio)
+                                    guard srcIdx >= 0 && srcIdx < bufFrames else { continue }
+                                    let dIdx = destStartFrame + j
+                                    outLeft[dIdx] += srcLeft[srcIdx] * lGain
+                                    outRight[dIdx] += srcRight[srcIdx] * rGain
+                                }
                             }
                         }
                         i = blockEnd
@@ -476,13 +680,80 @@ public final class OfflineBounceEngine {
         return (vol, pan, muted)
     }
 
+    private struct PadContinuationState {
+        var isActive: Bool
+        var key: String
+        var packId: String
+        var buffer: AVAudioPCMBuffer?
+        var primaryFrame: Int
+        var crossfadeFrame: Int
+        var fadeGain: Float
+        var volume: Float
+        var pan: Float
+        var muted: Bool
+        var outgoingBuffer: AVAudioPCMBuffer? = nil
+        var outgoingFrame: Int = 0
+        var keyCrossfadeProgress: Float = 1.0
+    }
+
+    private static func padChannelLinearGain(volume: Float, muted: Bool) -> Float {
+        if muted || volume <= 0.01 { return 0.0 }
+        if volume >= 0.80 {
+            let db = ((volume - 0.80) / 0.20) * 6.0
+            return pow(10.0, db / 20.0)
+        }
+        let norm = (volume - 0.01) / 0.79
+        let db = -60.0 * (1.0 - norm)
+        return pow(10.0, db / 20.0)
+    }
+
+    private static func sampleLoopingPad(
+        _ buf: AVAudioPCMBuffer,
+        sampleRate: Double,
+        loopCrossfadeSeconds: Double = 5.0,
+        primary: inout Int,
+        crossfade: inout Int
+    ) -> (Float, Float) {
+        guard let chData = buf.floatChannelData, buf.frameLength > 0 else { return (0, 0) }
+        let bufLen = Int(buf.frameLength)
+        let pL = chData[0]
+        let pR = buf.format.channelCount > 1 ? chData[1] : chData[0]
+        let crossfadeFrames = min(Int(loopCrossfadeSeconds * sampleRate), max(1, bufLen / 3))
+        let loopPoint = max(1, bufLen - crossfadeFrames)
+
+        let sL: Float
+        let sR: Float
+        if primary < loopPoint {
+            sL = pL[primary % bufLen]
+            sR = pR[primary % bufLen]
+            primary += 1
+        } else {
+            let crossIdx = primary - loopPoint
+            let t = max(0.0, min(1.0, Float(crossIdx) / Float(max(1, crossfadeFrames))))
+            let angle = t * (Float.pi * 0.5)
+            let w1 = cos(angle)
+            let w2 = sin(angle)
+            let idx1 = min(primary, bufLen - 1)
+            let idx2 = crossfade % bufLen
+            sL = pL[idx1] * w1 + pL[idx2] * w2
+            sR = pR[idx1] * w1 + pR[idx2] * w2
+            primary += 1
+            crossfade += 1
+            if primary >= bufLen {
+                primary = crossfade
+                crossfade = 0
+            }
+        }
+        return (sL, sR)
+    }
+
     private static func mixPadIntoSong(
         left: inout [Float],
         right: inout [Float],
         song: Song,
         sampleRate: Double,
         initialPadActive: Bool,
-        wasContinuingFromPrevSong: Bool,
+        incomingState: PadContinuationState?,
         shouldContinueAfterSong: Bool,
         baseKey: String,
         basePackId: String,
@@ -492,79 +763,96 @@ public final class OfflineBounceEngine {
         basePadVolume: Float,
         basePadPan: Float,
         basePadMuted: Bool,
-        padBusGain: Float
-    ) -> Bool {
+        padBusGain: Float,
+        padFrameLimit: Int? = nil
+    ) -> PadContinuationState {
         let totalFrames = left.count
-        guard totalFrames > 0 else { return initialPadActive }
+        let padEndFrame = min(totalFrames, max(0, padFrameLimit ?? totalFrames))
+        let initialBuf = padBuffers["\(baseKey)|\(basePackId)"]
+        guard padEndFrame > 0 else {
+            return PadContinuationState(
+                isActive: initialPadActive,
+                key: baseKey,
+                packId: basePackId,
+                buffer: initialBuf,
+                primaryFrame: incomingState?.primaryFrame ?? 0,
+                crossfadeFrame: incomingState?.crossfadeFrame ?? 0,
+                fadeGain: incomingState?.fadeGain ?? (initialPadActive ? 1.0 : 0.0),
+                volume: basePadVolume,
+                pan: basePadPan,
+                muted: basePadMuted
+            )
+        }
 
         let sortedAutomation = song.automationPoints.sorted { $0.time < $1.time }
         let hasAnyPadAutomation = sortedAutomation.contains {
             $0.padActive == true || $0.padMuted != nil || $0.padVolume != nil || $0.padPan != nil || $0.padKey != nil || $0.padPackId != nil
         }
         if !initialPadActive && !hasAnyPadAutomation {
-            return false
+            return PadContinuationState(
+                isActive: false,
+                key: baseKey,
+                packId: basePackId,
+                buffer: initialBuf,
+                primaryFrame: 0,
+                crossfadeFrame: 0,
+                fadeGain: 0.0,
+                volume: basePadVolume,
+                pan: basePadPan,
+                muted: basePadMuted
+            )
         }
 
-        let songDuration = Double(totalFrames) / sampleRate
+        let songDuration = Double(padEndFrame) / sampleRate
         let secPerBeat = (60.0 / max(20.0, song.bpm)) * (4.0 / Double(max(1, song.timeSignatureDenominator)))
         let fadeInStep = Float(1.0 / (max(0.05, fadeInSeconds) * sampleRate))
         let fadeOutStep = Float(1.0 / (max(0.05, fadeOutSeconds) * sampleRate))
-        let keyCrossfadeStep = Float(1.0 / (1.5 * sampleRate))
+        let keyCrossfadeStep = Float(1.0 / (max(0.05, PadPlayerEngine.defaultKeyCrossfadeSeconds) * sampleRate))
         let loopCrossfadeSeconds = 5.0
         let blockSize = 64
 
-        var fadeGain: Float = wasContinuingFromPrevSong ? 1.0 : 0.0
+        var fadeGain: Float = (incomingState?.isActive == true) ? (incomingState?.fadeGain ?? 1.0) : 0.0
         var primaryFrame = 0
         var crossfadeFrame = 0
         var lastActiveState = initialPadActive
+        var lastEffKey = baseKey
+        var lastEffPack = basePackId
+        var lastEffVol = basePadVolume
+        var lastEffPan = basePadPan
+        var lastEffMuted = basePadMuted
+        var lastPadBuf: AVAudioPCMBuffer? = initialBuf
 
         var currentMapKey = "\(baseKey)|\(basePackId)"
         var outgoingBuf: AVAudioPCMBuffer? = nil
         var outgoingFrame = 0
         var keyCrossfadeProgress: Float = 1.0
 
-        func sampleLoopingPad(_ buf: AVAudioPCMBuffer, primary: inout Int, crossfade: inout Int) -> (Float, Float) {
-            guard let chData = buf.floatChannelData, buf.frameLength > 0 else { return (0, 0) }
-            let bufLen = Int(buf.frameLength)
-            let pL = chData[0]
-            let pR = buf.format.channelCount > 1 ? chData[1] : chData[0]
-            let crossfadeFrames = min(Int(loopCrossfadeSeconds * sampleRate), max(1, bufLen / 3))
-            let loopPoint = max(1, bufLen - crossfadeFrames)
-
-            let sL: Float
-            let sR: Float
-            if primary < loopPoint {
-                sL = pL[primary % bufLen]
-                sR = pR[primary % bufLen]
-                primary += 1
-            } else {
-                let crossIdx = primary - loopPoint
-                let t = max(0.0, min(1.0, Float(crossIdx) / Float(max(1, crossfadeFrames))))
-                let angle = t * (Float.pi * 0.5)
-                let w1 = cos(angle)
-                let w2 = sin(angle)
-                let idx1 = min(primary, bufLen - 1)
-                let idx2 = crossfade % bufLen
-                sL = pL[idx1] * w1 + pL[idx2] * w2
-                sR = pR[idx1] * w1 + pR[idx2] * w2
-                primary += 1
-                crossfade += 1
-                if primary >= bufLen {
-                    primary = crossfade
-                    crossfade = 0
-                }
+        if let incoming = incomingState, incoming.isActive {
+            if incoming.key == baseKey && incoming.packId == basePackId {
+                primaryFrame = incoming.primaryFrame
+                crossfadeFrame = incoming.crossfadeFrame
+                outgoingBuf = incoming.outgoingBuffer
+                outgoingFrame = incoming.outgoingFrame
+                keyCrossfadeProgress = incoming.keyCrossfadeProgress
+            } else if let inBuf = incoming.buffer, inBuf.frameLength > 0 {
+                outgoingBuf = inBuf
+                outgoingFrame = incoming.primaryFrame
+                keyCrossfadeProgress = 0.0
             }
-            return (sL, sR)
         }
 
         var frame = 0
-        while frame < totalFrames {
-            let blockEnd = min(totalFrames, frame + blockSize)
+        while frame < padEndFrame {
+            let blockEnd = min(padEndFrame, frame + blockSize)
             let tSec = Double(frame) / sampleRate
 
             // Evaluate effective pad state at tSec
             var padOn = initialPadActive
             var effKey = baseKey
+            if let activeKeyChange = song.keyChanges.last(where: { $0.audioTime <= tSec }) {
+                let effectiveKCKey = MusicalKeyHelper.transposedKey(originalKey: activeKeyChange.targetKey, semitones: song.transposeSemitones)
+                effKey = AudioSampleBank.normalizeKeyForPad(effectiveKCKey)
+            }
             var effPack = basePackId
             var effVol = basePadVolume
             var effPan = basePadPan
@@ -634,20 +922,44 @@ public final class OfflineBounceEngine {
                 crossfadeFrame = 0
             }
 
-            let padChannelGain: Float = {
-                if effMuted || effVol <= 0.01 { return 0.0 }
-                if effVol >= 0.80 {
-                    let db = ((effVol - 0.80) / 0.20) * 6.0
-                    return pow(10.0, db / 20.0)
-                }
-                let norm = (effVol - 0.01) / 0.79
-                let db = -60.0 * (1.0 - norm)
-                return pow(10.0, db / 20.0)
-            }()
-            let busVol = padBusGain * padChannelGain
+            lastEffKey = effKey
+            lastEffPack = effPack
+            lastEffVol = effVol
+            lastEffPan = effPan
+            lastEffMuted = effMuted
+            lastPadBuf = padBuf
+
+            let padChannelGain = Self.padChannelLinearGain(volume: effVol, muted: effMuted)
+            let busVol = padBusGain * padChannelGain * PadPlayerEngine.defaultPadMixTrimGain
             let clampedPan = max(-1.0, min(1.0, effPan))
             let panL: Float = clampedPan <= 0 ? 1.0 : max(0.0, 1.0 - clampedPan)
             let panR: Float = clampedPan >= 0 ? 1.0 : max(0.0, 1.0 + clampedPan)
+
+            let blockCount = blockEnd - frame
+            if padOn && fadeGain >= 0.9999 && keyCrossfadeProgress >= 1.0,
+               let chData = padBuf.floatChannelData, padBuf.frameLength > 0 {
+                let bufLen = Int(padBuf.frameLength)
+                let crossfadeFrames = min(Int(loopCrossfadeSeconds * sampleRate), max(1, bufLen / 3))
+                let loopPoint = max(1, bufLen - crossfadeFrames)
+                if primaryFrame + blockCount < loopPoint {
+                    let pL = chData[0]
+                    let pR = padBuf.format.channelCount > 1 ? chData[1] : chData[0]
+                    var gL = busVol * panL
+                    var gR = busVol * panR
+                    if gL > 0.00001 || gR > 0.00001 {
+                        left.withUnsafeMutableBufferPointer { dstLPtr in
+                            right.withUnsafeMutableBufferPointer { dstRPtr in
+                                guard let dstLBase = dstLPtr.baseAddress, let dstRBase = dstRPtr.baseAddress else { return }
+                                vDSP_vsma(pL.advanced(by: primaryFrame), 1, &gL, dstLBase.advanced(by: frame), 1, dstLBase.advanced(by: frame), 1, vDSP_Length(blockCount))
+                                vDSP_vsma(pR.advanced(by: primaryFrame), 1, &gR, dstRBase.advanced(by: frame), 1, dstRBase.advanced(by: frame), 1, vDSP_Length(blockCount))
+                            }
+                        }
+                    }
+                    primaryFrame += blockCount
+                    frame = blockEnd
+                    continue
+                }
+            }
 
             for i in frame..<blockEnd {
                 if padOn {
@@ -659,7 +971,7 @@ public final class OfflineBounceEngine {
                     continue
                 }
 
-                var (sL, sR) = sampleLoopingPad(padBuf, primary: &primaryFrame, crossfade: &crossfadeFrame)
+                var (sL, sR) = Self.sampleLoopingPad(padBuf, sampleRate: sampleRate, loopCrossfadeSeconds: loopCrossfadeSeconds, primary: &primaryFrame, crossfade: &crossfadeFrame)
                 if keyCrossfadeProgress < 1.0, let outBuf = outgoingBuf, let outCh = outBuf.floatChannelData, outBuf.frameLength > 0 {
                     let outLen = Int(outBuf.frameLength)
                     let idx = outgoingFrame % outLen
@@ -683,7 +995,96 @@ public final class OfflineBounceEngine {
             frame = blockEnd
         }
 
-        return lastActiveState
+        return PadContinuationState(
+            isActive: lastActiveState,
+            key: lastEffKey,
+            packId: lastEffPack,
+            buffer: lastPadBuf,
+            primaryFrame: primaryFrame,
+            crossfadeFrame: crossfadeFrame,
+            fadeGain: fadeGain,
+            volume: lastEffVol,
+            pan: lastEffPan,
+            muted: lastEffMuted,
+            outgoingBuffer: outgoingBuf,
+            outgoingFrame: outgoingFrame,
+            keyCrossfadeProgress: keyCrossfadeProgress
+        )
+    }
+
+    /// Renders continuous pad audio across a transition gap between songs,
+    /// immediately initiating a 4-second equal-power crossfade if the next song uses a different key or pack.
+    private static func renderPadGap(
+        frameCount: Int,
+        sampleRate: Double,
+        incomingState: PadContinuationState,
+        nextKey: String,
+        nextPackId: String,
+        nextBuffer: AVAudioPCMBuffer?,
+        padBusGain: Float
+    ) -> (left: [Float], right: [Float], state: PadContinuationState) {
+        var left = [Float](repeating: 0, count: frameCount)
+        var right = [Float](repeating: 0, count: frameCount)
+        guard frameCount > 0 else {
+            return (left, right, incomingState)
+        }
+
+        let sameTarget = (incomingState.key == nextKey && incomingState.packId == nextPackId)
+        let targetKey = sameTarget ? incomingState.key : nextKey
+        let targetPack = sameTarget ? incomingState.packId : nextPackId
+        let activeBuf = (sameTarget ? incomingState.buffer : nextBuffer) ?? incomingState.buffer ?? nextBuffer
+
+        guard let padBuf = activeBuf, padBuf.frameLength > 0 else {
+            return (left, right, incomingState)
+        }
+
+        var primaryFrame = sameTarget ? incomingState.primaryFrame : 0
+        var crossfadeFrame = sameTarget ? incomingState.crossfadeFrame : 0
+        var outgoingBuf: AVAudioPCMBuffer? = sameTarget ? incomingState.outgoingBuffer : incomingState.buffer
+        var outgoingFrame = sameTarget ? incomingState.outgoingFrame : incomingState.primaryFrame
+        var keyCrossfadeProgress: Float = sameTarget ? incomingState.keyCrossfadeProgress : ((outgoingBuf != nil) ? 0.0 : 1.0)
+        let keyCrossfadeStep = Float(1.0 / (max(0.05, PadPlayerEngine.defaultKeyCrossfadeSeconds) * sampleRate))
+        let loopCrossfadeSeconds = 5.0
+
+        let padChannelGain = Self.padChannelLinearGain(volume: incomingState.volume, muted: incomingState.muted)
+        let busVol = padBusGain * padChannelGain * PadPlayerEngine.defaultPadMixTrimGain
+        let clampedPan = max(-1.0, min(1.0, incomingState.pan))
+        let panL: Float = clampedPan <= 0 ? 1.0 : max(0.0, 1.0 - clampedPan)
+        let panR: Float = clampedPan >= 0 ? 1.0 : max(0.0, 1.0 + clampedPan)
+        let fadeGain = incomingState.fadeGain
+
+        for i in 0..<frameCount {
+            if fadeGain <= 0.0001 { continue }
+            var (sL, sR) = Self.sampleLoopingPad(padBuf, sampleRate: sampleRate, loopCrossfadeSeconds: loopCrossfadeSeconds, primary: &primaryFrame, crossfade: &crossfadeFrame)
+            if keyCrossfadeProgress < 1.0, let outBuf = outgoingBuf, let outCh = outBuf.floatChannelData, outBuf.frameLength > 0 {
+                let outLen = Int(outBuf.frameLength)
+                let idx = outgoingFrame % outLen
+                let oL = outCh[0][idx]
+                let oR = (outBuf.format.channelCount > 1 ? outCh[1] : outCh[0])[idx]
+                outgoingFrame += 1
+                let angle = keyCrossfadeProgress * (Float.pi * 0.5)
+                sL = oL * cos(angle) + sL * sin(angle)
+                sR = oR * cos(angle) + sR * sin(angle)
+                keyCrossfadeProgress = min(1.0, keyCrossfadeProgress + keyCrossfadeStep)
+                if keyCrossfadeProgress >= 1.0 {
+                    outgoingBuf = nil
+                }
+            }
+            let g = fadeGain * busVol
+            left[i] = sL * g * panL
+            right[i] = sR * g * panR
+        }
+
+        var nextState = incomingState
+        nextState.key = targetKey
+        nextState.packId = targetPack
+        nextState.buffer = padBuf
+        nextState.primaryFrame = primaryFrame
+        nextState.crossfadeFrame = crossfadeFrame
+        nextState.outgoingBuffer = outgoingBuf
+        nextState.outgoingFrame = outgoingFrame
+        nextState.keyCrossfadeProgress = keyCrossfadeProgress
+        return (left, right, nextState)
     }
 
     internal static func softLimitStereo(left: inout [Float], right: inout [Float]) {
@@ -728,6 +1129,11 @@ public final class OfflineBounceEngine {
             try fm.removeItem(at: url)
         }
 
+        if format == .mp3 {
+            try encodeStereoFloatToMP3(left: left, right: right, sampleRate: sampleRate, to: url)
+            return
+        }
+
         guard let pcmFormat = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2),
               let pcmBuffer = AVAudioPCMBuffer(pcmFormat: pcmFormat, frameCapacity: AVAudioFrameCount(left.count)) else {
             throw NSError(domain: "OfflineBounceEngine", code: 3, userInfo: [NSLocalizedDescriptionKey: "Failed to allocate PCM buffer."])
@@ -766,7 +1172,6 @@ public final class OfflineBounceEngine {
                 AVEncoderBitRateKey: 256_000
             ]
         case .mp3:
-            try encodeStereoFloatToMP3(left: left, right: right, sampleRate: sampleRate, to: url)
             return
         }
 
@@ -826,7 +1231,7 @@ public final class OfflineBounceEngine {
         lame_set_num_channels(gfp, 2)
         lame_set_mode(gfp, JOINT_STEREO)
         lame_set_brate(gfp, 256)
-        lame_set_quality(gfp, 2)
+        lame_set_quality(gfp, 5)
         lame_set_bWriteVbrTag(gfp, 0)
 
         guard lame_init_params(gfp) >= 0 else {
@@ -845,14 +1250,22 @@ public final class OfflineBounceEngine {
         var mp3Data = Data()
         mp3Data.reserveCapacity(max(8_192, totalSamples / 6))
 
+        var clipLow: Float = -1.0
+        var clipHigh: Float = 1.0
         var offset = 0
         while offset < totalSamples {
             let count = min(chunkSize, totalSamples - offset)
-            for i in 0..<count {
-                let l = encodeLeft[offset + i]
-                let r = encodeRight[offset + i]
-                leftChunk[i] = l.isFinite ? max(-1.0, min(1.0, l)) : 0
-                rightChunk[i] = r.isFinite ? max(-1.0, min(1.0, r)) : 0
+            encodeLeft.withUnsafeBufferPointer { srcL in
+                encodeRight.withUnsafeBufferPointer { srcR in
+                    leftChunk.withUnsafeMutableBufferPointer { dstL in
+                        rightChunk.withUnsafeMutableBufferPointer { dstR in
+                            guard let sL = srcL.baseAddress, let sR = srcR.baseAddress,
+                                  let dL = dstL.baseAddress, let dR = dstR.baseAddress else { return }
+                            vDSP_vclip(sL.advanced(by: offset), 1, &clipLow, &clipHigh, dL, 1, vDSP_Length(count))
+                            vDSP_vclip(sR.advanced(by: offset), 1, &clipLow, &clipHigh, dR, 1, vDSP_Length(count))
+                        }
+                    }
+                }
             }
 
             let bytesWritten: Int32 = leftChunk.withUnsafeMutableBufferPointer { lPtr in

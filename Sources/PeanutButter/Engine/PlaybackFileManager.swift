@@ -1214,7 +1214,8 @@ public final class PlaybackFileManager: @unchecked Sendable {
         keyChangeSignature: String = "",
         trackIds: [UUID],
         canonicalFormat: AVAudioFormat,
-        isCancelled: (() -> Bool)? = nil
+        isCancelled: (() -> Bool)? = nil,
+        compactInt16: Bool = false
     ) -> [UUID: AVAudioPCMBuffer]? {
         if isCancelled?() == true { return nil }
         let tempoChanged = (bpm != nil && originalBPM != nil && abs(bpm! - originalBPM!) > 0.005)
@@ -1257,7 +1258,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
                 return
             }
             if isCancelled?() == true { return }
-            box[idx] = Self.normalizeBuffer(raw, to: canonicalFormat)
+            box[idx] = Self.normalizeBuffer(raw, to: canonicalFormat, compactInt16: compactInt16)
         }
         if isCancelled?() == true { return nil }
         var result: [UUID: AVAudioPCMBuffer] = [:]
@@ -1354,7 +1355,19 @@ public final class PlaybackFileManager: @unchecked Sendable {
         public var byName: [String: String]
     }
 
-    private let cloudPackLock = NSLock()
+    private let cloudPackLockMapMutex = NSLock()
+    private var cloudPackLocksBySong: [UUID: NSLock] = [:]
+
+    private func lockForCloudPack(songId: UUID) -> NSLock {
+        cloudPackLockMapMutex.lock()
+        defer { cloudPackLockMapMutex.unlock() }
+        if let existing = cloudPackLocksBySong[songId] {
+            return existing
+        }
+        let created = NSLock()
+        cloudPackLocksBySong[songId] = created
+        return created
+    }
 
     private func cloudStemRelativePath(songId: UUID, trackId: UUID) -> String {
         "cloudstems/\(songId.uuidString)/\(trackId.uuidString).m4a"
@@ -1382,24 +1395,42 @@ public final class PlaybackFileManager: @unchecked Sendable {
         let audioTracks = tracks.filter { !$0.relativeAudioPath.isEmpty }
         guard !audioTracks.isEmpty else { return }
 
-        cloudPackLock.lock()
-        defer { cloudPackLock.unlock() }
+        let songLock = lockForCloudPack(songId: songId)
+        songLock.lock()
+        defer { songLock.unlock() }
 
         try? fm.createDirectory(at: cloudStemsDir, withIntermediateDirectories: true)
         let packURL = resolveCloudStemPackURL(cloudStemsDir: cloudStemsDir, songId: songId)
         let sidecarURL = resolveCloudStemPackManifestURL(cloudStemsDir: cloudStemsDir, songId: songId)
         let looseDir = cloudStemsDir.appendingPathComponent(songId.uuidString, isDirectory: true)
 
-        // Fast-path check: if `<songId>.pbstems` and `<songId>.tracks.json` already exist and contain all tracks, skip repack
+        let looseFiles = (try? fm.contentsOfDirectory(at: looseDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+        let hasLooseM4As = looseFiles.contains { $0.pathExtension.lowercased() == "m4a" && hasValidStemFile(at: $0) }
+        if !hasLooseM4As && fm.fileExists(atPath: looseDir.path) {
+            try? fm.removeItem(at: looseDir)
+        }
+
+        // Fast-path 1: if `<songId>.pbstems` and `<songId>.tracks.json` already exist and contain all track IDs, skip repack
         if fm.fileExists(atPath: packURL.path),
            let packSize = (try? packURL.resourceValues(forKeys: [.fileSizeKey]).fileSize), packSize > 1024,
            let sidecarData = try? Data(contentsOf: sidecarURL),
-           let existingManifest = try? JSONDecoder().decode(CloudStemPackManifest.self, from: sidecarData) {
-            let allPresent = audioTracks.allSatisfy { tm in
-                existingManifest.byId[tm.id.uuidString] != nil &&
-                existingManifest.byName[tm.name.lowercased()] != nil
-            }
-            if allPresent && !fm.fileExists(atPath: looseDir.path) {
+           var existingManifest = try? JSONDecoder().decode(CloudStemPackManifest.self, from: sidecarData),
+           !hasLooseM4As {
+            let allIdsPresent = audioTracks.allSatisfy { existingManifest.byId[$0.id.uuidString] != nil }
+            if allIdsPresent {
+                var namesChanged = false
+                for tm in audioTracks {
+                    if let fileName = existingManifest.byId[tm.id.uuidString] {
+                        let key = tm.name.lowercased()
+                        if existingManifest.byName[key] != fileName {
+                            existingManifest.byName[key] = fileName
+                            namesChanged = true
+                        }
+                    }
+                }
+                if namesChanged, let updatedData = try? JSONEncoder().encode(existingManifest) {
+                    try? coordinatedWriteData(updatedData, to: sidecarURL)
+                }
                 return
             }
         }
@@ -1408,11 +1439,16 @@ public final class PlaybackFileManager: @unchecked Sendable {
         try? fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: stagingDir) }
 
-        // Seed stagingDir with any existing stems inside `<songId>.pbstems` or legacy `Stems/<songId>/`
+        // Seed stagingDir with any existing stems inside `<songId>.pbstems` only if any track is missing locally
         var byId: [String: String] = [:]
         var byName: [String: String] = [:]
 
-        if fm.fileExists(atPath: packURL.path) {
+        let allTracksAvailableLocally = audioTracks.allSatisfy { tm in
+            let fileName = "\(tm.id.uuidString).m4a"
+            return hasValidCachedStem(for: tm.id) || hasValidStemFile(at: looseDir.appendingPathComponent(fileName))
+        }
+
+        if !allTracksAvailableLocally && fm.fileExists(atPath: packURL.path) {
             if !LibraryBrowserManager.checkIsDownloaded(at: packURL) {
                 LibraryBrowserManager.ensureCloudItemDownloaded(at: packURL, timeout: 120.0)
             }
@@ -1425,8 +1461,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
             }
         }
 
-        if fm.fileExists(atPath: looseDir.path),
-           let looseFiles = try? fm.contentsOfDirectory(at: looseDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+        if hasLooseM4As {
             for lf in looseFiles where lf.pathExtension.lowercased() == "m4a" {
                 let dst = stagingDir.appendingPathComponent(lf.lastPathComponent)
                 if !hasValidStemFile(at: dst) && hasValidStemFile(at: lf) {
@@ -2637,7 +2672,6 @@ public final class PlaybackFileManager: @unchecked Sendable {
                         relPath = job.relativePath
                     } else {
                         do {
-                            try fileManager.createDirectory(at: job.stemURL.deletingLastPathComponent(), withIntermediateDirectories: true)
                             let stemSongId = song.sourceSongId ?? song.id
                             let alreadyInCloudPack = (cloudStemsDir != nil) && (packedCloudTrackIdsBySong[stemSongId]?.contains(track.id.uuidString) == true)
                             let skipExisting: Bool = {
@@ -2650,6 +2684,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
                                 return false
                             }()
                             if !skipExisting {
+                                try fileManager.createDirectory(at: job.stemURL.deletingLastPathComponent(), withIntermediateDirectories: true)
                                 if canUpdateInPlace,
                                    cloudStemsDir == nil,
                                    !self.hasValidCachedStem(for: track.id),
@@ -2767,6 +2802,8 @@ public final class PlaybackFileManager: @unchecked Sendable {
         }
         
         var songPackageEntries: [SongPackageMetadata] = []
+        var cloudPackTargets: [(songId: UUID, tracks: [TrackFileMetadata])] = []
+        var seenCloudPackSongIds = Set<UUID>()
         var cursor = 0
         for (songIndex, songData) in allSongsData.enumerated() {
             let count = songTrackCounts[songIndex]
@@ -2785,9 +2822,17 @@ public final class PlaybackFileManager: @unchecked Sendable {
             writePeaksSidecarIfNeeded(songPeaksByTrackId, to: songSubDirs[songIndex].appendingPathComponent("peaks.bin"))
             let songMeta = makeSongPackageMetadata(song: songData.song, tracks: trackEntries, embedArtworkInJSON: false)
             songPackageEntries.append(songMeta)
-            if let csDir = cloudStemsDir {
+            if cloudStemsDir != nil {
                 let stemSongId = songData.song.sourceSongId ?? songData.song.id
-                writeCloudStemPack(cloudStemsDir: csDir, songId: stemSongId, tracks: trackEntries)
+                if seenCloudPackSongIds.insert(stemSongId).inserted {
+                    cloudPackTargets.append((songId: stemSongId, tracks: trackEntries))
+                }
+            }
+        }
+        if let csDir = cloudStemsDir, !cloudPackTargets.isEmpty {
+            DispatchQueue.concurrentPerform(iterations: cloudPackTargets.count) { idx in
+                let target = cloudPackTargets[idx]
+                self.writeCloudStemPack(cloudStemsDir: csDir, songId: target.songId, tracks: target.tracks)
             }
         }
         
@@ -4000,7 +4045,8 @@ public final class PlaybackFileManager: @unchecked Sendable {
     }
     
     /// Writes a high-efficiency AAC `.m4a` file (160 kbps mono for identical L/R stems, 256 kbps stereo for stereo stems)
-    public func writeCompressedStem(_ buffer: AVAudioPCMBuffer, to fileURL: URL) throws {
+    public func writeCompressedStem(_ inputBuffer: AVAudioPCMBuffer, to fileURL: URL) throws {
+        let buffer = CompactPCMBuffer.expandToFloat32(inputBuffer)
         let sampleRate = buffer.format.sampleRate
         let writeMono = isMonoBuffer(buffer)
         
@@ -4086,7 +4132,19 @@ public final class PlaybackFileManager: @unchecked Sendable {
     }
     
     /// Thread-safe stereo/sample-rate buffer normalization for parallel stem loading
-    public static func normalizeBuffer(_ buffer: AVAudioPCMBuffer, to targetFormat: AVAudioFormat) -> AVAudioPCMBuffer {
+    public static func normalizeBuffer(
+        _ inputBuffer: AVAudioPCMBuffer,
+        to targetFormat: AVAudioFormat,
+        compactInt16: Bool = false
+    ) -> AVAudioPCMBuffer {
+        if compactInt16 &&
+           CompactPCMBuffer.isCompactInt16(inputBuffer) &&
+           abs(inputBuffer.format.sampleRate - targetFormat.sampleRate) < 1.0 &&
+           inputBuffer.format.channelCount == targetFormat.channelCount {
+            return inputBuffer
+        }
+
+        let buffer = CompactPCMBuffer.expandToFloat32(inputBuffer)
         let stereoBuffer: AVAudioPCMBuffer
         if buffer.format.channelCount == 1 {
             let stereoFormat = AVAudioFormat(standardFormatWithSampleRate: buffer.format.sampleRate, channels: 2)!
@@ -4107,33 +4165,53 @@ public final class PlaybackFileManager: @unchecked Sendable {
             stereoBuffer = buffer
         }
         
+        let normalized: AVAudioPCMBuffer
         if stereoBuffer.format.sampleRate == targetFormat.sampleRate && stereoBuffer.format.channelCount == targetFormat.channelCount {
-            return stereoBuffer
+            normalized = stereoBuffer
+        } else {
+            normalized = MasteringAudioResampler.convertBuffer(stereoBuffer, to: targetFormat) ?? stereoBuffer
         }
-        
-        return MasteringAudioResampler.convertBuffer(stereoBuffer, to: targetFormat) ?? stereoBuffer
+        return compactInt16 ? CompactPCMBuffer.compressToCompactInt16(normalized) : normalized
     }
     
     /// SIMD-accelerated peak extraction via `vDSP_maxmgv` safe for concurrent worker threads
     public static func extractPeaks(from buffer: AVAudioPCMBuffer, samplesCount: Int) -> [Float] {
-        guard let channelData = buffer.floatChannelData?[0], buffer.frameLength > 0, samplesCount > 0 else {
+        guard buffer.frameLength > 0, samplesCount > 0 else {
             return Array(repeating: 0.1, count: max(1, samplesCount))
         }
         
         let totalFrames = Int(buffer.frameLength)
         var peaks = [Float](repeating: 0.0, count: samplesCount)
-        
-        for bucket in 0..<samplesCount {
-            let startFrame = Int((Double(bucket) * Double(totalFrames)) / Double(samplesCount))
-            let endFrame = min(totalFrames, max(startFrame + 1, Int((Double(bucket + 1) * Double(totalFrames)) / Double(samplesCount))))
-            let count = endFrame - startFrame
-            if count > 0 {
-                var maxPeak: Float = 0.0
-                vDSP_maxmgv(channelData.advanced(by: startFrame), 1, &maxPeak, vDSP_Length(count))
-                peaks[bucket] = min(1.0, maxPeak)
+
+        if let channelData = buffer.floatChannelData?[0] {
+            for bucket in 0..<samplesCount {
+                let startFrame = Int((Double(bucket) * Double(totalFrames)) / Double(samplesCount))
+                let endFrame = min(totalFrames, max(startFrame + 1, Int((Double(bucket + 1) * Double(totalFrames)) / Double(samplesCount))))
+                let count = endFrame - startFrame
+                if count > 0 {
+                    var maxPeak: Float = 0.0
+                    vDSP_maxmgv(channelData.advanced(by: startFrame), 1, &maxPeak, vDSP_Length(count))
+                    peaks[bucket] = min(1.0, maxPeak)
+                }
             }
+            return peaks
+        } else if let int16Data = buffer.int16ChannelData?[0] {
+            let scale = CompactPCMBuffer.peakScale(for: buffer) / 32767.0
+            for bucket in 0..<samplesCount {
+                let startFrame = Int((Double(bucket) * Double(totalFrames)) / Double(samplesCount))
+                let endFrame = min(totalFrames, max(startFrame + 1, Int((Double(bucket + 1) * Double(totalFrames)) / Double(samplesCount))))
+                var maxSample: Int32 = 0
+                for f in startFrame..<endFrame {
+                    let v = Int32(int16Data[f])
+                    let a = v < 0 ? -v : v
+                    if a > maxSample { maxSample = a }
+                }
+                peaks[bucket] = min(1.0, Float(maxSample) * scale)
+            }
+            return peaks
         }
-        return peaks
+        
+        return Array(repeating: 0.1, count: max(1, samplesCount))
     }
     
     // MARK: - Archive Security & Path Containment

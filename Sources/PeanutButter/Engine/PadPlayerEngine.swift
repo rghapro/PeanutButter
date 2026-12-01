@@ -42,6 +42,8 @@ public final class PadPlayerEngine: ObservableObject, @unchecked Sendable {
     private var fadeGain: Float = 0.0
     private var padBusGain: Float = 1.0
     private var padVolume: Float = 1.0
+    /// -9 dB trim applied to raw pad samples in live mix; shared with offline bounces
+    public static let defaultPadMixTrimGain: Float = 0.355
     private var padPan: Float = 0.0
     private var targetOutputChannelL: Int = 0
     private var targetOutputChannelR: Int = 1
@@ -87,8 +89,9 @@ public final class PadPlayerEngine: ObservableObject, @unchecked Sendable {
         }
     }
     
+    public static let defaultKeyCrossfadeSeconds: Double = 4.0
     private let loopCrossfadeSeconds: Double = 5.0
-    private let keyCrossfadeSeconds: Double = 4.0
+    private let keyCrossfadeSeconds: Double = PadPlayerEngine.defaultKeyCrossfadeSeconds
     
     public init() {
         let savedIn = UserDefaults.standard.object(forKey: Self.fadeInDefaultsKey) as? Double
@@ -544,7 +547,7 @@ public final class PadPlayerEngine: ObservableObject, @unchecked Sendable {
         var crossfadeFrames = min(Int64(loopCrossfadeSeconds * sampleRate), max(1, curBufferLength / 3))
         var loopPoint = max(1, curBufferLength - crossfadeFrames)
         
-        let busVol = padBusGain * padVolume * 0.355 // Boosted +3 dB (-9 dB total trim vs raw sample) while keeping fader in place
+        let busVol = padBusGain * padVolume * Self.defaultPadMixTrimGain // Boosted +3 dB (-9 dB total trim vs raw sample) while keeping fader in place
         let safeBusVol = busVol.isFinite ? max(0.0, min(8.0, busVol)) : 0.0
         let safeMaster = masterGain.isFinite ? max(0.0, min(8.0, masterGain)) : 0.0
         let panGainL: Float = padPan <= 0 ? 1.0 : max(0.0, 1.0 - padPan)

@@ -983,6 +983,7 @@ extension MultitrackAudioEngine {
         let keyChangeSignature: String
         let clickSource: ClickSource
         let guideSource: GuideSource
+        let useCompactInt16: Bool
     }
 
     struct DecodedHydrationTrackItem: @unchecked Sendable {
@@ -1127,7 +1128,8 @@ extension MultitrackAudioEngine {
             originalBPM: song.originalBPM,
             keyChangeSignature: song.pitchKeyChangeSignature,
             clickSource: song.clickSource,
-            guideSource: song.guideSource
+            guideSource: song.guideSource,
+            useCompactInt16: shouldUseCompactInt16Buffers
         )
     }
 
@@ -1160,7 +1162,7 @@ extension MultitrackAudioEngine {
                         return
                     }
                     if flag.isCancelled { return }
-                    let norm = PlaybackFileManager.normalizeBuffer(raw, to: request.canonicalFormat)
+                    let norm = PlaybackFileManager.normalizeBuffer(raw, to: request.canonicalFormat, compactInt16: request.useCompactInt16)
                     if flag.isCancelled { return }
                     let peaks: [Float]? = (desc.needsPeaks && desc.includeInWaveform && norm.frameLength > 100 && !desc.isClick && !desc.isGuide)
                         ? PlaybackFileManager.extractPeaks(from: norm, samplesCount: 4000)
@@ -1207,7 +1209,7 @@ extension MultitrackAudioEngine {
                 let url = request.stemURLs[idx]
                 guard let raw = try? PlaybackFileManager.shared.readPCMBuffer(from: url) else { return }
                 if flag.isCancelled { return }
-                let norm = PlaybackFileManager.normalizeBuffer(raw, to: request.canonicalFormat)
+                let norm = PlaybackFileManager.normalizeBuffer(raw, to: request.canonicalFormat, compactInt16: request.useCompactInt16)
                 if flag.isCancelled { return }
                 let baseName = url.deletingPathExtension().lastPathComponent
 
@@ -1302,7 +1304,8 @@ extension MultitrackAudioEngine {
                 keyChangeSignature: request.keyChangeSignature,
                 trackIds: transformTrackIds,
                 canonicalFormat: request.canonicalFormat,
-                isCancelled: { flag.isCancelled }
+                isCancelled: { flag.isCancelled },
+                compactInt16: request.useCompactInt16
             )
         }
 
