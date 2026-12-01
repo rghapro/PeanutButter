@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import AppKit
+import JellyChartKit
 
 /// Thread-safe in-memory cache of decoded album artwork NSImage instances so SwiftUI
 /// receives stable object identity across view re-evaluations instead of re-decoding Data.
@@ -662,6 +663,9 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
     public var guideFallbackEnabled: Bool = true
     public var autoInfiniteLoop: Bool = false
     public var excludesClickAndGuide: Bool = false
+    public var chart: SongChart? = nil
+    public var chartPdfData: Data? = nil
+    public var skipInJellyCharts: Bool = false
     
     public var effectiveKey: String {
         MusicalKeyHelper.transposedKey(originalKey: musicalKey, semitones: transposeSemitones)
@@ -1685,7 +1689,10 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         guideFallbackVolume: Float = 0.80,
         guideFallbackEnabled: Bool = true,
         autoInfiniteLoop: Bool = false,
-        excludesClickAndGuide: Bool = false
+        excludesClickAndGuide: Bool = false,
+        chart: SongChart? = nil,
+        chartPdfData: Data? = nil,
+        skipInJellyCharts: Bool = false
     ) {
         self.id = id
         self.title = title
@@ -1753,6 +1760,9 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         self.guideFallbackEnabled = guideFallbackEnabled
         self.autoInfiniteLoop = autoInfiniteLoop
         self.excludesClickAndGuide = excludesClickAndGuide
+        self.chart = chart
+        self.chartPdfData = chartPdfData
+        self.skipInJellyCharts = skipInJellyCharts
         
         if !self.beatGrid.isEmpty || !self.timeSignatureChanges.isEmpty || !self.tempoEvents.isEmpty {
             self.reconcileSectionMeasuresWithBeatGrid()
@@ -1761,7 +1771,7 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
     
     enum CodingKeys: String, CodingKey {
         case id, title, artist, bpm, originalBPM, timeSignatureNumerator, timeSignatureDenominator, timeSignatureChanges, tempoEvents, keyChanges, musicalKey, transposeSemitones, preserveVocalFormants, sections, defaultSections, savedArrangements, activeArrangementId, defaultMidiCues, defaultDirectionalCues, defaultAutomationPoints, defaultSmpteCue, stemURLs, beatGrid, midiCues, directionalCues, automationPoints, smpteCue, proPresenterPlaylist, proPresenterPlaylistItem, transitionType, continuePad, continueClick, cueNextSongSection, announceSongEnabled, endFadeOutEnabled, fadeEndSectionEnabled, startPadWithSong, padPresetId, padIntroOutroOnly
-        case clickSource, guideSource, guideVoice, guideFallbackVoice, clickSound, usesDefaultClickSound, usesDefaultGuideVoice, usesDefaultGuideFallback, clickAccentEnabled, clickQuarterEnabled, clickEighthEnabled, clickSixteenthEnabled, clickAccentVolume, clickQuarterVolume, clickEighthVolume, clickSixteenthVolume, guideCountInEnabled, speakDirectionalCuesOnUploadedGuide, guideSectionsVolume, guideSectionsEnabled, guideDirectionsVolume, guideDirectionsEnabled, guideFallbackVolume, guideFallbackEnabled, autoInfiniteLoop, excludesClickAndGuide
+        case clickSource, guideSource, guideVoice, guideFallbackVoice, clickSound, usesDefaultClickSound, usesDefaultGuideVoice, usesDefaultGuideFallback, clickAccentEnabled, clickQuarterEnabled, clickEighthEnabled, clickSixteenthEnabled, clickAccentVolume, clickQuarterVolume, clickEighthVolume, clickSixteenthVolume, guideCountInEnabled, speakDirectionalCuesOnUploadedGuide, guideSectionsVolume, guideSectionsEnabled, guideDirectionsVolume, guideDirectionsEnabled, guideFallbackVolume, guideFallbackEnabled, autoInfiniteLoop, excludesClickAndGuide, chart, chartPdfData, skipInJellyCharts
     }
     
     public init(from decoder: Decoder) throws {
@@ -1838,6 +1848,9 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         self.guideFallbackEnabled = try container.decodeIfPresent(Bool.self, forKey: .guideFallbackEnabled) ?? true
         self.autoInfiniteLoop = try container.decodeIfPresent(Bool.self, forKey: .autoInfiniteLoop) ?? false
         self.excludesClickAndGuide = try container.decodeIfPresent(Bool.self, forKey: .excludesClickAndGuide) ?? false
+        self.chart = try container.decodeIfPresent(SongChart.self, forKey: .chart)
+        self.chartPdfData = try container.decodeIfPresent(Data.self, forKey: .chartPdfData)
+        self.skipInJellyCharts = try container.decodeIfPresent(Bool.self, forKey: .skipInJellyCharts) ?? false
         
         if !self.beatGrid.isEmpty || !self.timeSignatureChanges.isEmpty || !self.tempoEvents.isEmpty {
             self.reconcileSectionMeasuresWithBeatGrid()

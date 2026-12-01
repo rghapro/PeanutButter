@@ -4,6 +4,7 @@ import CryptoKit
 import CommonCrypto
 import Darwin
 import Combine
+import JellyChartKit
 
 // MARK: - Bi-Directional JSON Protocol
 
@@ -131,6 +132,11 @@ public final class RemoteControlServer: ObservableObject {
     private static let passwordSaltDefaultsKey = "Playback_RemotePasswordSalt"
     private static let passwordHashDefaultsKey = "Playback_RemotePasswordHash"
     private static let passwordKDFDefaultsKey = "Playback_RemotePasswordKDF"
+    private static let chartsPasscodeRequiredDefaultsKey = "Playback_ChartsPasscodeRequired"
+    private static let chartsPasscodeSaltDefaultsKey = "Playback_ChartsPasscodeSalt"
+    private static let chartsPasscodeHashDefaultsKey = "Playback_ChartsPasscodeHash"
+    private static let chartsPasscodeKDFDefaultsKey = "Playback_ChartsPasscodeKDF"
+    private static let hostPeerUUIDDefaultsKey = "Playback_HostPeerUUID"
     private static let pbkdf2Identifier = "pbkdf2-sha256-100000"
     private nonisolated static let pbkdf2Rounds: UInt32 = 100_000
     private static let passwordDebounceNanoseconds: UInt64 = 300_000_000
@@ -147,10 +153,13 @@ public final class RemoteControlServer: ObservableObject {
     @Published public private(set) var isRunning: Bool = false
     @Published public private(set) var port: UInt16 = 8085
     @Published public private(set) var connectedClientCount: Int = 0
+    @Published public private(set) var connectedChartsClientCount: Int = 0
     @Published public private(set) var localURLString: String = ""
     @Published public private(set) var lastError: String? = nil
     @Published public private(set) var hasConfiguredPassword: Bool = false
+    @Published public private(set) var hasConfiguredChartsPasscode: Bool = false
     public private(set) var pbkdf2DerivationCountForTesting: Int = 0
+    public let hostPeerUUID: String
 
     @Published public var isPasswordRequired: Bool {
         didSet {
@@ -159,11 +168,48 @@ public final class RemoteControlServer: ObservableObject {
             if isPasswordRequired {
                 invalidateAuthenticatedClients()
             } else {
-                for client in webSocketClients.values {
+                for client in webSocketClients.values where client.role == .remote {
                     client.isAuthenticated = true
                     client.unauthenticatedMessageCount = 0
                 }
                 broadcastStateIfNeeded()
+            }
+        }
+    }
+    @Published public var isChartsPasscodeRequired: Bool {
+        didSet {
+            guard !isInitializing else { return }
+            userDefaults.set(isChartsPasscodeRequired, forKey: Self.chartsPasscodeRequiredDefaultsKey)
+            updateListenerServiceRecord()
+            if isChartsPasscodeRequired {
+                invalidateAuthenticatedChartsClients()
+            } else {
+                for client in webSocketClients.values where client.role == .charts {
+                    client.isAuthenticated = true
+                    client.unauthenticatedMessageCount = 0
+                    sendChartsWelcomeAndInitialEvents(to: client)
+                }
+                updateClientCounts()
+            }
+        }
+    }
+    @Published public var chartsPasscode: String {
+        didSet {
+            guard !isInitializing && !isClearingChartsPasscode else { return }
+            chartsPasscodeCommitTask?.cancel()
+            chartsPasscodeCommitTask = nil
+            if chartsPasscode.isEmpty {
+                hasUncommittedChartsPasscodeDraft = false
+                return
+            }
+            hasUncommittedChartsPasscodeDraft = true
+            chartsPasscodeCommitTask = Task { @MainActor [weak self] in
+                do {
+                    try await Task.sleep(nanoseconds: Self.passwordDebounceNanoseconds)
+                } catch {
+                    return
+                }
+                self?.commitPendingChartsPasscode()
             }
         }
     }
@@ -200,6 +246,9 @@ public final class RemoteControlServer: ObservableObject {
     private var isClearingPassword: Bool = false
     private var hasUncommittedPasswordDraft: Bool = false
     private var passwordCommitTask: Task<Void, Never>?
+    private var isClearingChartsPasscode: Bool = false
+    private var hasUncommittedChartsPasscodeDraft: Bool = false
+    private var chartsPasscodeCommitTask: Task<Void, Never>?
     private var listener: NWListener?
     private var webSocketClients: [ObjectIdentifier: WebSocketClient] = [:]
     private var authFailuresByIP: [String: AuthFailureRecord] = [:]
@@ -208,7 +257,23 @@ public final class RemoteControlServer: ObservableObject {
     private var cancellables: Set<AnyCancellable> = []
     private var broadcastTimer: Timer?
     private var meterTimer: Timer?
+    private var chartsSyncTimer: Timer?
     private var lastMetersWereNonZero: Bool = false
+
+    // Event-driven Charts Sync state tracking
+    private var lastChartSetlistSignature: String = ""
+    private var lastChartSongId: UUID?
+    private var lastChartSectionId: UUID?
+    private var lastChartNextSectionId: UUID?
+    private var lastChartQueuedSectionId: UUID?
+    private var lastChartLoopSignature: String = ""
+    private var lastChartKeySignature: String = ""
+    private var lastChartTempoSignature: String = ""
+    private var lastChartIsPlaying: Bool = false
+    private var lastChartBar: Int = -1
+    private var lastChartBeat: Int = -1
+    private var lastChartTickSentAt: TimeInterval = 0
+    private var lastChartHeartbeatSentAt: TimeInterval = 0
 
     private let serverQueue = DispatchQueue(label: "com.peanutbutter.remote.server", qos: .userInitiated)
     private nonisolated static let authWorkerQueue = DispatchQueue(label: "com.peanutbutter.remote.auth", qos: .userInitiated)
@@ -221,8 +286,17 @@ public final class RemoteControlServer: ObservableObject {
         self.engine = engine
         self.userDefaults = userDefaults
         self.padLibrary = padLibrary
+        if let existingPeerUUID = userDefaults.string(forKey: Self.hostPeerUUIDDefaultsKey), !existingPeerUUID.isEmpty {
+            self.hostPeerUUID = existingPeerUUID
+        } else {
+            let newPeerUUID = UUID().uuidString
+            userDefaults.set(newPeerUUID, forKey: Self.hostPeerUUIDDefaultsKey)
+            self.hostPeerUUID = newPeerUUID
+        }
         self.isPasswordRequired = userDefaults.bool(forKey: Self.passwordRequiredDefaultsKey)
         self.remotePassword = ""
+        self.isChartsPasscodeRequired = userDefaults.bool(forKey: Self.chartsPasscodeRequiredDefaultsKey)
+        self.chartsPasscode = ""
 
         if let legacyPlaintext = userDefaults.string(forKey: Self.legacyPlaintextPasswordDefaultsKey) {
             if !legacyPlaintext.isEmpty {
@@ -230,7 +304,8 @@ public final class RemoteControlServer: ObservableObject {
             }
             userDefaults.removeObject(forKey: Self.legacyPlaintextPasswordDefaultsKey)
         }
-        self.hasConfiguredPassword = Self.hasStoredHash(in: userDefaults)
+        self.hasConfiguredPassword = Self.hasStoredHash(in: userDefaults, saltKey: Self.passwordSaltDefaultsKey, hashKey: Self.passwordHashDefaultsKey)
+        self.hasConfiguredChartsPasscode = Self.hasStoredHash(in: userDefaults, saltKey: Self.chartsPasscodeSaltDefaultsKey, hashKey: Self.chartsPasscodeHashDefaultsKey)
         self.isInitializing = false
     }
 
@@ -238,9 +313,9 @@ public final class RemoteControlServer: ObservableObject {
         isPasswordRequired
     }
 
-    private static func hasStoredHash(in defaults: UserDefaults) -> Bool {
-        guard let saltB64 = defaults.string(forKey: passwordSaltDefaultsKey),
-              let hashB64 = defaults.string(forKey: passwordHashDefaultsKey),
+    private static func hasStoredHash(in defaults: UserDefaults, saltKey: String, hashKey: String) -> Bool {
+        guard let saltB64 = defaults.string(forKey: saltKey),
+              let hashB64 = defaults.string(forKey: hashKey),
               let salt = Data(base64Encoded: saltB64),
               let hash = Data(base64Encoded: hashB64) else {
             return false
@@ -441,12 +516,109 @@ public final class RemoteControlServer: ObservableObject {
 
     private func invalidateAuthenticatedClients() {
         authConfigurationEpoch &+= 1
-        for client in webSocketClients.values {
+        for client in webSocketClients.values where client.role == .remote {
             client.isAuthenticated = false
             client.unauthenticatedMessageCount = 0
             client.lastSentWaveformVersion = nil
             client.sendText("{\"type\":\"authRequired\"}")
         }
+    }
+
+    private func storeChartsPasscodeHash(_ passcode: String) {
+        let salt = Self.randomBytes(count: 16)
+        guard let digest = Self.derivePBKDF2SHA256(password: passcode, salt: salt) else { return }
+        pbkdf2DerivationCountForTesting += 1
+        authConfigurationEpoch &+= 1
+        userDefaults.set(salt.base64EncodedString(), forKey: Self.chartsPasscodeSaltDefaultsKey)
+        userDefaults.set(digest.base64EncodedString(), forKey: Self.chartsPasscodeHashDefaultsKey)
+        userDefaults.set(Self.pbkdf2Identifier, forKey: Self.chartsPasscodeKDFDefaultsKey)
+        hasConfiguredChartsPasscode = true
+    }
+
+    public func commitPendingChartsPasscode() {
+        chartsPasscodeCommitTask?.cancel()
+        chartsPasscodeCommitTask = nil
+        guard hasUncommittedChartsPasscodeDraft, !chartsPasscode.isEmpty else {
+            hasUncommittedChartsPasscodeDraft = false
+            return
+        }
+        hasUncommittedChartsPasscodeDraft = false
+        storeChartsPasscodeHash(chartsPasscode)
+        if isChartsPasscodeRequired {
+            invalidateAuthenticatedChartsClients()
+        }
+    }
+
+    public func setChartsPasscode(_ passcode: String) {
+        chartsPasscodeCommitTask?.cancel()
+        chartsPasscodeCommitTask = nil
+        hasUncommittedChartsPasscodeDraft = false
+        isClearingChartsPasscode = true
+        chartsPasscode = passcode
+        isClearingChartsPasscode = false
+        if passcode.isEmpty {
+            clearChartsPasscode()
+            return
+        }
+        storeChartsPasscodeHash(passcode)
+        if isChartsPasscodeRequired {
+            invalidateAuthenticatedChartsClients()
+        }
+    }
+
+    public func clearChartsPasscode() {
+        chartsPasscodeCommitTask?.cancel()
+        chartsPasscodeCommitTask = nil
+        hasUncommittedChartsPasscodeDraft = false
+        authConfigurationEpoch &+= 1
+        isClearingChartsPasscode = true
+        chartsPasscode = ""
+        isClearingChartsPasscode = false
+        userDefaults.removeObject(forKey: Self.chartsPasscodeSaltDefaultsKey)
+        userDefaults.removeObject(forKey: Self.chartsPasscodeHashDefaultsKey)
+        userDefaults.removeObject(forKey: Self.chartsPasscodeKDFDefaultsKey)
+        hasConfiguredChartsPasscode = false
+        isChartsPasscodeRequired = false
+        userDefaults.set(false, forKey: Self.chartsPasscodeRequiredDefaultsKey)
+        updateListenerServiceRecord()
+    }
+
+    public func verifyChartsPasscodeAsync(_ candidate: String) async -> Bool {
+        let epoch = authConfigurationEpoch
+        guard let saltB64 = userDefaults.string(forKey: Self.chartsPasscodeSaltDefaultsKey),
+              let hashB64 = userDefaults.string(forKey: Self.chartsPasscodeHashDefaultsKey),
+              let salt = Data(base64Encoded: saltB64),
+              let storedHash = Data(base64Encoded: hashB64),
+              !salt.isEmpty,
+              storedHash.count == 32 else {
+            return false
+        }
+        let matched: Bool = await withCheckedContinuation { continuation in
+            Self.authWorkerQueue.async {
+                guard let candidateDigest = Self.derivePBKDF2SHA256(password: candidate, salt: salt) else {
+                    continuation.resume(returning: false)
+                    return
+                }
+                continuation.resume(returning: Self.constantTimeEqual(candidateDigest, storedHash))
+            }
+        }
+        return matched && self.authConfigurationEpoch == epoch
+    }
+
+    private func invalidateAuthenticatedChartsClients() {
+        authConfigurationEpoch &+= 1
+        for client in webSocketClients.values where client.role == .charts {
+            client.isAuthenticated = false
+            client.unauthenticatedMessageCount = 0
+            client.sendText("{\"type\":\"authRequired\"}")
+        }
+        updateClientCounts()
+    }
+
+    private func updateClientCounts() {
+        connectedClientCount = webSocketClients.values.filter { $0.role == .remote }.count
+        connectedChartsClientCount = webSocketClients.values.filter { $0.role == .charts && $0.isAuthenticated }.count
+        updateChartsSyncTimer()
     }
 
     public func isIPRateLimited(_ ip: String, now: Date = Date()) -> Bool {
@@ -666,9 +838,31 @@ public final class RemoteControlServer: ObservableObject {
         startListener(on: preferredPort, allowEphemeralFallback: preferredPort != 0)
     }
 
+    private func makeListenerService() -> NWListener.Service {
+        let serviceName = Host.current().localizedName ?? "PeanutButter"
+        let txt = NWTXTRecord([
+            "proto": "\(ChartSyncProtocolVersion)",
+            "charts": "1",
+            "deviceNickname": serviceName,
+            "peerUUID": hostPeerUUID,
+            "chartsAuth": isChartsPasscodeRequired ? "1" : "0"
+        ])
+        return NWListener.Service(name: serviceName, type: "_peanutbutter._tcp", txtRecord: txt)
+    }
+
+    private func updateListenerServiceRecord() {
+        listener?.service = makeListenerService()
+    }
+
     private func startListener(on requestedPort: UInt16, allowEphemeralFallback: Bool) {
         do {
-            let params = NWParameters.tcp
+            let tcpOptions = NWProtocolTCP.Options()
+            tcpOptions.noDelay = true
+            tcpOptions.enableKeepalive = true
+            tcpOptions.keepaliveIdle = 5
+            tcpOptions.keepaliveInterval = 2
+            tcpOptions.keepaliveCount = 3
+            let params = NWParameters(tls: nil, tcp: tcpOptions)
             params.allowLocalEndpointReuse = true
             let newListener: NWListener
             if requestedPort == 0 {
@@ -678,8 +872,7 @@ public final class RemoteControlServer: ObservableObject {
                 newListener = try NWListener(using: params, on: nwPort)
             }
 
-            let serviceName = Host.current().localizedName ?? "PeanutButter"
-            newListener.service = NWListener.Service(name: serviceName, type: "_peanutbutter._tcp")
+            newListener.service = makeListenerService()
 
             newListener.stateUpdateHandler = { [weak self] state in
                 Task { @MainActor [weak self] in
@@ -734,6 +927,8 @@ public final class RemoteControlServer: ObservableObject {
         broadcastTimer = nil
         meterTimer?.invalidate()
         meterTimer = nil
+        chartsSyncTimer?.invalidate()
+        chartsSyncTimer = nil
         lastMetersWereNonZero = false
 
         listener?.cancel()
@@ -744,6 +939,7 @@ public final class RemoteControlServer: ObservableObject {
         }
         webSocketClients.removeAll()
         connectedClientCount = 0
+        connectedChartsClientCount = 0
         isRunning = false
         localURLString = ""
     }
@@ -754,6 +950,8 @@ public final class RemoteControlServer: ObservableObject {
         guard !webSocketClients.isEmpty else {
             broadcastTimer = nil
             meterTimer = nil
+            chartsSyncTimer?.invalidate()
+            chartsSyncTimer = nil
             lastMetersWereNonZero = false
             return
         }
@@ -762,6 +960,8 @@ public final class RemoteControlServer: ObservableObject {
                 guard let self = self, self.isRunning, !self.webSocketClients.isEmpty else { return }
                 if self.engine?.playbackState == .playing {
                     self.broadcastStateIfNeeded()
+                } else {
+                    self.broadcastChartsEventsIfNeeded()
                 }
             }
         }
@@ -769,6 +969,23 @@ public final class RemoteControlServer: ObservableObject {
             Task { @MainActor [weak self] in
                 self?.broadcastMetersIfNeeded()
             }
+        }
+        updateChartsSyncTimer()
+    }
+
+    private func updateChartsSyncTimer() {
+        let hasChartsClient = isRunning && webSocketClients.values.contains { $0.role == .charts }
+        if hasChartsClient {
+            if chartsSyncTimer == nil {
+                chartsSyncTimer = Timer.scheduledTimer(withTimeInterval: 0.04, repeats: true) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.broadcastChartsEventsIfNeeded()
+                    }
+                }
+            }
+        } else {
+            chartsSyncTimer?.invalidate()
+            chartsSyncTimer = nil
         }
     }
 
@@ -865,14 +1082,18 @@ public final class RemoteControlServer: ObservableObject {
 
         if headers["upgrade"]?.lowercased() == "websocket",
            let secKey = headers["sec-websocket-key"] {
-            guard Self.isAllowedWebSocketOrigin(headers["origin"], hostHeader: headers["host"], serverPort: port) else {
-                sendHTTPResponse(
-                    status: "403 Forbidden",
-                    contentType: "text/plain; charset=utf-8",
-                    body: Data("Forbidden Origin".utf8),
-                    on: connection
-                )
-                return
+            let rawOrigin = headers["origin"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let isNativeClient = rawOrigin.isEmpty
+            if !isNativeClient {
+                guard Self.isAllowedWebSocketOrigin(rawOrigin, hostHeader: headers["host"], serverPort: port) else {
+                    sendHTTPResponse(
+                        status: "403 Forbidden",
+                        contentType: "text/plain; charset=utf-8",
+                        body: Data("Forbidden Origin".utf8),
+                        on: connection
+                    )
+                    return
+                }
             }
             guard webSocketClients.count < Self.maxWebSocketClients else {
                 sendHTTPResponse(
@@ -883,7 +1104,12 @@ public final class RemoteControlServer: ObservableObject {
                 )
                 return
             }
-            upgradeToWebSocket(secKey: secKey, on: connection)
+            upgradeToWebSocket(secKey: secKey, isNativeClient: isNativeClient, on: connection)
+            return
+        }
+
+        if path == "/api/charts/setlist" || path.hasPrefix("/api/charts/song/") {
+            await handleChartsHTTPRequest(path: path, headers: headers, on: connection)
             return
         }
 
@@ -994,7 +1220,7 @@ public final class RemoteControlServer: ObservableObject {
         })
     }
 
-    private func upgradeToWebSocket(secKey: String, on connection: NWConnection) {
+    private func upgradeToWebSocket(secKey: String, isNativeClient: Bool = false, on connection: NWConnection) {
         let magic = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
         let digest = Insecure.SHA1.hash(data: Data((secKey + magic).utf8))
         let accept = Data(digest).base64EncodedString()
@@ -1004,11 +1230,12 @@ public final class RemoteControlServer: ObservableObject {
             connection: connection,
             queue: serverQueue,
             ipAddress: Self.remoteIPKey(for: connection),
-            isAuthenticated: !requiresAuthCheck
+            isAuthenticated: isNativeClient ? false : !requiresAuthCheck,
+            isNativeClient: isNativeClient
         )
         let clientId = ObjectIdentifier(client)
         webSocketClients[clientId] = client
-        connectedClientCount = webSocketClients.count
+        updateClientCounts()
         if broadcastTimer == nil {
             startBroadcastTimer()
         }
@@ -1023,12 +1250,14 @@ public final class RemoteControlServer: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
                 self.webSocketClients.removeValue(forKey: clientId)
-                self.connectedClientCount = self.webSocketClients.count
+                self.updateClientCounts()
                 if self.webSocketClients.isEmpty {
                     self.broadcastTimer?.invalidate()
                     self.broadcastTimer = nil
                     self.meterTimer?.invalidate()
                     self.meterTimer = nil
+                    self.chartsSyncTimer?.invalidate()
+                    self.chartsSyncTimer = nil
                     self.lastMetersWereNonZero = false
                 }
             }
@@ -1042,6 +1271,10 @@ public final class RemoteControlServer: ObservableObject {
             client?.startReading()
             Task { @MainActor [weak self, weak client] in
                 guard let self = self, let client = client else { return }
+                if client.isNativeClient {
+                    // Native clients identify their role (`charts` vs `remote`) via `hello`.
+                    return
+                }
                 if client.isAuthenticated {
                     self.sendInitialStateAndWaveform(to: client)
                 } else {
@@ -1275,29 +1508,31 @@ public final class RemoteControlServer: ObservableObject {
     }
 
     public func broadcastStateIfNeeded() {
-        guard isRunning, !webSocketClients.isEmpty,
-              let snapshot = buildStateSnapshot(),
-              let data = try? JSONEncoder().encode(snapshot),
-              let text = String(data: data, encoding: .utf8) else { return }
+        guard isRunning, !webSocketClients.isEmpty else { return }
 
-        let authenticated = webSocketClients.values.filter { $0.isAuthenticated }
-        guard !authenticated.isEmpty else { return }
+        let authenticatedRemote = webSocketClients.values.filter { $0.isAuthenticated && $0.role == .remote }
+        if !authenticatedRemote.isEmpty,
+           let snapshot = buildStateSnapshot(),
+           let data = try? JSONEncoder().encode(snapshot),
+           let text = String(data: data, encoding: .utf8) {
+            let needsWaveform = authenticatedRemote.contains { $0.lastSentWaveformVersion != snapshot.waveformVersion }
+            let cachedWaveform = needsWaveform ? encodedWaveformTextIfAvailable() : nil
 
-        let needsWaveform = authenticated.contains { $0.lastSentWaveformVersion != snapshot.waveformVersion }
-        let cachedWaveform = needsWaveform ? encodedWaveformTextIfAvailable() : nil
-
-        for client in authenticated {
-            client.sendText(text)
-            if let wf = cachedWaveform, client.lastSentWaveformVersion != wf.version {
-                client.lastSentWaveformVersion = wf.version
-                client.sendText(wf.text)
+            for client in authenticatedRemote {
+                client.sendText(text)
+                if let wf = cachedWaveform, client.lastSentWaveformVersion != wf.version {
+                    client.lastSentWaveformVersion = wf.version
+                    client.sendText(wf.text)
+                }
             }
         }
+
+        broadcastChartsEventsIfNeeded()
     }
 
     private func broadcastMetersIfNeeded() {
         guard isRunning, !webSocketClients.isEmpty else { return }
-        let authenticatedClients = webSocketClients.values.filter { $0.isAuthenticated }
+        let authenticatedClients = webSocketClients.values.filter { $0.isAuthenticated && $0.role == .remote }
         guard !authenticatedClients.isEmpty,
               let (packet, isNonZero) = buildMetersPacket() else { return }
         if !isNonZero && !lastMetersWereNonZero {
@@ -1321,6 +1556,19 @@ public final class RemoteControlServer: ObservableObject {
     private func handleIncomingMessage(_ text: String, from client: WebSocketClient) async {
         guard let data = text.data(using: .utf8),
               let cmd = try? JSONDecoder().decode(RemoteCommand.self, from: data) else { return }
+
+        if cmd.type == "hello" {
+            if let hello = try? JSONDecoder().decode(ChartClientHello.self, from: data),
+               hello.role == .charts {
+                await handleChartsHello(hello, from: client)
+                return
+            }
+        }
+
+        // Read-only guarantee: charts clients cannot trigger transport, mixer, or pad mutations.
+        if client.role == .charts {
+            return
+        }
 
         if cmd.type == "auth" {
             if !requiresAuthCheck {
@@ -1595,11 +1843,567 @@ public final class RemoteControlServer: ObservableObject {
         }
         return "http://\(address):\(port)"
     }
+
+    // MARK: - Jelly Charts Sync (v1)
+
+    public func buildChartsSetlistResponse() -> ChartSetlistResponse? {
+        guard let engine = engine else { return nil }
+        let summaries: [ChartSetlistSongSummary] = engine.currentSetlist.songs.map { song in
+            let arrSections = song.sections.map { sec in
+                ArrangementSectionRef(
+                    id: sec.id,
+                    name: sec.name,
+                    abbreviation: sec.displayAbbreviation,
+                    colorHex: sec.colorHex,
+                    startTime: sec.startTime,
+                    endTime: sec.endTime
+                )
+            }
+            let cues = song.directionalCues.map { cue in
+                DirectionalCueSummary(
+                    id: cue.id,
+                    time: cue.time,
+                    label: cue.label,
+                    sectionId: cue.sectionId
+                )
+            }
+            return ChartSetlistSongSummary(
+                songId: song.id,
+                sourceSongId: song.sourceSongId,
+                title: song.title,
+                artist: song.artist,
+                bpm: song.bpm,
+                originalKey: song.musicalKey,
+                effectiveKey: song.currentTransposedKey,
+                transposeSemitones: song.transposeSemitones,
+                timeSignatureNumerator: song.timeSignatureNumerator,
+                timeSignatureDenominator: song.timeSignatureDenominator,
+                sections: arrSections,
+                directionalCues: cues,
+                chartRevisionHash: song.chart?.revisionHash,
+                hasPdf: song.chartPdfData != nil && song.chart?.sourceFormat == .pdf,
+                skipInCharts: song.skipInJellyCharts
+            )
+        }
+        return ChartSetlistResponse(
+            protocolVersion: ChartSyncProtocolVersion,
+            setlistId: engine.currentSetlist.id,
+            setlistName: engine.currentSetlist.name,
+            activeSongIndex: engine.currentSongIndex,
+            songs: summaries
+        )
+    }
+
+    public func chart(forSongId songId: UUID) -> SongChart? {
+        guard let engine = engine else { return nil }
+        if engine.currentSong.id == songId || engine.currentSong.sourceSongId == songId {
+            return engine.currentSong.chart
+        }
+        return engine.currentSetlist.songs.first(where: { $0.id == songId || $0.sourceSongId == songId })?.chart
+    }
+
+    public func chartPdfData(forSongId songId: UUID) -> Data? {
+        guard let engine = engine else { return nil }
+        if engine.currentSong.id == songId || engine.currentSong.sourceSongId == songId {
+            return engine.currentSong.chartPdfData
+        }
+        return engine.currentSetlist.songs.first(where: { $0.id == songId || $0.sourceSongId == songId })?.chartPdfData
+    }
+
+    public func broadcastChartsSetlistUpdated() {
+        guard isRunning, let engine = engine else { return }
+        let event = ChartSyncEvent.setlistUpdated(
+            setlistId: engine.currentSetlist.id,
+            setlistName: engine.currentSetlist.name,
+            activeSongIndex: engine.currentSongIndex
+        )
+        sendChartsEventToAll(event)
+        lastChartSetlistSignature = currentSetlistChartsSignature(for: engine)
+        broadcastChartsEventsIfNeeded()
+    }
+
+    public func broadcastDirectionalCueFired(songId: UUID, cue: DirectionalCue) {
+        guard isRunning else { return }
+        let event = ChartSyncEvent.directionalCueFired(
+            songId: songId,
+            cueId: cue.id,
+            label: cue.label,
+            sectionId: cue.sectionId
+        )
+        sendChartsEventToAll(event)
+    }
+
+    private func handleChartsHTTPRequest(
+        path: String,
+        headers: [String: String],
+        on connection: NWConnection
+    ) async {
+        if isChartsPasscodeRequired {
+            let ip = Self.remoteIPKey(for: connection)
+            if isIPRateLimited(ip) {
+                sendHTTPResponse(
+                    status: "429 Too Many Requests",
+                    contentType: "application/json",
+                    body: Data("{\"error\":\"Too many attempts\"}".utf8),
+                    on: connection
+                )
+                return
+            }
+            guard inFlightAuthVerifications < Self.maxInFlightAuthVerifications else {
+                sendHTTPResponse(
+                    status: "429 Too Many Requests",
+                    contentType: "application/json",
+                    body: Data("{\"error\":\"Auth busy\"}".utf8),
+                    on: connection
+                )
+                return
+            }
+            inFlightAuthVerifications += 1
+            defer { inFlightAuthVerifications = max(0, inFlightAuthVerifications - 1) }
+
+            let supplied = headers["x-charts-passcode"] ?? ""
+            let ok = await verifyChartsPasscodeAsync(supplied)
+            if isChartsPasscodeRequired {
+                recordAuthResult(success: ok, forIP: ip)
+                if !ok {
+                    sendHTTPResponse(
+                        status: "401 Unauthorized",
+                        contentType: "application/json",
+                        body: Data("{\"error\":\"Unauthorized\"}".utf8),
+                        on: connection
+                    )
+                    return
+                }
+            }
+        }
+
+        if path == "/api/charts/setlist" {
+            if let resp = buildChartsSetlistResponse(),
+               let json = try? JSONEncoder().encode(resp) {
+                sendHTTPResponse(
+                    status: "200 OK",
+                    contentType: "application/json; charset=utf-8",
+                    body: json,
+                    on: connection
+                )
+            } else {
+                sendHTTPResponse(
+                    status: "503 Service Unavailable",
+                    contentType: "text/plain",
+                    body: Data("Engine unavailable".utf8),
+                    on: connection
+                )
+            }
+            return
+        }
+
+        let suffix = String(path.dropFirst("/api/charts/song/".count))
+        let parts = suffix.split(separator: "/", omittingEmptySubsequences: true)
+        guard let rawId = parts.first, let songId = UUID(uuidString: String(rawId)) else {
+            sendHTTPResponse(status: "400 Bad Request", contentType: "text/plain", body: Data("Invalid song ID".utf8), on: connection)
+            return
+        }
+
+        if parts.count == 2 && parts[1] == "pdf" {
+            if let pdf = chartPdfData(forSongId: songId) {
+                sendHTTPResponse(status: "200 OK", contentType: "application/pdf", body: pdf, on: connection)
+            } else {
+                sendHTTPResponse(status: "404 Not Found", contentType: "text/plain", body: Data("PDF not found".utf8), on: connection)
+            }
+            return
+        }
+
+        if parts.count == 1 {
+            if let chart = chart(forSongId: songId),
+               let json = try? JSONEncoder().encode(chart) {
+                sendHTTPResponse(status: "200 OK", contentType: "application/json; charset=utf-8", body: json, on: connection)
+            } else {
+                sendHTTPResponse(status: "404 Not Found", contentType: "text/plain", body: Data("Chart not found".utf8), on: connection)
+            }
+            return
+        }
+
+        sendHTTPResponse(status: "404 Not Found", contentType: "text/plain", body: Data("Not Found".utf8), on: connection)
+    }
+
+    private func handleChartsHello(_ hello: ChartClientHello, from client: WebSocketClient) async {
+        client.role = .charts
+        client.deviceName = hello.deviceName
+
+        if !isChartsPasscodeRequired {
+            client.isAuthenticated = true
+            client.unauthenticatedMessageCount = 0
+            updateClientCounts()
+            sendChartsWelcomeAndInitialEvents(to: client)
+            return
+        }
+
+        guard let passcode = hello.passcode, !passcode.isEmpty else {
+            client.isAuthenticated = false
+            client.sendText(encodeChartsEventText(.authRequired) ?? "{\"type\":\"authRequired\"}")
+            return
+        }
+
+        if client.isAuthenticating || inFlightAuthVerifications >= Self.maxInFlightAuthVerifications {
+            client.unauthenticatedMessageCount += 1
+            client.sendText(encodeChartsEventText(.authFailed(locked: false)) ?? "{\"type\":\"authFailed\",\"locked\":false}")
+            if client.unauthenticatedMessageCount > Self.maxUnauthenticatedFrames {
+                client.close()
+            }
+            return
+        }
+
+        if isIPRateLimited(client.ipAddress) {
+            client.unauthenticatedMessageCount += 1
+            client.sendText(encodeChartsEventText(.authFailed(locked: true)) ?? "{\"type\":\"authFailed\",\"locked\":true}")
+            if client.unauthenticatedMessageCount > Self.maxUnauthenticatedFrames {
+                client.close()
+            }
+            return
+        }
+
+        client.isAuthenticating = true
+        inFlightAuthVerifications += 1
+        defer {
+            client.isAuthenticating = false
+            inFlightAuthVerifications = max(0, inFlightAuthVerifications - 1)
+        }
+
+        let ok = await verifyChartsPasscodeAsync(passcode)
+        guard webSocketClients[ObjectIdentifier(client)] != nil else { return }
+
+        if !isChartsPasscodeRequired {
+            client.isAuthenticated = true
+            client.unauthenticatedMessageCount = 0
+            updateClientCounts()
+            sendChartsWelcomeAndInitialEvents(to: client)
+            return
+        }
+
+        recordAuthResult(success: ok, forIP: client.ipAddress)
+        if ok {
+            client.isAuthenticated = true
+            client.unauthenticatedMessageCount = 0
+            updateClientCounts()
+            sendChartsWelcomeAndInitialEvents(to: client)
+        } else {
+            client.unauthenticatedMessageCount += 1
+            let locked = isIPRateLimited(client.ipAddress)
+            client.sendText(encodeChartsEventText(.authFailed(locked: locked)) ?? "{\"type\":\"authFailed\",\"locked\":\(locked)}")
+            if client.unauthenticatedMessageCount > Self.maxUnauthenticatedFrames {
+                client.close()
+            }
+        }
+    }
+
+    public func evaluateChartsHelloForTesting(
+        _ hello: ChartClientHello,
+        ipAddress: String = "127.0.0.1"
+    ) async -> (accepted: Bool, responseText: String) {
+        if !isChartsPasscodeRequired {
+            let welcome = ChartServerWelcome(
+                hostName: Host.current().localizedName ?? "PeanutButter",
+                peerUUID: hostPeerUUID,
+                setlistId: engine?.currentSetlist.id ?? UUID(),
+                activeSongIndex: engine?.currentSongIndex ?? 0
+            )
+            let text = (try? JSONEncoder().encode(welcome)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+            return (true, text)
+        }
+        guard let passcode = hello.passcode, !passcode.isEmpty else {
+            return (false, encodeChartsEventText(.authRequired) ?? "{\"type\":\"authRequired\"}")
+        }
+        if isIPRateLimited(ipAddress) {
+            return (false, encodeChartsEventText(.authFailed(locked: true)) ?? "{\"type\":\"authFailed\",\"locked\":true}")
+        }
+        let ok = await verifyChartsPasscodeAsync(passcode)
+        recordAuthResult(success: ok, forIP: ipAddress)
+        if ok {
+            let welcome = ChartServerWelcome(
+                hostName: Host.current().localizedName ?? "PeanutButter",
+                peerUUID: hostPeerUUID,
+                setlistId: engine?.currentSetlist.id ?? UUID(),
+                activeSongIndex: engine?.currentSongIndex ?? 0
+            )
+            let text = (try? JSONEncoder().encode(welcome)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+            return (true, text)
+        }
+        let locked = isIPRateLimited(ipAddress)
+        return (false, encodeChartsEventText(.authFailed(locked: locked)) ?? "{\"type\":\"authFailed\",\"locked\":\(locked)}")
+    }
+
+    private func sendChartsWelcomeAndInitialEvents(to client: WebSocketClient) {
+        guard let engine = engine else { return }
+        let hostName = Host.current().localizedName ?? "PeanutButter"
+        let welcome = ChartServerWelcome(
+            protocolVersion: ChartSyncProtocolVersion,
+            hostName: hostName,
+            peerUUID: hostPeerUUID,
+            setlistId: engine.currentSetlist.id,
+            activeSongIndex: engine.currentSongIndex
+        )
+        if let data = try? JSONEncoder().encode(welcome),
+           let text = String(data: data, encoding: .utf8) {
+            client.sendText(text)
+        }
+
+        let song = engine.currentSong
+        let currentTime = engine.playbackOffsetSeconds
+        let pos = engine.transportPosition
+        let bpm = pos.currentBPM > 20 ? pos.currentBPM : song.bpm
+
+        let songChanged = ChartSyncEvent.songChanged(
+            songIndex: engine.currentSongIndex,
+            songId: song.id,
+            sourceSongId: song.sourceSongId,
+            title: song.title,
+            effectiveKey: song.currentTransposedKey,
+            originalKey: song.musicalKey,
+            transposeSemitones: song.transposeSemitones,
+            bpm: bpm,
+            timeSignatureNumerator: pos.currentTimeSignatureNumerator,
+            timeSignatureDenominator: pos.currentTimeSignatureDenominator,
+            chartRevisionHash: song.chart?.revisionHash
+        )
+        if let txt = encodeChartsEventText(songChanged) { client.sendText(txt) }
+
+        if let activeIdx = song.sections.firstIndex(where: { currentTime >= $0.startTime && currentTime < $0.endTime }) {
+            let activeSec = song.sections[activeIdx]
+            if let txt = encodeChartsEventText(.sectionStarted(
+                songId: song.id,
+                sectionId: activeSec.id,
+                sectionIndex: activeIdx,
+                sectionName: activeSec.name,
+                startTime: activeSec.startTime
+            )) {
+                client.sendText(txt)
+            }
+            let nextIdx = activeIdx + 1
+            let nextSec = nextIdx < song.sections.count ? song.sections[nextIdx] : nil
+            if let txt = encodeChartsEventText(.sectionNext(
+                songId: song.id,
+                sectionId: nextSec?.id,
+                sectionIndex: nextSec != nil ? nextIdx : nil,
+                sectionName: nextSec?.name
+            )) {
+                client.sendText(txt)
+            }
+        }
+
+        if let queued = engine.queuedNextSection,
+           let qIdx = song.sections.firstIndex(where: { $0.id == queued.id }),
+           let txt = encodeChartsEventText(.sectionEnqueued(
+            songId: song.id,
+            sectionId: queued.id,
+            sectionIndex: qIdx,
+            sectionName: queued.name
+           )) {
+            client.sendText(txt)
+        }
+
+        let loopModeStr = currentLoopModeString(for: engine)
+        if let txt = encodeChartsEventText(.loopChanged(
+            songId: song.id,
+            isLoopActive: engine.isLoopActive,
+            loopMode: loopModeStr,
+            loopedSectionId: engine.loopedSection?.id
+        )) {
+            client.sendText(txt)
+        }
+
+        if let txt = encodeChartsEventText(.transportTick(
+            songId: song.id,
+            isPlaying: engine.playbackState == .playing,
+            currentTime: currentTime,
+            bar: pos.bar,
+            beat: pos.beat,
+            hostTimestamp: Date().timeIntervalSince1970
+        )) {
+            client.sendText(txt)
+        }
+    }
+
+    private func currentLoopModeString(for engine: MultitrackAudioEngine) -> String {
+        guard engine.isLoopActive else { return "none" }
+        switch engine.loopMode {
+        case .single: return "single"
+        case .infinite: return "infinite"
+        case .none: return "none"
+        }
+    }
+
+    private func currentSetlistChartsSignature(for engine: MultitrackAudioEngine) -> String {
+        let items = engine.currentSetlist.songs.map { song in
+            let secSig = song.sections.map { "\($0.id.uuidString):\($0.name)" }.joined(separator: ",")
+            return "\(song.id.uuidString):\(song.chart?.revisionHash ?? ""):\(song.skipInJellyCharts):\(secSig)"
+        }.joined(separator: "|")
+        return "\(engine.currentSetlist.id.uuidString)|\(engine.currentSetlist.name)|\(items)"
+    }
+
+    private func encodeChartsEventText(_ event: ChartSyncEvent) -> String? {
+        guard let data = try? JSONEncoder().encode(event) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private func sendChartsEventToAll(_ event: ChartSyncEvent) {
+        let chartsClients = webSocketClients.values.filter { $0.isAuthenticated && $0.role == .charts }
+        guard !chartsClients.isEmpty, let text = encodeChartsEventText(event) else { return }
+        for client in chartsClients {
+            client.sendText(text)
+        }
+    }
+
+    private func broadcastChartsEventsIfNeeded() {
+        guard isRunning, let engine = engine else { return }
+        let chartsClients = webSocketClients.values.filter { $0.isAuthenticated && $0.role == .charts }
+        guard !chartsClients.isEmpty else { return }
+
+        let now = Date().timeIntervalSince1970
+        let song = engine.currentSong
+        let currentTime = engine.playbackOffsetSeconds
+        let pos = engine.transportPosition
+        let bpm = pos.currentBPM > 20 ? pos.currentBPM : song.bpm
+        let isPlaying = engine.playbackState == .playing
+
+        // 1. Setlist structure / chart revisions changed
+        let setlistSig = currentSetlistChartsSignature(for: engine)
+        if !lastChartSetlistSignature.isEmpty && setlistSig != lastChartSetlistSignature {
+            sendChartsEventToAll(.setlistUpdated(
+                setlistId: engine.currentSetlist.id,
+                setlistName: engine.currentSetlist.name,
+                activeSongIndex: engine.currentSongIndex
+            ))
+        }
+        lastChartSetlistSignature = setlistSig
+
+        // 2. Song changed
+        let songChanged = lastChartSongId != song.id
+        if songChanged {
+            lastChartSongId = song.id
+            lastChartSectionId = nil
+            lastChartNextSectionId = nil
+            lastChartQueuedSectionId = nil
+            sendChartsEventToAll(.songChanged(
+                songIndex: engine.currentSongIndex,
+                songId: song.id,
+                sourceSongId: song.sourceSongId,
+                title: song.title,
+                effectiveKey: song.currentTransposedKey,
+                originalKey: song.musicalKey,
+                transposeSemitones: song.transposeSemitones,
+                bpm: bpm,
+                timeSignatureNumerator: pos.currentTimeSignatureNumerator,
+                timeSignatureDenominator: pos.currentTimeSignatureDenominator,
+                chartRevisionHash: song.chart?.revisionHash
+            ))
+        }
+
+        // 3. Key changed
+        let keySig = "\(song.id.uuidString):\(song.musicalKey):\(song.transposeSemitones)"
+        if !songChanged && keySig != lastChartKeySignature {
+            sendChartsEventToAll(.keyChanged(
+                songId: song.id,
+                originalKey: song.musicalKey,
+                effectiveKey: song.currentTransposedKey,
+                transposeSemitones: song.transposeSemitones
+            ))
+        }
+        lastChartKeySignature = keySig
+
+        // 4. Tempo / time signature changed
+        let tempoSig = String(format: "%.2f:%d/%d", bpm, pos.currentTimeSignatureNumerator, pos.currentTimeSignatureDenominator)
+        if !songChanged && tempoSig != lastChartTempoSignature {
+            sendChartsEventToAll(.tempoChanged(
+                songId: song.id,
+                bpm: bpm,
+                timeSignatureNumerator: pos.currentTimeSignatureNumerator,
+                timeSignatureDenominator: pos.currentTimeSignatureDenominator
+            ))
+        }
+        lastChartTempoSignature = tempoSig
+
+        // 5. Active section & lookahead next section
+        let activeIdx = song.sections.firstIndex(where: { currentTime >= $0.startTime && currentTime < $0.endTime })
+        let activeSec = activeIdx.map { song.sections[$0] }
+        if activeSec?.id != lastChartSectionId, let activeIdx = activeIdx, let activeSec = activeSec {
+            lastChartSectionId = activeSec.id
+            sendChartsEventToAll(.sectionStarted(
+                songId: song.id,
+                sectionId: activeSec.id,
+                sectionIndex: activeIdx,
+                sectionName: activeSec.name,
+                startTime: activeSec.startTime
+            ))
+            let nextIdx = activeIdx + 1
+            let nextSec = nextIdx < song.sections.count ? song.sections[nextIdx] : nil
+            if nextSec?.id != lastChartNextSectionId {
+                lastChartNextSectionId = nextSec?.id
+                sendChartsEventToAll(.sectionNext(
+                    songId: song.id,
+                    sectionId: nextSec?.id,
+                    sectionIndex: nextSec != nil ? nextIdx : nil,
+                    sectionName: nextSec?.name
+                ))
+            }
+        }
+
+        // 6. Queued amber section jump
+        let queued = engine.queuedNextSection
+        if queued?.id != lastChartQueuedSectionId {
+            lastChartQueuedSectionId = queued?.id
+            let qIdx = queued.flatMap { q in song.sections.firstIndex(where: { $0.id == q.id }) }
+            sendChartsEventToAll(.sectionEnqueued(
+                songId: song.id,
+                sectionId: queued?.id,
+                sectionIndex: qIdx,
+                sectionName: queued?.name
+            ))
+        }
+
+        // 7. Loop state
+        let loopModeStr = currentLoopModeString(for: engine)
+        let loopSig = "\(engine.isLoopActive):\(loopModeStr):\(engine.loopedSection?.id.uuidString ?? "")"
+        if loopSig != lastChartLoopSignature {
+            lastChartLoopSignature = loopSig
+            sendChartsEventToAll(.loopChanged(
+                songId: song.id,
+                isLoopActive: engine.isLoopActive,
+                loopMode: loopModeStr,
+                loopedSectionId: engine.loopedSection?.id
+            ))
+        }
+
+        // 8. Beat-accurate transportTick on play/pause or bar/beat change (with 1 Hz fallback) & idle heartbeat (~5 s)
+        let beatChanged = pos.bar != lastChartBar || pos.beat != lastChartBeat
+        if isPlaying != lastChartIsPlaying || (isPlaying && (beatChanged || now - lastChartTickSentAt >= 1.0)) {
+            lastChartIsPlaying = isPlaying
+            lastChartBar = pos.bar
+            lastChartBeat = pos.beat
+            lastChartTickSentAt = now
+            lastChartHeartbeatSentAt = now
+            sendChartsEventToAll(.transportTick(
+                songId: song.id,
+                isPlaying: isPlaying,
+                currentTime: currentTime,
+                bar: pos.bar,
+                beat: pos.beat,
+                hostTimestamp: now
+            ))
+        } else if !isPlaying && now - lastChartHeartbeatSentAt >= 5.0 {
+            lastChartHeartbeatSentAt = now
+            sendChartsEventToAll(.heartbeat(hostTimestamp: now))
+        }
+    }
 }
 
 // MARK: - Thread-Safe RFC 6455 WebSocket Client Framing
 
 private final class WebSocketClient: @unchecked Sendable {
+    enum ClientRole {
+        case remote
+        case charts
+    }
+
     private let connection: NWConnection
     private let queue: DispatchQueue
     private var buffer = Data()
@@ -1609,15 +2413,25 @@ private final class WebSocketClient: @unchecked Sendable {
     var isAuthenticating: Bool = false
     var unauthenticatedMessageCount: Int = 0
     var lastSentWaveformVersion: UInt64? = nil
+    var role: ClientRole = .remote
+    var isNativeClient: Bool
+    var deviceName: String = ""
 
     var onMessage: ((String) -> Void)?
     var onClose: (() -> Void)?
 
-    init(connection: NWConnection, queue: DispatchQueue, ipAddress: String, isAuthenticated: Bool) {
+    init(
+        connection: NWConnection,
+        queue: DispatchQueue,
+        ipAddress: String,
+        isAuthenticated: Bool,
+        isNativeClient: Bool = false
+    ) {
         self.connection = connection
         self.queue = queue
         self.ipAddress = ipAddress
         self.isAuthenticated = isAuthenticated
+        self.isNativeClient = isNativeClient
     }
 
     func startReading() {

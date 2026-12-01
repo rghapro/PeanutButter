@@ -1992,6 +1992,9 @@ extension MultitrackAudioEngine {
             s.proPresenterPlaylist = ov.proPresenterPlaylist
             s.proPresenterPlaylistItem = ov.proPresenterPlaylistItem
             s.excludesClickAndGuide = ov.excludesClickAndGuide
+            s.chart = ov.chart
+            s.chartPdfData = ov.chartPdfData
+            s.skipInJellyCharts = ov.skipInJellyCharts
         }
 
         let needsKeyOrTempoOverride: Bool = {

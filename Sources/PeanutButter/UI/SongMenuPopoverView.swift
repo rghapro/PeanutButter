@@ -39,6 +39,7 @@ public struct SongMenuPopoverView: View {
     @State private var showSavedConfirmation: Bool = false
     @State private var showRestoredConfirmation: Bool = false
     @State private var isPracticeBouncePresented: Bool = false
+    @State private var isChartEditorPresented: Bool = false
     @State private var savedToLocalConfirmation: Bool = false
     @State private var savedToCloudConfirmation: Bool = false
     @State private var savedChangesConfirmation: Bool = false
@@ -1439,6 +1440,82 @@ public struct SongMenuPopoverView: View {
                     ) {
                         isPracticeBouncePresented = false
                     }
+                }
+
+                if !isPreAddMode {
+                    rowDivider
+
+                    Button(action: {
+                        isChartEditorPresented = true
+                    }) {
+                        HStack {
+                            Image(systemName: "music.note.list")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(Color(red: 0.72, green: 0.45, blue: 0.98))
+                                .frame(width: 18)
+                            Text("Chord Chart (Jelly)...")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundColor(.white)
+                            Spacer()
+                            if targetSong.chart != nil {
+                                Text("Configured")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundColor(Color(red: 0.35, green: 0.85, blue: 0.55))
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 11)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .sheet(isPresented: $isChartEditorPresented) {
+                        SongChartEditorSheetView(
+                            engine: engine,
+                            songIndex: effectiveSongIndex
+                        ) {
+                            isChartEditorPresented = false
+                        }
+                        .id("\(targetSong.id.uuidString)-\(targetSong.chart?.revisionHash ?? "none")")
+                    }
+
+                    rowDivider
+
+                    HStack(spacing: 10) {
+                        Image(systemName: "eye.slash")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(Color(white: 0.60))
+                            .frame(width: 18)
+
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("Skip in Jelly Charts")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundColor(.white)
+                            Text("Hide this song from connected Jelly iPads")
+                                .font(.system(size: 9.5))
+                                .foregroundColor(Color(white: 0.45))
+                        }
+
+                        Spacer()
+
+                        Toggle("", isOn: Binding(
+                            get: { targetSong.skipInJellyCharts },
+                            set: { newValue in
+                                if effectiveSongIndex >= 0 && effectiveSongIndex < engine.currentSetlist.songs.count {
+                                    engine.currentSetlist.songs[effectiveSongIndex].skipInJellyCharts = newValue
+                                }
+                                if effectiveSongIndex == engine.currentSongIndex || engine.currentSong.id == targetSong.id {
+                                    engine.currentSong.skipInJellyCharts = newValue
+                                }
+                                engine.markSessionChanged()
+                                engine.remoteServer.broadcastChartsSetlistUpdated()
+                            }
+                        ))
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                        .labelsHidden()
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
                 }
             }
             .background(cardBackground)

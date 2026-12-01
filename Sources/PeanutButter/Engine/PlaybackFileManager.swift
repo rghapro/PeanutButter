@@ -4,6 +4,7 @@ import Accelerate
 import AppKit
 import Darwin
 import zlib
+import JellyChartKit
 
 /// Serialized track metadata inside a .pbsong or .pbsession package
 public struct TrackFileMetadata: Codable, Sendable {
@@ -179,6 +180,9 @@ public struct SongPackageMetadata: Codable, Sendable {
     public var guideFallbackEnabled: Bool? = nil
     public var autoInfiniteLoop: Bool? = nil
     public var excludesClickAndGuide: Bool? = nil
+    public var chart: SongChart? = nil
+    public var chartPdfData: Data? = nil
+    public var skipInJellyCharts: Bool? = nil
     
     public init(
         version: Int = 3,
@@ -247,7 +251,10 @@ public struct SongPackageMetadata: Codable, Sendable {
         guideFallbackVolume: Float? = nil,
         guideFallbackEnabled: Bool? = nil,
         autoInfiniteLoop: Bool? = nil,
-        excludesClickAndGuide: Bool? = nil
+        excludesClickAndGuide: Bool? = nil,
+        chart: SongChart? = nil,
+        chartPdfData: Data? = nil,
+        skipInJellyCharts: Bool? = nil
     ) {
         self.version = version
         self.id = id
@@ -316,6 +323,9 @@ public struct SongPackageMetadata: Codable, Sendable {
         self.guideFallbackEnabled = guideFallbackEnabled
         self.autoInfiniteLoop = autoInfiniteLoop
         self.excludesClickAndGuide = excludesClickAndGuide
+        self.chart = chart
+        self.chartPdfData = chartPdfData
+        self.skipInJellyCharts = skipInJellyCharts
     }
     
     enum CodingKeys: String, CodingKey {
@@ -327,7 +337,7 @@ public struct SongPackageMetadata: Codable, Sendable {
         case clickSource, guideSource, guideVoice, guideFallbackVoice, clickSound, usesDefaultClickSound, usesDefaultGuideVoice, usesDefaultGuideFallback
         case clickAccentEnabled, clickQuarterEnabled, clickEighthEnabled, clickSixteenthEnabled
         case clickAccentVolume, clickQuarterVolume, clickEighthVolume, clickSixteenthVolume
-        case guideCountInEnabled, speakDirectionalCuesOnUploadedGuide, guideSectionsVolume, guideSectionsEnabled, guideDirectionsVolume, guideDirectionsEnabled, guideFallbackVolume, guideFallbackEnabled, autoInfiniteLoop, excludesClickAndGuide
+        case guideCountInEnabled, speakDirectionalCuesOnUploadedGuide, guideSectionsVolume, guideSectionsEnabled, guideDirectionsVolume, guideDirectionsEnabled, guideFallbackVolume, guideFallbackEnabled, autoInfiniteLoop, excludesClickAndGuide, chart, chartPdfData, skipInJellyCharts
     }
     
     public init(from decoder: Decoder) throws {
@@ -401,6 +411,9 @@ public struct SongPackageMetadata: Codable, Sendable {
         self.guideFallbackEnabled = try container.decodeIfPresent(Bool.self, forKey: .guideFallbackEnabled)
         self.autoInfiniteLoop = try container.decodeIfPresent(Bool.self, forKey: .autoInfiniteLoop)
         self.excludesClickAndGuide = try container.decodeIfPresent(Bool.self, forKey: .excludesClickAndGuide)
+        self.chart = try container.decodeIfPresent(SongChart.self, forKey: .chart)
+        self.chartPdfData = try container.decodeIfPresent(Data.self, forKey: .chartPdfData)
+        self.skipInJellyCharts = try container.decodeIfPresent(Bool.self, forKey: .skipInJellyCharts)
     }
 }
 
@@ -3218,7 +3231,10 @@ public final class PlaybackFileManager: @unchecked Sendable {
                 guideFallbackVolume: songEntry.guideFallbackVolume ?? 0.80,
                 guideFallbackEnabled: songEntry.guideFallbackEnabled ?? true,
                 autoInfiniteLoop: songEntry.autoInfiniteLoop ?? false,
-                excludesClickAndGuide: songEntry.excludesClickAndGuide ?? false
+                excludesClickAndGuide: songEntry.excludesClickAndGuide ?? false,
+                chart: songEntry.chart,
+                chartPdfData: songEntry.chartPdfData,
+                skipInJellyCharts: songEntry.skipInJellyCharts ?? false
             )
             song.timeSignatureChanges = songEntry.timeSignatureChanges
             song.tempoEvents = songEntry.tempoEvents
@@ -3928,7 +3944,10 @@ public final class PlaybackFileManager: @unchecked Sendable {
             guideFallbackVolume: songEntry.guideFallbackVolume ?? 0.80,
             guideFallbackEnabled: songEntry.guideFallbackEnabled ?? true,
             autoInfiniteLoop: songEntry.autoInfiniteLoop ?? false,
-            excludesClickAndGuide: songEntry.excludesClickAndGuide ?? false
+            excludesClickAndGuide: songEntry.excludesClickAndGuide ?? false,
+            chart: songEntry.chart,
+            chartPdfData: songEntry.chartPdfData,
+            skipInJellyCharts: songEntry.skipInJellyCharts ?? false
         )
     }
     
@@ -4004,8 +4023,67 @@ public final class PlaybackFileManager: @unchecked Sendable {
             guideFallbackVolume: song.guideFallbackVolume,
             guideFallbackEnabled: song.guideFallbackEnabled,
             autoInfiniteLoop: song.autoInfiniteLoop,
-            excludesClickAndGuide: song.excludesClickAndGuide ? true : nil
+            excludesClickAndGuide: song.excludesClickAndGuide ? true : nil,
+            chart: song.chart,
+            chartPdfData: song.chartPdfData,
+            skipInJellyCharts: song.skipInJellyCharts ? true : nil
         )
+    }
+
+    /// Exports a lightweight `.jellyset` JSON bundle for offline practice in Jelly.
+    public func exportJellySetlistBundle(setlist: Setlist, to url: URL) throws {
+        var chartsBySongId: [String: SongChart] = [:]
+        let summaries: [ChartSetlistSongSummary] = setlist.songs.map { song in
+            if let chart = song.chart {
+                chartsBySongId[song.id.uuidString] = chart
+            }
+            let arrSections = song.sections.map { sec in
+                ArrangementSectionRef(
+                    id: sec.id,
+                    name: sec.name,
+                    abbreviation: sec.displayAbbreviation,
+                    colorHex: sec.colorHex,
+                    startTime: sec.startTime,
+                    endTime: sec.endTime
+                )
+            }
+            let cues = song.directionalCues.map { cue in
+                DirectionalCueSummary(
+                    id: cue.id,
+                    time: cue.time,
+                    label: cue.label,
+                    sectionId: cue.sectionId
+                )
+            }
+            return ChartSetlistSongSummary(
+                songId: song.id,
+                sourceSongId: song.sourceSongId,
+                title: song.title,
+                artist: song.artist,
+                bpm: song.bpm,
+                originalKey: song.musicalKey,
+                effectiveKey: song.currentTransposedKey,
+                transposeSemitones: song.transposeSemitones,
+                timeSignatureNumerator: song.timeSignatureNumerator,
+                timeSignatureDenominator: song.timeSignatureDenominator,
+                sections: arrSections,
+                directionalCues: cues,
+                chartRevisionHash: song.chart?.revisionHash,
+                hasPdf: song.chartPdfData != nil && song.chart?.sourceFormat == .pdf,
+                skipInCharts: song.skipInJellyCharts
+            )
+        }
+        let bundle = JellySetlistBundle(
+            setlistId: setlist.id,
+            setlistName: setlist.name,
+            songs: summaries,
+            charts: chartsBySongId
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(bundle)
+        try data.write(to: url, options: .atomic)
     }
     
     private func buildUniqueStemFileNames(for tracks: [StemTrack], ext: String) -> [String] {

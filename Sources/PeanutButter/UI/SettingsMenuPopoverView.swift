@@ -20,6 +20,7 @@ public struct SettingsMenuPopoverView: View {
     @State private var customPreRollText: String = ""
     @State private var installedVoices: [InstalledVoiceInfo] = GuideAudioGenerator.shared.cachedInstalledVoiceList().filter { !$0.isNovelty }
     @FocusState private var isRemotePasswordFocused: Bool
+    @FocusState private var isChartsPasscodeFocused: Bool
     
     public init(
         engine: MultitrackAudioEngine,
@@ -1069,9 +1070,52 @@ public struct SettingsMenuPopoverView: View {
                                             .cornerRadius(4)
                                         }
                                     }
-                                    Text("\(remoteServer.connectedClientCount) connected • Bonjour _peanutbutter._tcp")
+                                    Text("\(remoteServer.connectedClientCount) Remote • \(remoteServer.connectedChartsClientCount) Jelly Charts • Bonjour _peanutbutter._tcp")
                                         .font(.system(size: 10))
                                         .foregroundColor(Color(white: 0.58))
+                                }
+
+                                Toggle("Require Charts Passcode (Jelly)", isOn: $remoteServer.isChartsPasscodeRequired)
+                                    .toggleStyle(.checkbox)
+                                    .font(.system(size: 11))
+                                    .foregroundColor(Color(white: 0.85))
+                                    .padding(.top, 2)
+
+                                if remoteServer.isChartsPasscodeRequired {
+                                    HStack(spacing: 6) {
+                                        SecureField(
+                                            remoteServer.hasConfiguredChartsPasscode && remoteServer.chartsPasscode.isEmpty
+                                                ? "Passcode saved (type new to change)..."
+                                                : "Band / Charts Passcode...",
+                                            text: $remoteServer.chartsPasscode
+                                        )
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.system(size: 11))
+                                        .focused($isChartsPasscodeFocused)
+                                        .onSubmit {
+                                            remoteServer.commitPendingChartsPasscode()
+                                        }
+                                        .onChange(of: isChartsPasscodeFocused) { focused in
+                                            if !focused {
+                                                remoteServer.commitPendingChartsPasscode()
+                                            }
+                                        }
+
+                                        if remoteServer.hasConfiguredChartsPasscode {
+                                            Button("Clear") {
+                                                isChartsPasscodeFocused = false
+                                                remoteServer.clearChartsPasscode()
+                                                onStatus("Cleared Charts Passcode")
+                                            }
+                                            .buttonStyle(.plain)
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundColor(Color(red: 0.98, green: 0.45, blue: 0.48))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 3)
+                                            .background(Color(white: 0.22))
+                                            .cornerRadius(4)
+                                        }
+                                    }
                                 }
 
                                 Toggle("Require Password", isOn: $remoteServer.isPasswordRequired)

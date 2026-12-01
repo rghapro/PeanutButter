@@ -9,6 +9,9 @@ let package = Package(
     products: [
         .executable(name: "PeanutButter", targets: ["PeanutButter"])
     ],
+    dependencies: [
+        .package(path: "../JellyChartKit")
+    ],
     targets: [
         .target(
             name: "CRubberBand",
@@ -49,7 +52,11 @@ let package = Package(
         ),
         .executableTarget(
             name: "PeanutButter",
-            dependencies: ["CRubberBand", "CLame"],
+            dependencies: [
+                "CRubberBand",
+                "CLame",
+                .product(name: "JellyChartKit", package: "JellyChartKit")
+            ],
             path: "Sources/PeanutButter",
             resources: [
                 .copy("Resources")
@@ -57,7 +64,10 @@ let package = Package(
         ),
         .testTarget(
             name: "PeanutButterTests",
-            dependencies: ["PeanutButter"],
+            dependencies: [
+                "PeanutButter",
+                .product(name: "JellyChartKit", package: "JellyChartKit")
+            ],
             path: "Tests/PeanutButterTests"
         )
     ],
