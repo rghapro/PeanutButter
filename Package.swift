@@ -10,7 +10,7 @@ let package = Package(
         .executable(name: "PeanutButter", targets: ["PeanutButter"])
     ],
     dependencies: [
-        .package(path: "../JellyChartKit")
+        .package(url: "https://github.com/rghapro/JellyChartKit.git", branch: "main")
     ],
     targets: [
         .target(
