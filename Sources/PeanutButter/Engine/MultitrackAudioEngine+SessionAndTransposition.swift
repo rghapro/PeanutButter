@@ -997,7 +997,7 @@ extension MultitrackAudioEngine {
                     bpm: targetBPM,
                     originalBPM: origBPM,
                     keyChangeSignature: keyChangeSig,
-                    buffers: finalRendered,
+                    buffers: rendered,
                     overwrite: forceRerender
                 )
             }

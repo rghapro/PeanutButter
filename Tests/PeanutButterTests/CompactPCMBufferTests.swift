@@ -180,4 +180,41 @@ struct CompactPCMBufferTests {
         }
         #expect(maxDiff < 2e-3)
     }
+
+    @Test
+    func writeWAVBufferAndWritePCMBufferHandleCompactInt16Buffers() throws {
+        let src = try makeTestFloatBuffer(amplitude: 0.5, frameCount: 1024)
+        let compact = CompactPCMBuffer.compressToCompactInt16(src)
+        #expect(compact.format.commonFormat == .pcmFormatInt16)
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CompactPCMWriteTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let wavURL = tempDir.appendingPathComponent("test_24bit.wav")
+        let pcmURL = tempDir.appendingPathComponent("test_16bit.wav")
+
+        try PlaybackFileManager.shared.writeWAVBuffer(compact, to: wavURL)
+        try PlaybackFileManager.shared.writePCMBuffer(compact, to: pcmURL)
+
+        let readWav = try PlaybackFileManager.shared.readPCMBuffer(from: wavURL)
+        let readPcm = try PlaybackFileManager.shared.readPCMBuffer(from: pcmURL)
+
+        #expect(readWav.frameLength == 1024)
+        #expect(readPcm.frameLength == 1024)
+
+        let srcCh0 = try #require(src.floatChannelData?[0])
+        let wavCh0 = try #require(readWav.floatChannelData?[0])
+        let pcmCh0 = try #require(readPcm.floatChannelData?[0])
+
+        var maxWavDiff: Float = 0.0
+        var maxPcmDiff: Float = 0.0
+        for i in 0..<1024 {
+            maxWavDiff = max(maxWavDiff, abs(srcCh0[i] - wavCh0[i]))
+            maxPcmDiff = max(maxPcmDiff, abs(srcCh0[i] - pcmCh0[i]))
+        }
+        #expect(maxWavDiff < 1e-3)
+        #expect(maxPcmDiff < 1e-3)
+    }
 }

@@ -1165,17 +1165,18 @@ public final class PlaybackFileManager: @unchecked Sendable {
     }
 
     public func writeWAVBuffer(_ buffer: AVAudioPCMBuffer, to url: URL) throws {
+        let floatBuffer = CompactPCMBuffer.expandToFloat32(buffer)
         let settings: [String: Any] = [
             AVFormatIDKey: kAudioFormatLinearPCM,
-            AVSampleRateKey: buffer.format.sampleRate,
-            AVNumberOfChannelsKey: buffer.format.channelCount,
+            AVSampleRateKey: floatBuffer.format.sampleRate,
+            AVNumberOfChannelsKey: floatBuffer.format.channelCount,
             AVLinearPCMBitDepthKey: 24,
             AVLinearPCMIsFloatKey: false,
             AVLinearPCMIsBigEndianKey: false,
             AVLinearPCMIsNonInterleaved: false
         ]
         let file = try AVAudioFile(forWriting: url, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
-        try file.write(from: buffer)
+        try file.write(from: floatBuffer)
     }
 
     public func clearTransposedBuffersFromDisk(songId: UUID) {
@@ -4167,17 +4168,18 @@ public final class PlaybackFileManager: @unchecked Sendable {
     }
     
     public func writePCMBuffer(_ buffer: AVAudioPCMBuffer, to fileURL: URL) throws {
+        let floatBuffer = CompactPCMBuffer.expandToFloat32(buffer)
         let settings: [String: Any] = [
             AVFormatIDKey: kAudioFormatLinearPCM,
-            AVSampleRateKey: buffer.format.sampleRate,
-            AVNumberOfChannelsKey: buffer.format.channelCount,
+            AVSampleRateKey: floatBuffer.format.sampleRate,
+            AVNumberOfChannelsKey: floatBuffer.format.channelCount,
             AVLinearPCMBitDepthKey: 16,
             AVLinearPCMIsFloatKey: false,
             AVLinearPCMIsBigEndianKey: false,
             AVLinearPCMIsNonInterleaved: false
         ]
         let audioFile = try AVAudioFile(forWriting: fileURL, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
-        try audioFile.write(from: buffer)
+        try audioFile.write(from: floatBuffer)
     }
     
     public func readPCMBuffer(from fileURL: URL) throws -> AVAudioPCMBuffer {
