@@ -311,9 +311,11 @@ extension MultitrackAudioEngine {
     
     /// Snaps an arbitrary timestamp to the nearest beat in `currentSong.beatGrid` or musical beat
     public func snapTimeToBeatGrid(_ rawTime: TimeInterval) -> TimeInterval {
-        let maxTime = currentSongDuration > 0 ? currentSongDuration : max(300.0, currentSong.totalDuration)
+        let isEdit = isEditingArrangement
+        let baseMax = currentSongDuration > 0 ? currentSongDuration : max(300.0, currentSong.totalDuration)
+        let maxTime = isEdit ? max(baseMax, displaySections.map { $0.endTime }.max() ?? baseMax) : baseMax
         let clamped = max(0.0, min(maxTime, rawTime))
-        let grid = currentSong.effectiveBeatGrid(totalDuration: maxTime)
+        let grid = timelineBeatGrid(forEditMode: isEdit, totalDuration: maxTime).all
         if !grid.isEmpty {
             var low = 0
             var high = grid.count - 1

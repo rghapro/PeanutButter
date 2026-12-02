@@ -98,6 +98,12 @@ extension MultitrackAudioEngine {
         
         currentSongIndex = index
         let song = currentSetlist.songs[index]
+        remoteServer.broadcastSongHandoverImmediate(
+            songIndex: index,
+            song: song,
+            currentTime: 0.0,
+            isPlaying: false
+        )
         loadSong(song)
         warmSongAnnouncementsForActiveWindow()
         if updateUndoBaseline && !isApplyingUndoRedo {

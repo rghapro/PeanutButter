@@ -486,6 +486,17 @@ public final class MultitrackAudioEngine: ObservableObject {
     var cachedDisplaySectionsKey: DisplaySectionsCacheKey?
     var cachedDisplaySectionsValue: [SongSection] = []
 
+    struct EditBeatGridCacheKey: Equatable {
+        let songId: UUID
+        let beatGridVersion: UInt64
+        let sections: [SongSection]
+        let durationQ: Int
+    }
+    var cachedEditBeatGridKey: EditBeatGridCacheKey?
+    var cachedEditBeatGrid: [BeatGridMarker] = []
+    var cachedEditDownbeatMarkers: [BeatGridMarker] = []
+    var cachedEditSubdivisionMarkers: [BeatGridMarker] = []
+
     public func closeEditMode() {
         if isEditDrawerOpen || isEditingTempoCurve || isEditSectionsMode || isEditSongMapMode || isEditMIDICuesMode || isEditDirectionalCuesMode || isEditAutomationMode || isEditMIDIMappingMode || isEditKeyboardMappingMode || isEditSMPTEMode || trimmingSection != nil {
             isEditDrawerOpen = false

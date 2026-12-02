@@ -125,6 +125,20 @@ extension MultitrackAudioEngine {
         return clamped
     }
 
+    /// Maps a source audio timestamp (such as a time signature change, key change, or tempo event `audioTime`)
+    /// into the currently visible timeline coordinates (`displaySections` when `isEditingArrangement` is true,
+    /// otherwise `currentSong.sections`).
+    public func displayTime(forSourceAudioTime sourceTime: TimeInterval) -> TimeInterval {
+        let secs = isEditingArrangement ? displaySections : currentSong.sections
+        if let sec = secs.first(where: {
+            sourceTime >= $0.sourceAudioStartTime - 0.01 &&
+            sourceTime <= $0.sourceAudioStartTime + $0.duration + 0.01
+        }) {
+            return sec.startTime + (sourceTime - sec.sourceAudioStartTime)
+        }
+        return sourceTime
+    }
+
     /// Returns the visual timeline position for a cue:
     /// - When in Arrangement Edit Mode (`isEditingArrangement == true`), maps the cue onto `displaySections` (full untrimmed section length) so cues do not shift while still inside the edit menu.
     /// - When outside Arrangement Edit Mode (`isEditingArrangement == false`), returns `cueTime` (the cue's shifted position in the active trimmed arrangement).
@@ -1535,7 +1549,12 @@ extension MultitrackAudioEngine {
             song.smpteCue = saved.smpteCue
         } else {
             if !song.defaultSections.isEmpty {
-                song.sections = song.defaultSections
+                let restored = Song.restoredDefaultSectionsPreservingLabels(
+                    defaultSections: song.defaultSections,
+                    currentSections: song.sections
+                )
+                song.defaultSections = restored
+                song.sections = restored
             }
             song.midiCues = song.defaultMidiCues
             song.directionalCues = song.defaultDirectionalCues

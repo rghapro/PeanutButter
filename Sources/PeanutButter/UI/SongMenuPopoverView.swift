@@ -39,7 +39,6 @@ public struct SongMenuPopoverView: View {
     @State private var showSavedConfirmation: Bool = false
     @State private var showRestoredConfirmation: Bool = false
     @State private var isPracticeBouncePresented: Bool = false
-    @State private var isChartEditorPresented: Bool = false
     @State private var savedToLocalConfirmation: Bool = false
     @State private var savedToCloudConfirmation: Bool = false
     @State private var savedChangesConfirmation: Bool = false
@@ -1446,7 +1445,9 @@ public struct SongMenuPopoverView: View {
                     rowDivider
 
                     Button(action: {
-                        isChartEditorPresented = true
+                        let songId = targetSong.id
+                        onClose()
+                        FloatingEditorWindowController.presentChordChartEditor(engine: engine, songId: songId)
                     }) {
                         HStack {
                             Image(systemName: "music.note.list")
@@ -1468,15 +1469,6 @@ public struct SongMenuPopoverView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .sheet(isPresented: $isChartEditorPresented) {
-                        SongChartEditorSheetView(
-                            engine: engine,
-                            songIndex: effectiveSongIndex
-                        ) {
-                            isChartEditorPresented = false
-                        }
-                        .id("\(targetSong.id.uuidString)-\(targetSong.chart?.revisionHash ?? "none")")
-                    }
 
                     rowDivider
 

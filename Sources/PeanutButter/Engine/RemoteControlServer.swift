@@ -1846,9 +1846,46 @@ public final class RemoteControlServer: ObservableObject {
 
     // MARK: - Jelly Charts Sync (v1)
 
+    private static func chartsTransitionTypeString(_ type: SongTransitionType) -> String {
+        switch type {
+        case .autoLink: return "autoLink"
+        case .overlap: return "overlap"
+        case .crossfade: return "crossfade"
+        case .cueNextSong: return "cueNextSong"
+        case .stayInSong: return "stayInSong"
+        case .cueFirstSong: return "cueFirstSong"
+        }
+    }
+
     public func buildChartsSetlistResponse() -> ChartSetlistResponse? {
         guard let engine = engine else { return nil }
-        let summaries: [ChartSetlistSongSummary] = engine.currentSetlist.songs.map { song in
+        let songs = engine.currentSetlist.songs
+        let summaries: [ChartSetlistSongSummary] = songs.enumerated().map { idx, song in
+            let nextSong: Song? = (idx + 1 < songs.count) ? songs[idx + 1] : nil
+            let transitionTypeStr = Self.chartsTransitionTypeString(song.transitionType)
+            let transitionStartTime: TimeInterval? = {
+                guard let nextSong = nextSong else { return nil }
+                let secMax = song.sections.map(\.endTime).max() ?? 0.0
+                let fallbackDur = (idx == engine.currentSongIndex && engine.currentSongDuration > 0) ? engine.currentSongDuration : song.totalDuration
+                let songDuration = secMax > 0 ? secMax : fallbackDur
+                guard songDuration > 0 else { return nil }
+                switch song.transitionType {
+                case .autoLink:
+                    return song.sections.sorted { $0.startTime < $1.startTime }.last?.endTime ?? songDuration
+                case .overlap:
+                    return MultitrackAudioEngine.overlapTransitionStartTime(
+                        from: song,
+                        currentDuration: songDuration,
+                        to: nextSong
+                    )
+                case .crossfade:
+                    let nextBPM = nextSong.bpm > 20.0 ? nextSong.bpm : 120.0
+                    let twoBarsSec = max(0.5, (60.0 / nextBPM) * (4.0 / Double(max(1, nextSong.timeSignatureDenominator))) * Double(max(1, nextSong.timeSignatureNumerator)) * 2.0)
+                    return max(0.0, songDuration - min(songDuration, twoBarsSec))
+                case .cueNextSong, .stayInSong, .cueFirstSong:
+                    return nil
+                }
+            }()
             let arrSections = song.sections.map { sec in
                 ArrangementSectionRef(
                     id: sec.id,
@@ -1882,7 +1919,9 @@ public final class RemoteControlServer: ObservableObject {
                 directionalCues: cues,
                 chartRevisionHash: song.chart?.revisionHash,
                 hasPdf: song.chartPdfData != nil && song.chart?.sourceFormat == .pdf,
-                skipInCharts: song.skipInJellyCharts
+                skipInCharts: song.skipInJellyCharts,
+                transitionType: transitionTypeStr,
+                transitionStartTime: transitionStartTime
             )
         }
         return ChartSetlistResponse(
@@ -2235,7 +2274,7 @@ public final class RemoteControlServer: ObservableObject {
     private func currentSetlistChartsSignature(for engine: MultitrackAudioEngine) -> String {
         let items = engine.currentSetlist.songs.map { song in
             let secSig = song.sections.map { "\($0.id.uuidString):\($0.name)" }.joined(separator: ",")
-            return "\(song.id.uuidString):\(song.chart?.revisionHash ?? ""):\(song.skipInJellyCharts):\(secSig)"
+            return "\(song.id.uuidString):\(song.chart?.revisionHash ?? ""):\(song.skipInJellyCharts):\(song.transitionType.rawValue):\(secSig)"
         }.joined(separator: "|")
         return "\(engine.currentSetlist.id.uuidString)|\(engine.currentSetlist.name)|\(items)"
     }
@@ -2251,6 +2290,85 @@ public final class RemoteControlServer: ObservableObject {
         for client in chartsClients {
             client.sendText(text)
         }
+    }
+
+    public func broadcastSongHandoverImmediate(
+        songIndex: Int,
+        song: Song,
+        currentTime: TimeInterval,
+        isPlaying: Bool
+    ) {
+        guard isRunning else { return }
+        let hasChartsClients = webSocketClients.values.contains { $0.isAuthenticated && $0.role == .charts }
+        guard hasChartsClients else { return }
+
+        let now = Date().timeIntervalSince1970
+        let bpm = song.bpm > 20 ? song.bpm : 120.0
+        let tsNum = max(1, song.timeSignatureNumerator)
+        let tsDen = max(1, song.timeSignatureDenominator)
+
+        // Update tracking state first so the next chartsSyncTimer tick does not emit duplicates
+        lastChartSongId = song.id
+        lastChartQueuedSectionId = nil
+        lastChartKeySignature = "\(song.id.uuidString):\(song.musicalKey):\(song.transposeSemitones)"
+        lastChartTempoSignature = String(format: "%.2f:%d/%d", bpm, tsNum, tsDen)
+        lastChartIsPlaying = isPlaying
+        lastChartBar = 1
+        lastChartBeat = 1
+        lastChartTickSentAt = now
+        lastChartHeartbeatSentAt = now
+
+        // 1. Song changed
+        sendChartsEventToAll(.songChanged(
+            songIndex: songIndex,
+            songId: song.id,
+            sourceSongId: song.sourceSongId,
+            title: song.title,
+            effectiveKey: song.currentTransposedKey,
+            originalKey: song.musicalKey,
+            transposeSemitones: song.transposeSemitones,
+            bpm: bpm,
+            timeSignatureNumerator: tsNum,
+            timeSignatureDenominator: tsDen,
+            chartRevisionHash: song.chart?.revisionHash
+        ))
+
+        // 2. Active section & lookahead next section
+        let activeIdx = song.sections.firstIndex(where: { currentTime >= $0.startTime && currentTime < $0.endTime })
+            ?? ((currentTime < 0.05 && !song.sections.isEmpty) ? 0 : nil)
+        if let activeIdx = activeIdx {
+            let activeSec = song.sections[activeIdx]
+            lastChartSectionId = activeSec.id
+            sendChartsEventToAll(.sectionStarted(
+                songId: song.id,
+                sectionId: activeSec.id,
+                sectionIndex: activeIdx,
+                sectionName: activeSec.name,
+                startTime: activeSec.startTime
+            ))
+            let nextIdx = activeIdx + 1
+            let nextSec = nextIdx < song.sections.count ? song.sections[nextIdx] : nil
+            lastChartNextSectionId = nextSec?.id
+            sendChartsEventToAll(.sectionNext(
+                songId: song.id,
+                sectionId: nextSec?.id,
+                sectionIndex: nextSec != nil ? nextIdx : nil,
+                sectionName: nextSec?.name
+            ))
+        } else {
+            lastChartSectionId = nil
+            lastChartNextSectionId = nil
+        }
+
+        // 3. Initial transport tick
+        sendChartsEventToAll(.transportTick(
+            songId: song.id,
+            isPlaying: isPlaying,
+            currentTime: currentTime,
+            bar: 1,
+            beat: 1,
+            hostTimestamp: now
+        ))
     }
 
     private func broadcastChartsEventsIfNeeded() {

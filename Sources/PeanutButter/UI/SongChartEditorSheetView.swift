@@ -3,10 +3,10 @@ import AppKit
 import UniformTypeIdentifiers
 import JellyChartKit
 
-/// Sheet for importing, editing, mapping, and previewing a song's Jelly chord chart.
+/// Windowed editor for importing, editing, mapping, and previewing a song's Jelly chord chart.
 public struct SongChartEditorSheetView: View {
     @ObservedObject var engine: MultitrackAudioEngine
-    let songIndex: Int
+    let songId: UUID
     let onDismiss: () -> Void
 
     private enum EditorTab: String, CaseIterable {
@@ -25,15 +25,16 @@ public struct SongChartEditorSheetView: View {
     @State private var previewNotation: ChordNotationMode = .chords
     @State private var statusMessage: String? = nil
     @State private var reparseTask: Task<Void, Never>? = nil
+    @State private var autoSaveTask: Task<Void, Never>? = nil
+    @State private var isDirty: Bool = false
+    @State private var isHydrating: Bool = false
 
-    public init(engine: MultitrackAudioEngine, songIndex: Int, onDismiss: @escaping () -> Void) {
+    public init(engine: MultitrackAudioEngine, songId: UUID, onDismiss: @escaping () -> Void) {
         self.engine = engine
-        self.songIndex = songIndex
+        self.songId = songId
         self.onDismiss = onDismiss
 
-        let song = (songIndex >= 0 && songIndex < engine.currentSetlist.songs.count)
-            ? engine.currentSetlist.songs[songIndex]
-            : engine.currentSong
+        let song = engine.currentSetlist.songs.first(where: { $0.id == songId }) ?? engine.currentSong
 
         let initialChart = song.chart ?? SongChart(
             title: song.title,
@@ -51,10 +52,19 @@ public struct SongChartEditorSheetView: View {
             : "")
     }
 
+    private var resolvedSongIndex: Int? {
+        engine.currentSetlist.songs.firstIndex(where: { $0.id == songId })
+    }
+
+    private var songStillExists: Bool {
+        resolvedSongIndex != nil || engine.currentSong.id == songId
+    }
+
     private var targetSong: Song {
-        (songIndex >= 0 && songIndex < engine.currentSetlist.songs.count)
-            ? engine.currentSetlist.songs[songIndex]
-            : engine.currentSong
+        if let idx = resolvedSongIndex {
+            return engine.currentSetlist.songs[idx]
+        }
+        return engine.currentSong
     }
 
     private var arrangementRefs: [ArrangementSectionRef] {
@@ -107,7 +117,7 @@ public struct SongChartEditorSheetView: View {
                     .padding(.vertical, 6)
             }
         }
-        .frame(width: 760, height: 600)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(red: 0.10, green: 0.11, blue: 0.13))
         .onAppear {
             syncFromTargetSong()
@@ -118,36 +128,37 @@ public struct SongChartEditorSheetView: View {
             }
         }
         .onDisappear {
-            reparseTask?.cancel()
-            reparseTask = nil
+            autoSaveTask?.cancel()
+            autoSaveTask = nil
+            if isDirty || reparseTask != nil {
+                flushPendingReparse()
+                commitChartToEngine()
+            } else {
+                reparseTask?.cancel()
+                reparseTask = nil
+            }
         }
     }
 
     private var headerBar: some View {
         HStack {
-            Button("Cancel") { onDismiss() }
-                .buttonStyle(.plain)
-                .foregroundColor(Color(white: 0.72))
-
-            Spacer()
-
-            VStack(spacing: 2) {
-                Text("Chord Chart (Jelly)")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundColor(.white)
-                Text("\(targetSong.title) • Key \(targetSong.currentTransposedKey)")
-                    .font(.system(size: 11))
-                    .foregroundColor(Color(white: 0.58))
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(isDirty ? Color(red: 0.98, green: 0.72, blue: 0.22) : Color(red: 0.35, green: 0.85, blue: 0.55))
+                    .frame(width: 7, height: 7)
+                Text(isDirty ? "Saving..." : "Auto-saved")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(Color(white: 0.65))
             }
 
             Spacer()
 
-            Button("Save Chart") { saveChart() }
+            Button("Done") { saveAndClose() }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.vertical, 8)
         .background(Color(red: 0.13, green: 0.14, blue: 0.16))
     }
 
@@ -161,6 +172,8 @@ public struct SongChartEditorSheetView: View {
                 Button("Clear") {
                     reparseTask?.cancel()
                     reparseTask = nil
+                    autoSaveTask?.cancel()
+                    autoSaveTask = nil
                     workingChart = SongChart(
                         title: targetSong.title,
                         artist: targetSong.artist,
@@ -169,7 +182,10 @@ public struct SongChartEditorSheetView: View {
                         sections: []
                     )
                     workingPdfData = nil
+                    isHydrating = true
                     sourceText = ""
+                    isHydrating = false
+                    commitChartToEngine()
                     statusMessage = "Cleared chart"
                 }
                 .foregroundColor(Color(red: 0.98, green: 0.45, blue: 0.48))
@@ -179,12 +195,15 @@ public struct SongChartEditorSheetView: View {
                 Text("Base Key:")
                     .font(.system(size: 11))
                     .foregroundColor(Color(white: 0.65))
+                    .fixedSize(horizontal: true, vertical: false)
                 TextField("Key", text: $baseKeyText)
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 56)
                     .onChange(of: baseKeyText) { newValue in
+                        guard !isHydrating else { return }
                         workingChart.baseKey = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
                         workingChart.refreshRevisionHash()
+                        scheduleAutoSave()
                     }
             }
         }
@@ -208,6 +227,7 @@ public struct SongChartEditorSheetView: View {
                         workingChart.pdfFilename = nil
                         workingPdfData = nil
                         workingChart.refreshRevisionHash()
+                        commitChartToEngine()
                     }
                 }
                 .padding(10)
@@ -237,12 +257,15 @@ public struct SongChartEditorSheetView: View {
                     .background(Color(red: 0.08, green: 0.09, blue: 0.11))
                     .cornerRadius(8)
                     .onChange(of: sourceText) { newValue in
+                        guard !isHydrating else { return }
+                        isDirty = true
                         reparseTask?.cancel()
                         reparseTask = Task { @MainActor in
                             try? await Task.sleep(for: .milliseconds(250))
                             guard !Task.isCancelled else { return }
                             reparseTask = nil
                             reparseSourceText(newValue)
+                            scheduleAutoSave()
                         }
                     }
             }
@@ -291,6 +314,7 @@ public struct SongChartEditorSheetView: View {
             workingChart.pdfSectionAnchors.append(PDFSectionAnchor(chartSectionId: sectionId, pageIndex: pageIndex, normalizedY: normalizedY))
         }
         workingChart.refreshRevisionHash()
+        scheduleAutoSave()
     }
 
     private var sectionMapView: some View {
@@ -328,6 +352,7 @@ public struct SongChartEditorSheetView: View {
                                     ))
                                 }
                                 workingChart.refreshRevisionHash()
+                                commitChartToEngine()
                             }
                         )) {
                             Text("Auto (\(item.chartSection?.name ?? "None"))").tag(UUID?.none)
@@ -458,6 +483,9 @@ public struct SongChartEditorSheetView: View {
     private func syncFromTargetSong() {
         reparseTask?.cancel()
         reparseTask = nil
+        autoSaveTask?.cancel()
+        autoSaveTask = nil
+        isHydrating = true
         let song = targetSong
         let chart = song.chart ?? SongChart(
             title: song.title,
@@ -473,6 +501,10 @@ public struct SongChartEditorSheetView: View {
         sourceText = (chart.sourceFormat == .structured && !chart.sections.isEmpty)
             ? ChordProSerializer.serialize(chart)
             : ""
+        isDirty = false
+        DispatchQueue.main.async {
+            isHydrating = false
+        }
     }
 
     private func flushPendingReparse() {
@@ -486,7 +518,13 @@ public struct SongChartEditorSheetView: View {
 
     private func reparseSourceText(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        if trimmed.isEmpty {
+            if workingChart.sourceFormat != .pdf {
+                workingChart.sections = []
+                workingChart.refreshRevisionHash()
+            }
+            return
+        }
         let isChordPro = trimmed.contains("{") || trimmed.range(of: #"\[[A-G][#b♯♭]?[^\]]*\]"#, options: .regularExpression) != nil
         var parsed = isChordPro
             ? ChordProParser.parse(text, defaultTitle: targetSong.title, defaultKey: baseKeyText)
@@ -526,14 +564,19 @@ public struct SongChartEditorSheetView: View {
             if url.pathExtension.lowercased() == "jellychart" {
                 let data = try Data(contentsOf: url)
                 let decoded = try JSONDecoder().decode(SongChart.self, from: data)
+                isHydrating = true
                 workingChart = decoded
                 baseKeyText = decoded.baseKey
                 sourceText = decoded.sourceFormat == .structured ? ChordProSerializer.serialize(decoded) : ""
+                isHydrating = false
             } else {
                 let text = try String(contentsOf: url, encoding: .utf8)
+                isHydrating = true
                 sourceText = text
+                isHydrating = false
                 reparseSourceText(text)
             }
+            commitChartToEngine()
             statusMessage = "Imported \(url.lastPathComponent)"
         } catch {
             statusMessage = "Import failed: \(error.localizedDescription)"
@@ -547,8 +590,11 @@ public struct SongChartEditorSheetView: View {
         }
         workingChart.sourceFormat = .structured
         workingPdfData = nil
+        isHydrating = true
         sourceText = text
+        isHydrating = false
         reparseSourceText(text)
+        commitChartToEngine()
         statusMessage = "Pasted chart from clipboard"
     }
 
@@ -575,6 +621,7 @@ public struct SongChartEditorSheetView: View {
                 pdfFilename: url.lastPathComponent,
                 pdfSectionAnchors: workingChart.pdfSectionAnchors
             )
+            commitChartToEngine()
             statusMessage = "Attached PDF \(url.lastPathComponent)"
         } catch {
             statusMessage = "PDF attach failed: \(error.localizedDescription)"
@@ -599,8 +646,23 @@ public struct SongChartEditorSheetView: View {
         }
     }
 
-    private func saveChart() {
+    private func scheduleAutoSave() {
+        isDirty = true
+        autoSaveTask?.cancel()
+        autoSaveTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled else { return }
+            autoSaveTask = nil
+            commitChartToEngine()
+        }
+    }
+
+    private func commitChartToEngine() {
         flushPendingReparse()
+        guard songStillExists else {
+            isDirty = false
+            return
+        }
         var finalized = workingChart
         finalized.baseKey = baseKeyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? targetSong.musicalKey : baseKeyText
         finalized.refreshRevisionHash()
@@ -609,16 +671,23 @@ public struct SongChartEditorSheetView: View {
         let chartToSave: SongChart? = hasContent ? finalized : nil
         let pdfToSave: Data? = (finalized.sourceFormat == .pdf && hasContent) ? workingPdfData : nil
 
-        if songIndex >= 0 && songIndex < engine.currentSetlist.songs.count {
-            engine.currentSetlist.songs[songIndex].chart = chartToSave
-            engine.currentSetlist.songs[songIndex].chartPdfData = pdfToSave
+        if let idx = resolvedSongIndex {
+            engine.currentSetlist.songs[idx].chart = chartToSave
+            engine.currentSetlist.songs[idx].chartPdfData = pdfToSave
         }
-        if songIndex == engine.currentSongIndex || engine.currentSong.id == targetSong.id {
+        if engine.currentSong.id == songId {
             engine.currentSong.chart = chartToSave
             engine.currentSong.chartPdfData = pdfToSave
         }
         engine.markSessionChanged()
         engine.remoteServer.broadcastChartsSetlistUpdated()
+        isDirty = false
+    }
+
+    private func saveAndClose() {
+        autoSaveTask?.cancel()
+        autoSaveTask = nil
+        commitChartToEngine()
         onDismiss()
     }
 }

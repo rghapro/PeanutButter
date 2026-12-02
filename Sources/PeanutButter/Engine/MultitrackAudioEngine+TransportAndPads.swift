@@ -1355,7 +1355,9 @@ extension MultitrackAudioEngine {
             return
         }
         
-        if reachedEnd || atOrPastEnd || !engineIsPlaying || (currentSongDuration > 0 && currentSec >= currentSongDuration - 0.0005) {
+        let hasStagedSeamless = !isLoopActive && mixState.hasStagedSeamlessTransition
+        let reachedDurationHeuristic = !hasStagedSeamless && currentSongDuration > 0 && currentSec >= currentSongDuration - 0.0005
+        if reachedEnd || atOrPastEnd || !engineIsPlaying || reachedDurationHeuristic {
             handleSongEndTransition()
             return
         }
@@ -1945,6 +1947,13 @@ extension MultitrackAudioEngine {
         if currentSong.defaultSections.isEmpty {
             currentSong.defaultSections = currentSong.sections
         }
+        
+        remoteServer.broadcastSongHandoverImmediate(
+            songIndex: nextIndex,
+            song: nextSong,
+            currentTime: currentSeconds,
+            isPlaying: playbackState == .playing
+        )
         
         // Swap tracks, channels, and buffers in a single batched assignment (1 SwiftUI view diff instead of 20!)
         rehydrateEvictedSongBuffersIfNeeded(for: nextSong)

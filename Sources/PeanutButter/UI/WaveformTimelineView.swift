@@ -302,7 +302,7 @@ public struct WaveformTimelineView: View {
             let isBlankSession = engine.tracks.isEmpty || effectiveDuration <= 0
             let liveSections = isEditTimeline ? engine.displaySections : (engine.currentSong.sections.isEmpty ? sections : engine.currentSong.sections)
             let visibleMIDICues = engine.currentSong.midiCues.filter { !midiEngine.disabledBuses.contains($0.bus) }
-            let dynamicGrid = engine.cachedEffectiveBeatGrid.isEmpty ? engine.currentSong.effectiveBeatGrid(totalDuration: effectiveDuration) : engine.cachedEffectiveBeatGrid
+            let dynamicGrid = engine.timelineBeatGrid(forEditMode: isEditTimeline, totalDuration: effectiveDuration).all
             let gridKey = BeatGridTileCache.CacheKey(
                 songId: engine.currentSong.id,
                 waveformWidth: waveformWidth,
@@ -315,7 +315,8 @@ public struct WaveformTimelineView: View {
                 beatGridVersion: engine.beatGridVersion,
                 beatGridCount: dynamicGrid.count,
                 firstMarkerTime: dynamicGrid.first?.time ?? -1.0,
-                lastMarkerTime: dynamicGrid.last?.time ?? -1.0
+                lastMarkerTime: dynamicGrid.last?.time ?? -1.0,
+                isEditTimeline: isEditTimeline
             )
             let laneHeight: CGFloat = 22.0
             let waveformHeight = max(100.0, geo.size.height - laneHeight)
@@ -707,9 +708,11 @@ public struct WaveformTimelineView: View {
     
     /// Snaps an arbitrary timestamp to the nearest beat in `engine.currentSong.beatGrid` (if available) or fixed BPM grid
     private func snapTimeToBeatGrid(_ rawTime: TimeInterval) -> TimeInterval {
-        let maxTime = totalDuration > 0 ? totalDuration : 300
+        let isEditTimeline = engine.isEditingArrangement
+        let baseMax = totalDuration > 0 ? totalDuration : 300
+        let maxTime = isEditTimeline ? max(baseMax, engine.displaySections.map { $0.endTime }.max() ?? baseMax) : baseMax
         let clamped = max(0.0, min(maxTime, rawTime))
-        let grid = engine.cachedEffectiveBeatGrid.isEmpty ? engine.currentSong.effectiveBeatGrid(totalDuration: maxTime) : engine.cachedEffectiveBeatGrid
+        let grid = engine.timelineBeatGrid(forEditMode: isEditTimeline, totalDuration: maxTime).all
         if !grid.isEmpty {
             var low = 0
             var high = grid.count - 1
@@ -725,11 +728,11 @@ public struct WaveformTimelineView: View {
             if low > 0 && abs(grid[low - 1].time - clamped) < abs(bestTime - clamped) {
                 bestTime = grid[low - 1].time
             }
-            return max(0.0, min(totalDuration > 0 ? totalDuration : 300, bestTime))
+            return max(0.0, min(maxTime, bestTime))
         }
         let beatDuration = max(0.1, (60.0 / max(20.0, bpm)) * (4.0 / Double(max(1, engine.currentSong.timeSignatureDenominator))))
         let snapped = round(clamped / beatDuration) * beatDuration
-        return max(0.0, min(totalDuration > 0 ? totalDuration : 300, snapped))
+        return max(0.0, min(maxTime, snapped))
     }
     
     private func trackpadScrollLayer(pixelsPerSecond: CGFloat, effectiveDuration: TimeInterval, currentTimeProvider: @escaping () -> TimeInterval) -> some View {
@@ -811,15 +814,7 @@ public struct WaveformTimelineView: View {
             // 1. Time Signature Badges in timeline coordinates (move natively with scroll offset)
             if !engine.currentSong.timeSignatureChanges.isEmpty {
                 ForEach(engine.currentSong.timeSignatureChanges) { tsChange in
-                    let dispTime: TimeInterval = {
-                        if let sec = engine.currentSong.sections.first(where: {
-                            tsChange.audioTime >= $0.sourceAudioStartTime - 0.01 &&
-                            tsChange.audioTime <= $0.sourceAudioStartTime + $0.duration + 0.01
-                        }) {
-                            return sec.startTime + (tsChange.audioTime - sec.sourceAudioStartTime)
-                        }
-                        return tsChange.audioTime
-                    }()
+                    let dispTime = engine.displayTime(forSourceAudioTime: tsChange.audioTime)
                     let badgeX = CGFloat(dispTime) * pixelsPerSecond
                     Button(action: {
                         editingTimeSignatureChange = tsChange
@@ -841,26 +836,10 @@ public struct WaveformTimelineView: View {
             // 1B. Key Change Badges in timeline coordinates
             if !engine.currentSong.keyChanges.isEmpty {
                 ForEach(engine.currentSong.keyChanges) { kc in
-                    let dispTime: TimeInterval = {
-                        if let sec = engine.currentSong.sections.first(where: {
-                            kc.audioTime >= $0.sourceAudioStartTime - 0.01 &&
-                            kc.audioTime <= $0.sourceAudioStartTime + $0.duration + 0.01
-                        }) {
-                            return sec.startTime + (kc.audioTime - sec.sourceAudioStartTime)
-                        }
-                        return kc.audioTime
-                    }()
+                    let dispTime = engine.displayTime(forSourceAudioTime: kc.audioTime)
                     let badgeX = CGFloat(dispTime) * pixelsPerSecond
                     let tsCollision = engine.currentSong.timeSignatureChanges.contains { ts in
-                        let tsDisp: TimeInterval = {
-                            if let sec = engine.currentSong.sections.first(where: {
-                                ts.audioTime >= $0.sourceAudioStartTime - 0.01 &&
-                                ts.audioTime <= $0.sourceAudioStartTime + $0.duration + 0.01
-                            }) {
-                                return sec.startTime + (ts.audioTime - sec.sourceAudioStartTime)
-                            }
-                            return ts.audioTime
-                        }()
+                        let tsDisp = engine.displayTime(forSourceAudioTime: ts.audioTime)
                         return abs(CGFloat(tsDisp) * pixelsPerSecond - badgeX) < 44.0
                     }
                     let yPos: CGFloat = tsCollision ? 56.0 : 34.0
@@ -1021,13 +1000,7 @@ public struct WaveformTimelineView: View {
         pixelsPerSecond: CGFloat
     ) -> some View {
         let dispForSrc: (TimeInterval) -> TimeInterval = { srcT in
-            if let sec = engine.currentSong.sections.first(where: {
-                srcT >= $0.sourceAudioStartTime - 0.01 &&
-                srcT <= $0.sourceAudioStartTime + $0.duration + 0.01
-            }) {
-                return sec.startTime + (srcT - sec.sourceAudioStartTime)
-            }
-            return srcT
+            engine.displayTime(forSourceAudioTime: srcT)
         }
         let accentAmber = Color(red: 0.98, green: 0.68, blue: 0.18)
 
@@ -2177,6 +2150,7 @@ private struct TimelineBeatGridBandView: View, Equatable {
                             secPerMeasure: secPerMeasure,
                             pixelsPerSecond: pixelsPerSecond,
                             beatsPerMeasure: beatsPerMeasure,
+                            isEditTimeline: key.isEditTimeline,
                             engine: engine
                         )
                         Image(nsImage: img)
@@ -2276,15 +2250,7 @@ private struct TimelinePopoverAnchorsOverlay: View {
 
         let activeTimeSignatureTargetRect: NSRect? = {
             guard let ts = editingTimeSignatureChange else { return nil }
-            let dispTime: TimeInterval = {
-                if let sec = engine.currentSong.sections.first(where: {
-                    ts.audioTime >= $0.sourceAudioStartTime - 0.01 &&
-                    ts.audioTime <= $0.sourceAudioStartTime + $0.duration + 0.01
-                }) {
-                    return sec.startTime + (ts.audioTime - sec.sourceAudioStartTime)
-                }
-                return ts.audioTime
-            }()
+            let dispTime = engine.displayTime(forSourceAudioTime: ts.audioTime)
             let rawX = CGFloat(dispTime) * pixelsPerSecond + scrollX
             let clampedX = max(24.0, min(max(48.0, geoSize.width - 24.0), rawX))
             return NSRect(x: clampedX - 18, y: 34 - 10, width: 36, height: 20)
@@ -2292,15 +2258,7 @@ private struct TimelinePopoverAnchorsOverlay: View {
 
         let activeKeyChangeTargetRect: NSRect? = {
             guard let kc = editingKeyChange else { return nil }
-            let dispTime: TimeInterval = {
-                if let sec = engine.currentSong.sections.first(where: {
-                    kc.audioTime >= $0.sourceAudioStartTime - 0.01 &&
-                    kc.audioTime <= $0.sourceAudioStartTime + $0.duration + 0.01
-                }) {
-                    return sec.startTime + (kc.audioTime - sec.sourceAudioStartTime)
-                }
-                return kc.audioTime
-            }()
+            let dispTime = engine.displayTime(forSourceAudioTime: kc.audioTime)
             let rawX = CGFloat(dispTime) * pixelsPerSecond + scrollX
             let clampedX = max(24.0, min(max(48.0, geoSize.width - 24.0), rawX))
             return NSRect(x: clampedX - 24, y: 34 - 10, width: 48, height: 20)
@@ -2309,13 +2267,7 @@ private struct TimelinePopoverAnchorsOverlay: View {
         let activeTempoTargetRect: NSRect? = {
             guard let ev = editingTempoEvent else { return nil }
             let dispForSrc: (TimeInterval) -> TimeInterval = { srcT in
-                if let sec = engine.currentSong.sections.first(where: {
-                    srcT >= $0.sourceAudioStartTime - 0.01 &&
-                    srcT <= $0.sourceAudioStartTime + $0.duration + 0.01
-                }) {
-                    return sec.startTime + (srcT - sec.sourceAudioStartTime)
-                }
-                return srcT
+                engine.displayTime(forSourceAudioTime: srcT)
             }
             let spans = engine.currentSong.resolvedTempoSpans()
             let matchedSpan = spans.first(where: { $0.event.id == ev.id })
@@ -2440,6 +2392,7 @@ fileprivate final class BeatGridTileCache {
         let beatGridCount: Int
         let firstMarkerTime: Double
         let lastMarkerTime: Double
+        let isEditTimeline: Bool
     }
     
     private var currentKey: CacheKey?
@@ -2460,6 +2413,7 @@ fileprivate final class BeatGridTileCache {
         secPerMeasure: Double,
         pixelsPerSecond: CGFloat,
         beatsPerMeasure: Int,
+        isEditTimeline: Bool,
         engine: MultitrackAudioEngine
     ) -> NSImage {
         if let existing = tiles[index] {
@@ -2500,7 +2454,8 @@ fileprivate final class BeatGridTileCache {
             let tileEndX = tileStartX + actualW
             let effectiveBottomY = height - 1.0
             let estDuration = TimeInterval(waveformWidth / max(1.0, pixelsPerSecond))
-            let dynamicGrid = engine.cachedEffectiveBeatGrid.isEmpty ? engine.currentSong.effectiveBeatGrid(totalDuration: estDuration) : engine.cachedEffectiveBeatGrid
+            let gridBundle = engine.timelineBeatGrid(forEditMode: isEditTimeline, totalDuration: estDuration)
+            let dynamicGrid = gridBundle.all
             let baseSongBPM = engine.currentSong.bpm
             
             let labelAttrs: [NSAttributedString.Key: Any] = [
@@ -2531,8 +2486,8 @@ fileprivate final class BeatGridTileCache {
             if !dynamicGrid.isEmpty {
                 let minVisibleTime = Double(max(0, tileStartX - 32.0)) / Double(max(1.0, pixelsPerSecond))
                 let maxVisibleTime = Double(tileEndX + 32.0) / Double(max(1.0, pixelsPerSecond))
-                let subMarkers = engine.precomputedSubdivisionMarkers.isEmpty ? dynamicGrid.filter { !$0.isDownbeat } : engine.precomputedSubdivisionMarkers
-                let downbeatMarkers = engine.precomputedDownbeatMarkers.isEmpty ? dynamicGrid.filter { $0.isDownbeat } : engine.precomputedDownbeatMarkers
+                let subMarkers = gridBundle.subdivisions
+                let downbeatMarkers = gridBundle.downbeats
                 
                 if !subMarkers.isEmpty {
                     cg.beginPath()
@@ -2595,7 +2550,9 @@ fileprivate final class BeatGridTileCache {
                         numStr.draw(at: NSPoint(x: lx + 4, y: effectiveBottomY - 19))
                         
                         let roundedBarBPM = Int(round(marker.instantaneousBPM))
-                        let nearExplicitTempoEvent = engine.currentSong.tempoEvents.contains { abs($0.audioTime - marker.time) < 0.25 }
+                        let nearExplicitTempoEvent = engine.currentSong.tempoEvents.contains {
+                            abs(engine.displayTime(forSourceAudioTime: $0.audioTime) - marker.time) < 0.25
+                        }
                         if !nearExplicitTempoEvent && abs(roundedBarBPM - lastDisplayedBarBPM) >= 2 && abs(roundedBarBPM - Int(round(baseSongBPM))) >= 2 {
                             lastDisplayedBarBPM = roundedBarBPM
                             let bpmStr = NSAttributedString(string: "\(roundedBarBPM) BPM", attributes: bpmAttrs)

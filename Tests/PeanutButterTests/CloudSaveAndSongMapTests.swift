@@ -282,4 +282,287 @@ struct CloudSaveAndSongMapTests {
         #expect(manifest.byId[newTrackId.uuidString] == "\(newTrackId.uuidString).m4a")
         #expect(manifest.byId[oldTrackId.uuidString] == nil)
     }
+
+    @Test
+    func restoredDefaultSectionsPreservesUserLabelsWhileRestoringTrimmedAudio() {
+        let defaultCountOff = SongSection(
+            name: "Count Off",
+            abbreviation: "Co",
+            startTime: 0.0,
+            audioStartTime: 0.0,
+            duration: 134.5,
+            startMeasure: 1,
+            measureCount: 54,
+            originalAudioStartTime: 0.0,
+            originalDuration: 134.5
+        )
+        let currentSections: [SongSection] = [
+            SongSection(name: "Count Off", abbreviation: "Co", startTime: 0.0, audioStartTime: 5.0, duration: 2.5, startMeasure: 1, measureCount: 1, originalAudioStartTime: 5.0, originalDuration: 5.0, leadingTrimDuration: 0.0, trailingTrimDuration: 2.5),
+            SongSection(name: "Intro", abbreviation: "I", startTime: 2.5, audioStartTime: 25.0, duration: 5.0, startMeasure: 2, measureCount: 2, originalAudioStartTime: 25.0, originalDuration: 5.0),
+            SongSection(name: "Verse", abbreviation: "V", startTime: 7.5, audioStartTime: 30.0, duration: 20.0, startMeasure: 4, measureCount: 8, originalAudioStartTime: 30.0, originalDuration: 20.0),
+            SongSection(name: "Chorus", abbreviation: "C", startTime: 27.5, audioStartTime: 50.0, duration: 20.0, startMeasure: 12, measureCount: 8, originalAudioStartTime: 50.0, originalDuration: 20.0),
+            SongSection(name: "Outro", abbreviation: "O", startTime: 47.5, audioStartTime: 125.0, duration: 5.0, startMeasure: 20, measureCount: 2, originalAudioStartTime: 125.0, originalDuration: 5.0),
+            SongSection(name: "Ending", abbreviation: "E", startTime: 52.5, audioStartTime: 130.0, duration: 4.5, startMeasure: 22, measureCount: 2, originalAudioStartTime: 130.0, originalDuration: 4.5),
+        ]
+
+        let restored = Song.restoredDefaultSectionsPreservingLabels(
+            defaultSections: [defaultCountOff],
+            currentSections: currentSections
+        )
+
+        #expect(restored.map(\.name) == ["Count Off", "Intro", "Verse", "Chorus", "Outro", "Ending"])
+        #expect(restored.map(\.sourceAudioStartTime) == [0.0, 25.0, 30.0, 50.0, 125.0, 130.0])
+        #expect(restored.map(\.duration) == [25.0, 5.0, 20.0, 75.0, 5.0, 4.5])
+        #expect(restored.allSatisfy { !$0.isTrimmed && abs($0.startTime - $0.sourceAudioStartTime) < 0.001 })
+    }
+
+    @Test
+    @MainActor
+    func editModeBeatGridAndTimeSignatureBadgeAlignWithExpandedSections() {
+        let bpm = 67.5
+        // In 6/8 at 67.5 BPM: beat duration = (60 / 67.5) * (4 / 8) = 4/9 s, bar = 6 * 4/9 = 8/3 s
+        let bar68 = (60.0 / bpm) * (4.0 / 8.0) * 6.0
+        let bar44 = (60.0 / bpm) * 4.0
+
+        // Section 1 has 4 original bars of 6/8, trimmed at the trailing end by 2 bars
+        let sec1OrigDur = bar68 * 4.0
+        let sec1TrimDur = bar68 * 2.0
+        let sec2OrigStart = sec1OrigDur
+        let sec2Dur = bar44 * 2.0
+
+        let sec1 = SongSection(
+            name: "Verse",
+            abbreviation: "V",
+            startTime: 0.0,
+            audioStartTime: 0.0,
+            duration: sec1TrimDur,
+            startMeasure: 1,
+            measureCount: 2,
+            originalAudioStartTime: 0.0,
+            originalDuration: sec1OrigDur,
+            leadingTrimDuration: 0.0,
+            trailingTrimDuration: sec1OrigDur - sec1TrimDur
+        )
+        let sec2 = SongSection(
+            name: "Intro",
+            abbreviation: "I",
+            startTime: sec1TrimDur,
+            audioStartTime: sec2OrigStart,
+            duration: sec2Dur,
+            startMeasure: 3,
+            measureCount: 2,
+            originalAudioStartTime: sec2OrigStart,
+            originalDuration: sec2Dur
+        )
+
+        var song = Song(
+            title: "RTM Closing Test",
+            bpm: bpm,
+            timeSignatureNumerator: 6,
+            timeSignatureDenominator: 8,
+            sections: [sec1, sec2]
+        )
+        song.timeSignatureChanges = [
+            TimeSignatureChange(audioTime: sec2OrigStart, numerator: 4, denominator: 4)
+        ]
+
+        let engine = MultitrackAudioEngine()
+        engine.currentSong = song
+        engine.currentSongDuration = sec1TrimDur + sec2Dur
+        engine.rebuildPrecomputedBeatGrid()
+
+        // Normal (trimmed) mode: 4/4 downbeat and badge at sec2.startTime (sec1TrimDur)
+        engine.isEditDrawerOpen = false
+        let trimmedGrid = engine.timelineBeatGrid(forEditMode: false, totalDuration: engine.currentSongDuration).all
+        let trimmedDownbeat = trimmedGrid.first(where: { $0.isDownbeat && $0.timeSignatureNumerator == 4 })
+        #expect(trimmedDownbeat != nil)
+        #expect(abs((trimmedDownbeat?.time ?? -1) - sec1TrimDur) < 0.01)
+        #expect(abs(engine.displayTime(forSourceAudioTime: sec2OrigStart) - sec1TrimDur) < 0.01)
+
+        // Edit mode (Setlist / Song Map): 4/4 downbeat and badge expand to sec2OrigStart
+        engine.selectedEditDrawerItem = .setlistSongMap
+        engine.isEditDrawerOpen = true
+        let editGrid = engine.timelineBeatGrid(forEditMode: true, totalDuration: engine.currentSongDuration).all
+        let editDownbeat = editGrid.first(where: { $0.isDownbeat && $0.timeSignatureNumerator == 4 })
+        #expect(editDownbeat != nil)
+        #expect(abs((editDownbeat?.time ?? -1) - sec2OrigStart) < 0.01)
+        #expect(abs(engine.displayTime(forSourceAudioTime: sec2OrigStart) - sec2OrigStart) < 0.01)
+    }
+
+    @Test
+    @MainActor
+    func editModeBeatGridAndTempoRampAlignWithExpandedSections() {
+        let bpm = 87.0
+        // In 3/4 at 87 BPM: beat duration = 60 / 87 s, bar = 180 / 87 s
+        let bar34 = (60.0 / bpm) * 3.0
+        let sec1OrigDur = bar34 * 3.0
+        let sec1TrimDur = bar34 * 2.0
+        let taOrigStart = sec1OrigDur
+        let taDur = bar34 * 3.0
+        let endOrigStart = taOrigStart + taDur
+
+        let sec1 = SongSection(
+            name: "Verse",
+            abbreviation: "V",
+            startTime: 0.0,
+            audioStartTime: 0.0,
+            duration: sec1TrimDur,
+            startMeasure: 1,
+            measureCount: 2,
+            originalAudioStartTime: 0.0,
+            originalDuration: sec1OrigDur,
+            leadingTrimDuration: 0.0,
+            trailingTrimDuration: sec1OrigDur - sec1TrimDur
+        )
+        let secTa = SongSection(
+            name: "Turnaround",
+            abbreviation: "Ta",
+            startTime: sec1TrimDur,
+            audioStartTime: taOrigStart,
+            duration: taDur,
+            startMeasure: 3,
+            measureCount: 3,
+            originalAudioStartTime: taOrigStart,
+            originalDuration: taDur
+        )
+        let secE = SongSection(
+            name: "Ending",
+            abbreviation: "E",
+            startTime: sec1TrimDur + taDur,
+            audioStartTime: endOrigStart,
+            duration: bar34 * 2.0,
+            startMeasure: 6,
+            measureCount: 2,
+            originalAudioStartTime: endOrigStart,
+            originalDuration: bar34 * 2.0
+        )
+
+        var song = Song(
+            title: "Christmas Time Test",
+            bpm: bpm,
+            timeSignatureNumerator: 3,
+            timeSignatureDenominator: 4,
+            sections: [sec1, secTa, secE]
+        )
+        song.tempoEvents = [
+            TempoChangeEvent(
+                audioTime: taOrigStart,
+                targetBPM: 80.0,
+                isRamp: true,
+                endAudioTime: endOrigStart,
+                spanMode: .audioAnchor
+            )
+        ]
+
+        let engine = MultitrackAudioEngine()
+        engine.currentSong = song
+        engine.currentSongDuration = sec1TrimDur + taDur + bar34 * 2.0
+        engine.rebuildPrecomputedBeatGrid()
+
+        // Normal (trimmed) mode: ramp start maps to sec1TrimDur
+        engine.isEditDrawerOpen = false
+        #expect(abs(engine.displayTime(forSourceAudioTime: taOrigStart) - sec1TrimDur) < 0.01)
+
+        // Edit mode: ramp start maps to taOrigStart, and edit beat grid places the Ta downbeat at taOrigStart
+        engine.selectedEditDrawerItem = .setlistSongMap
+        engine.isEditDrawerOpen = true
+        #expect(abs(engine.displayTime(forSourceAudioTime: taOrigStart) - taOrigStart) < 0.01)
+        let editGrid = engine.timelineBeatGrid(forEditMode: true, totalDuration: engine.currentSongDuration).all
+        let taDownbeat = editGrid.first(where: { $0.isDownbeat && abs($0.time - taOrigStart) < 0.02 })
+        #expect(taDownbeat != nil)
+        let eDownbeat = editGrid.first(where: { $0.isDownbeat && $0.time > taOrigStart + 0.5 && abs($0.instantaneousBPM - 80.0) < 0.5 })
+        #expect(eDownbeat != nil)
+    }
+
+    @Test
+    func seamlessOverlapAndCrossfadePromoteAtExactBufferBoundaryWithoutRestarting() throws {
+        let sampleRate = 48_000.0
+        let totalFrames: Int64 = 2048 // exact multiple of 512
+        let transitionStartFrame: Int64 = 1024
+        let nextTotalFrames: Int64 = 4096
+        let fmt = try #require(AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2))
+        let bufA = try #require(AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(totalFrames)))
+        bufA.frameLength = AVAudioFrameCount(totalFrames)
+        let bufB = try #require(AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(nextTotalFrames)))
+        bufB.frameLength = AVAudioFrameCount(nextTotalFrames)
+
+        for mode in [SongTransitionType.overlap, SongTransitionType.crossfade] {
+            let mixState = RealTimeMixEngineState()
+            let entryA = RenderTrackEntry(
+                trackId: UUID(),
+                leftPtr: UnsafePointer(bufA.floatChannelData![0]),
+                rightPtr: UnsafePointer(bufA.floatChannelData![1]),
+                frameLength: totalFrames,
+                gainL: 1.0,
+                gainR: 1.0,
+                isClickOrGuide: false,
+                isTimelineAligned: false,
+                outChannelL: 0,
+                outChannelR: 1
+            )
+            let entryB = RenderTrackEntry(
+                trackId: UUID(),
+                leftPtr: UnsafePointer(bufB.floatChannelData![0]),
+                rightPtr: UnsafePointer(bufB.floatChannelData![1]),
+                frameLength: nextTotalFrames,
+                gainL: 1.0,
+                gainR: 1.0,
+                isClickOrGuide: false,
+                isTimelineAligned: false,
+                outChannelL: 0,
+                outChannelR: 1
+            )
+            mixState.configure(
+                sampleRate: sampleRate,
+                totalDuration: Double(totalFrames) / sampleRate,
+                slices: [RenderTimelineSlice(timelineStartFrame: 0, timelineEndFrame: totalFrames, sourceStartFrame: 0)],
+                tracks: [entryA],
+                retainedBuffers: [bufA, bufB],
+                loopActive: false,
+                loopIsSingle: false,
+                loopStart: 0.0,
+                loopEnd: 0.0,
+                masterGain: 1.0,
+                transitionMode: mode,
+                transitionStartFrame: transitionStartFrame,
+                nextTotalTimelineFrames: nextTotalFrames,
+                nextSlices: [RenderTimelineSlice(timelineStartFrame: 0, timelineEndFrame: nextTotalFrames, sourceStartFrame: 0)],
+                nextTracks: [entryB]
+            )
+            mixState.setPlaying(true)
+
+            let frameCount = 512
+            var c0 = [Float](repeating: 0.0, count: frameCount)
+            var c1 = [Float](repeating: 0.0, count: frameCount)
+            let ablSize = MemoryLayout<AudioBufferList>.size + MemoryLayout<AudioBuffer>.size
+            let rawABL = UnsafeMutableRawPointer.allocate(byteCount: ablSize, alignment: MemoryLayout<AudioBufferList>.alignment)
+            defer { rawABL.deallocate() }
+            let abl = rawABL.bindMemory(to: AudioBufferList.self, capacity: 1)
+
+            // Render 4 blocks of 512 frames = 2048 frames (exact end of Song A)
+            for _ in 0..<4 {
+                abl.pointee.mNumberBuffers = 2
+                c0.withUnsafeMutableBufferPointer { p0 in
+                    c1.withUnsafeMutableBufferPointer { p1 in
+                        let ablPtr = UnsafeMutableAudioBufferListPointer(abl)
+                        ablPtr[0].mNumberChannels = 1
+                        ablPtr[0].mDataByteSize = UInt32(frameCount * MemoryLayout<Float>.size)
+                        ablPtr[0].mData = UnsafeMutableRawPointer(p0.baseAddress!)
+                        ablPtr[1].mNumberChannels = 1
+                        ablPtr[1].mDataByteSize = UInt32(frameCount * MemoryLayout<Float>.size)
+                        ablPtr[1].mData = UnsafeMutableRawPointer(p1.baseAddress!)
+                        var isSil: ObjCBool = false
+                        _ = mixState.render(isSilence: &isSil, frameCount: frameCount, audioBufferList: abl)
+                    }
+                }
+            }
+
+            let status = mixState.pollStatus()
+            let expectedSeconds = Double(totalFrames - transitionStartFrame) / sampleRate
+            #expect(status.transitionedToNextSong)
+            #expect(!status.reachedEnd)
+            #expect(!status.atOrPastEnd)
+            #expect(abs(status.currentSeconds - expectedSeconds) < 1e-6)
+        }
+    }
 }

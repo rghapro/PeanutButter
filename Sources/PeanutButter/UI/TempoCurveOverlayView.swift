@@ -83,13 +83,7 @@ struct TempoCurveScrollingOverlay: View {
     private let accentAmber = Color(red: 0.98, green: 0.68, blue: 0.18)
 
     private func displayTime(forSourceTime sourceTime: TimeInterval) -> TimeInterval {
-        if let sec = engine.currentSong.sections.first(where: {
-            sourceTime >= $0.sourceAudioStartTime - 0.01 &&
-            sourceTime <= $0.sourceAudioStartTime + $0.duration + 0.01
-        }) {
-            return sec.startTime + (sourceTime - sec.sourceAudioStartTime)
-        }
-        return sourceTime
+        engine.displayTime(forSourceAudioTime: sourceTime)
     }
 
     private func xForSourceTime(_ sourceTime: TimeInterval) -> CGFloat {

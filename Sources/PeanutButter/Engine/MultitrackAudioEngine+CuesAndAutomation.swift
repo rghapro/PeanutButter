@@ -38,6 +38,48 @@ extension MultitrackAudioEngine {
             precomputedSubdivisionMarkers = subs
         }
         beatGridVersion &+= 1
+        cachedEditBeatGridKey = nil
+    }
+
+    public func timelineBeatGrid(
+        forEditMode isEditMode: Bool,
+        totalDuration: TimeInterval
+    ) -> (all: [BeatGridMarker], downbeats: [BeatGridMarker], subdivisions: [BeatGridMarker]) {
+        if !isEditMode {
+            if !cachedEffectiveBeatGrid.isEmpty {
+                return (cachedEffectiveBeatGrid, precomputedDownbeatMarkers, precomputedSubdivisionMarkers)
+            }
+            let grid = currentSong.effectiveBeatGrid(totalDuration: totalDuration)
+            return (grid, grid.filter { $0.isDownbeat }, grid.filter { !$0.isDownbeat })
+        }
+        let secs = displaySections
+        let effectiveDur = max(totalDuration, secs.map { $0.endTime }.max() ?? 0.0)
+        let key = EditBeatGridCacheKey(
+            songId: currentSong.id,
+            beatGridVersion: beatGridVersion,
+            sections: secs,
+            durationQ: Int((effectiveDur * 10.0).rounded())
+        )
+        if cachedEditBeatGridKey == key {
+            return (cachedEditBeatGrid, cachedEditDownbeatMarkers, cachedEditSubdivisionMarkers)
+        }
+        let grid = currentSong.effectiveBeatGrid(totalDuration: effectiveDur, sectionsOverride: secs)
+        var downbeats: [BeatGridMarker] = []
+        var subs: [BeatGridMarker] = []
+        downbeats.reserveCapacity(grid.count / 4)
+        subs.reserveCapacity(grid.count)
+        for marker in grid {
+            if marker.isDownbeat {
+                downbeats.append(marker)
+            } else {
+                subs.append(marker)
+            }
+        }
+        cachedEditBeatGridKey = key
+        cachedEditBeatGrid = grid
+        cachedEditDownbeatMarkers = downbeats
+        cachedEditSubdivisionMarkers = subs
+        return (grid, downbeats, subs)
     }
 
     public func rebuildCachedActiveAutomation() {

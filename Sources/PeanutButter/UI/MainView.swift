@@ -1985,6 +1985,8 @@ public struct MainView: View {
         let cardGap: CGFloat = 12.0
         let cardWidth: CGFloat = 226.0
         let cardStride: CGFloat = cardWidth + cardGap
+        let horizontalOuterPadding: CGFloat = 16.0
+        let rightTransitionAllowance: CGFloat = 26.0 // 20pt transition pill overhang + 6pt breathing room
         
         return ScrollView(.horizontal, showsIndicators: false) {
             ZStack(alignment: .topLeading) {
@@ -2346,9 +2348,22 @@ public struct MainView: View {
                     .padding(.top, 0)
                 }
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, horizontalOuterPadding)
             .padding(.top, 2)
             .padding(.bottom, 12)
+            .background(
+                SetlistCarouselAutoScroller(
+                    activeIndex: engine.currentSongIndex,
+                    activeSongId: engine.currentSetlist.songs.indices.contains(engine.currentSongIndex)
+                        ? engine.currentSetlist.songs[engine.currentSongIndex].id
+                        : nil,
+                    songCount: engine.currentSetlist.songs.count,
+                    cardWidth: cardWidth,
+                    cardStride: cardStride,
+                    horizontalOuterPadding: horizontalOuterPadding,
+                    rightTransitionAllowance: rightTransitionAllowance
+                )
+            )
         }
         .background(Color(red: 0.11, green: 0.12, blue: 0.13))
         .disabled(engine.trimmingSection != nil)
@@ -3045,6 +3060,13 @@ public struct MainView: View {
                     engine.newSession()
                     showStatus("New Blank Session")
                     return nil
+                case "j":
+                    if FloatingEditorWindowController.shared.isOpen(key: FloatingEditorWindowController.chordProEditorWindowKey) {
+                        _ = FloatingEditorWindowController.shared.bringToFront(key: FloatingEditorWindowController.chordProEditorWindowKey)
+                    } else if !engine.currentSong.title.isEmpty {
+                        FloatingEditorWindowController.presentChordChartEditor(engine: engine, songId: engine.currentSong.id)
+                    }
+                    return nil
                 case "z":
                     if event.modifierFlags.contains(.shift) {
                         if engine.canRedo {
@@ -3496,6 +3518,130 @@ private struct MixerScrollTracker: NSViewRepresentable {
     func updateNSView(_ nsView: ScrollObservingNSView, context: Context) {
         if nsView.observedClipView == nil {
             nsView.attachObserver()
+        }
+    }
+}
+
+/// Automatically scrolls the horizontal setlist song carousel (`NSScrollView`) so the active song card
+/// is cleanly visible with consistent `16pt` left margin and `26pt` right transition-pill allowance.
+private struct SetlistCarouselAutoScroller: NSViewRepresentable {
+    let activeIndex: Int
+    let activeSongId: UUID?
+    let songCount: Int
+    let cardWidth: CGFloat
+    let cardStride: CGFloat
+    let horizontalOuterPadding: CGFloat
+    let rightTransitionAllowance: CGFloat
+
+    func makeNSView(context: Context) -> SetlistCarouselScrollerNSView {
+        SetlistCarouselScrollerNSView()
+    }
+
+    func updateNSView(_ nsView: SetlistCarouselScrollerNSView, context: Context) {
+        nsView.update(
+            activeIndex: activeIndex,
+            activeSongId: activeSongId,
+            songCount: songCount,
+            cardWidth: cardWidth,
+            cardStride: cardStride,
+            horizontalOuterPadding: horizontalOuterPadding,
+            rightTransitionAllowance: rightTransitionAllowance
+        )
+    }
+}
+
+private final class SetlistCarouselScrollerNSView: NSView {
+    private var lastScrolledIndex: Int?
+    private var lastScrolledSongId: UUID?
+    private var pendingParams: (
+        activeIndex: Int,
+        activeSongId: UUID?,
+        songCount: Int,
+        cardWidth: CGFloat,
+        cardStride: CGFloat,
+        horizontalOuterPadding: CGFloat,
+        rightTransitionAllowance: CGFloat
+    )?
+
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        flushPendingIfReady()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        flushPendingIfReady()
+    }
+
+    func update(
+        activeIndex: Int,
+        activeSongId: UUID?,
+        songCount: Int,
+        cardWidth: CGFloat,
+        cardStride: CGFloat,
+        horizontalOuterPadding: CGFloat,
+        rightTransitionAllowance: CGFloat
+    ) {
+        guard activeIndex != lastScrolledIndex || activeSongId != lastScrolledSongId else { return }
+        pendingParams = (
+            activeIndex,
+            activeSongId,
+            songCount,
+            cardWidth,
+            cardStride,
+            horizontalOuterPadding,
+            rightTransitionAllowance
+        )
+        flushPendingIfReady()
+    }
+
+    private func flushPendingIfReady() {
+        guard let params = pendingParams else { return }
+        guard params.songCount > 0, params.activeIndex >= 0, params.activeIndex < params.songCount else { return }
+        guard let sv = enclosingScrollView,
+              let clipView = sv.contentView as NSClipView?,
+              clipView.bounds.width > 1.0,
+              let docWidth = sv.documentView?.bounds.width,
+              docWidth > 1.0 else {
+            DispatchQueue.main.async { [weak self] in
+                self?.flushPendingIfReady()
+            }
+            return
+        }
+
+        let animated = (lastScrolledIndex != nil)
+        lastScrolledIndex = params.activeIndex
+        lastScrolledSongId = params.activeSongId
+        pendingParams = nil
+
+        let visibleMinX = clipView.bounds.origin.x
+        let visibleWidth = clipView.bounds.width
+        let visibleMaxX = visibleMinX + visibleWidth
+        let maxScrollX = max(0.0, docWidth - visibleWidth)
+
+        let desiredLeft = CGFloat(params.activeIndex) * params.cardStride
+        let desiredRight = desiredLeft + params.horizontalOuterPadding + params.cardWidth + params.rightTransitionAllowance
+
+        var targetX: CGFloat?
+        if desiredLeft < visibleMinX - 0.5 {
+            targetX = max(0.0, min(maxScrollX, desiredLeft))
+        } else if desiredRight > visibleMaxX + 0.5 {
+            targetX = max(0.0, min(maxScrollX, desiredRight - visibleWidth))
+        }
+
+        guard let finalX = targetX, abs(finalX - visibleMinX) > 0.5 else { return }
+
+        if animated {
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.25
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                clipView.animator().setBoundsOrigin(NSPoint(x: finalX, y: clipView.bounds.origin.y))
+            }, completionHandler: {
+                sv.reflectScrolledClipView(clipView)
+            })
+        } else {
+            clipView.setBoundsOrigin(NSPoint(x: finalX, y: clipView.bounds.origin.y))
+            sv.reflectScrolledClipView(clipView)
         }
     }
 }

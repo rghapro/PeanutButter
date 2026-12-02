@@ -1156,6 +1156,14 @@ public final class RealTimeMixEngineState: @unchecked Sendable {
         os_unfair_lock_unlock(&lock)
     }
     
+    public var hasStagedSeamlessTransition: Bool {
+        os_unfair_lock_lock(&lock)
+        let staged = !loopActive && nextTracksCount > 0 && nextTotalTimelineFrames > 0 &&
+            (transitionMode == .autoLink || transitionMode == .overlap || transitionMode == .crossfade)
+        os_unfair_lock_unlock(&lock)
+        return staged
+    }
+
     public func pollStatus() -> (currentSeconds: TimeInterval, completedSingleLoop: Bool, didRepeatSingleLoop: Bool, reachedEnd: Bool, transitionedToNextSong: Bool, didJumpToQueuedSection: Bool, isPreRollActive: Bool, preRollTargetSeconds: TimeInterval, engineIsPlaying: Bool, atOrPastEnd: Bool) {
         os_unfair_lock_lock(&lock)
         let sr = sampleRate > 0 ? sampleRate : 44100.0
@@ -1168,7 +1176,9 @@ public final class RealTimeMixEngineState: @unchecked Sendable {
         let isPreRolling = preRollActive && currentTimelineFrame < preRollTargetDownbeatFrame
         let targetSec = Double(preRollTargetDownbeatFrame) / sr
         let stillPlaying = isPlaying
-        let atEnd = totalTimelineFrames > 0 && currentTimelineFrame >= totalTimelineFrames
+        let stagedSeamless = !loopActive && nextTracksCount > 0 && nextTotalTimelineFrames > 0 &&
+            (transitionMode == .autoLink || transitionMode == .overlap || transitionMode == .crossfade)
+        let atEnd = !stagedSeamless && totalTimelineFrames > 0 && currentTimelineFrame >= totalTimelineFrames
         didCompleteSingleLoop = false
         didTriggerSingleLoopRepeat = false
         didReachEndOfSong = false
@@ -1808,6 +1818,32 @@ public final class RealTimeMixEngineState: @unchecked Sendable {
                         playhead += Int64(stepFrames)
                         outOffset += stepFrames
                         framesRemaining -= stepFrames
+                    }
+
+                    // Handle exact buffer-boundary promotion when the final chunk advances playhead to == totalFrames
+                    if playhead >= totalFrames && !hitEndOfSong && !promotedToNextSong &&
+                        !localLoopActive && activeNextTracksCount > 0 && localNextTotalFrames > 0 &&
+                        (localTransitionMode == .autoLink || localTransitionMode == .overlap || localTransitionMode == .crossfade) {
+                        let preEndPlayhead = playhead
+                        if localTransitionMode == .autoLink {
+                            playhead = 0
+                        } else {
+                            playhead = max(0, playhead - localTransitionStartFrame)
+                        }
+                        promotionOutOffset = frameCount
+                        prePromotionEndPlayhead = preEndPlayhead
+                        postPromotionStartPlayhead = playhead
+                        activeTracksPtr = activeNextTracksPtr
+                        activeTracksCount = activeNextTracksCount
+                        activeSlicesPtr = activeNextSlicesPtr
+                        activeSlicesCount = activeNextSlicesCount
+                        totalFrames = localNextTotalFrames
+                        activeNextTracksCount = 0
+                        activeNextSlicesCount = 0
+                        localNextTotalFrames = 0
+                        localTransitionMode = .cueNextSong
+                        promotedToNextSong = true
+                        hasPromotedInBuffer = true
                     }
                 }
 

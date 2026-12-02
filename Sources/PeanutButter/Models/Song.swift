@@ -1490,11 +1490,13 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
     
     /// Builds the effective beat grid in arrangement timeline coordinates, incorporating mid-song
     /// `timeSignatureChanges`, rearranged/trimmed sections, and Click Sections.
-    public func effectiveBeatGrid(totalDuration: TimeInterval) -> [BeatGridMarker] {
-        let srcGrid = sourceBeatGrid(upToDuration: totalDuration)
+    public func effectiveBeatGrid(totalDuration: TimeInterval, sectionsOverride: [SongSection]? = nil) -> [BeatGridMarker] {
+        let activeSections = sectionsOverride ?? sections
+        let sortedSections = activeSections.sorted { $0.startTime < $1.startTime }
+        let gridEnd = max(totalDuration, sortedSections.map { $0.sourceAudioStartTime + $0.duration }.max() ?? 0.0)
+        let srcGrid = sourceBeatGrid(upToDuration: gridEnd)
         guard !srcGrid.isEmpty else { return [] }
         
-        let sortedSections = sections.sorted { $0.startTime < $1.startTime }
         let isLinear = sortedSections.isEmpty || sortedSections.allSatisfy {
             !$0.effectiveIsClickSection && abs($0.startTime - $0.sourceAudioStartTime) < 0.008
         }
@@ -1621,6 +1623,97 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
             }
         }
         return true
+    }
+
+    /// Reconstructs pristine, un-trimmed Default sections while preserving any labeled section
+    /// boundaries the user added on top of a coarser baseline (e.g. a single `Count Off` default).
+    public static func restoredDefaultSectionsPreservingLabels(
+        defaultSections: [SongSection],
+        currentSections: [SongSection]
+    ) -> [SongSection] {
+        guard !defaultSections.isEmpty else { return currentSections }
+
+        var uniqueLabeled: [SongSection] = []
+        for sec in currentSections.filter({ !$0.effectiveIsClickSection }).sorted(by: { $0.sourceAudioStartTime < $1.sourceAudioStartTime }) {
+            if let last = uniqueLabeled.last, abs(last.sourceAudioStartTime - sec.sourceAudioStartTime) <= 0.15 {
+                continue
+            }
+            uniqueLabeled.append(sec)
+        }
+
+        var result: [SongSection] = []
+        for def in defaultSections {
+            let defStart = def.baseAudioStartTime
+            let defEnd = defStart + def.baseDuration
+            guard defEnd > defStart + 0.02 else { continue }
+
+            let startMatch = uniqueLabeled.first { abs($0.sourceAudioStartTime - defStart) <= 0.15 }
+            let interiorMatches = uniqueLabeled.filter {
+                $0.sourceAudioStartTime > defStart + 0.15 && $0.sourceAudioStartTime < defEnd - 0.15
+            }
+
+            if interiorMatches.isEmpty {
+                let tpl = (defaultSections.count == 1 &&
+                           def.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "count off")
+                    ? (startMatch ?? def)
+                    : def
+                let dur = def.baseDuration
+                result.append(SongSection(
+                    id: def.id,
+                    name: tpl.name,
+                    abbreviation: tpl.abbreviation,
+                    startTime: defStart,
+                    audioStartTime: defStart,
+                    duration: dur,
+                    startMeasure: def.startMeasure,
+                    measureCount: def.measureCount,
+                    originalAudioStartTime: defStart,
+                    originalDuration: dur,
+                    leadingTrimDuration: 0.0,
+                    trailingTrimDuration: 0.0,
+                    playSectionGuideCue: tpl.playSectionGuideCue,
+                    playSectionCountIn: tpl.playSectionCountIn,
+                    includeNumberInGuide: tpl.includeNumberInGuide,
+                    isClickSection: def.isClickSection
+                ))
+            } else {
+                var cuts: [(start: TimeInterval, template: SongSection)] = [(defStart, startMatch ?? def)]
+                for m in interiorMatches {
+                    let prevName = cuts.last!.template.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    let curName = m.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if curName == prevName {
+                        continue
+                    }
+                    cuts.append((m.sourceAudioStartTime, m))
+                }
+                for i in 0..<cuts.count {
+                    let segStart = cuts[i].start
+                    let segEnd = (i + 1 < cuts.count) ? cuts[i + 1].start : defEnd
+                    let segDur = max(0.05, segEnd - segStart)
+                    let tpl = cuts[i].template
+                    let secId = (i == 0 && startMatch == nil) ? def.id : tpl.id
+                    result.append(SongSection(
+                        id: secId,
+                        name: tpl.name,
+                        abbreviation: tpl.abbreviation,
+                        startTime: segStart,
+                        audioStartTime: segStart,
+                        duration: segDur,
+                        startMeasure: 1,
+                        measureCount: tpl.measureCount,
+                        originalAudioStartTime: segStart,
+                        originalDuration: segDur,
+                        leadingTrimDuration: 0.0,
+                        trailingTrimDuration: 0.0,
+                        playSectionGuideCue: tpl.playSectionGuideCue,
+                        playSectionCountIn: tpl.playSectionCountIn,
+                        includeNumberInGuide: tpl.includeNumberInGuide,
+                        isClickSection: false
+                    ))
+                }
+            }
+        }
+        return result.isEmpty ? defaultSections : result
     }
     
     public init(
