@@ -576,8 +576,8 @@ struct Pass1AndPass2AuditTests {
             let track = StemTrack(id: trackId, name: "Synth", role: .stem)
             let buf = AVAudioPCMBuffer(pcmFormat: canonicalFormat, frameCapacity: 4096)!
             buf.frameLength = 4096
-            weakBuffer = buf
             engine.addTrack(track, with: buf, recalculateWaveform: false)
+            weakBuffer = engine.pristineMasterBuffers[trackId]
             engine.removeTrack(id: trackId)
         }
 
