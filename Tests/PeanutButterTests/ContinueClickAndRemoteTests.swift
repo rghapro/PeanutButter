@@ -422,4 +422,42 @@ struct ContinueClickAndRemoteTests {
         #expect(snapInf.isLoopActive)
         #expect(snapInf.loopMode == "infinite")
     }
+
+    @Test
+    func proPresenterSongStartFiresPlaylistAndItemBeforeDownbeatCue() {
+        let savedDisabledBuses = MIDICueEngine.shared.disabledBuses
+        let savedHook = MIDICueEngine.shared.onRawBytesSentForTesting
+        defer {
+            MIDICueEngine.shared.onRawBytesSentForTesting = savedHook
+            MIDICueEngine.shared.disabledBuses = savedDisabledBuses
+        }
+
+        MIDICueEngine.shared.disabledBuses.remove(.lyrics)
+
+        let lock = NSLock()
+        var noteOns: [(note: UInt8, velocity: UInt8)] = []
+        MIDICueEngine.shared.onRawBytesSentForTesting = { bytes, bus in
+            guard bus == .lyrics, bytes.count == 3, (bytes[0] & 0xF0) == 0x90 else { return }
+            lock.lock()
+            noteOns.append((bytes[1], bytes[2]))
+            lock.unlock()
+        }
+
+        MIDICueEngine.shared.fireProPresenterSongStart(playlist: 2, playlistItem: 5)
+        MIDICueEngine.shared.fire(cue: MIDICue(
+            time: 0.0,
+            bus: .lyrics,
+            messageType: .note,
+            primaryValue: 19,
+            secondaryValue: 1,
+            disableLoop: false,
+            cueDescription: "G-1 Downbeat"
+        ))
+        MIDICueEngine.shared.flushQueueForTesting()
+
+        #expect(noteOns.count == 3)
+        #expect(noteOns[0].note == 17 && noteOns[0].velocity == 2)
+        #expect(noteOns[1].note == 18 && noteOns[1].velocity == 5)
+        #expect(noteOns[2].note == 19 && noteOns[2].velocity == 1)
+    }
 }

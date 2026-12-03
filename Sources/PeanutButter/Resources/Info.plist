@@ -13,9 +13,9 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.4.1</string>
+    <string>1.4.2</string>
     <key>CFBundleVersion</key>
-    <string>18</string>
+    <string>19</string>
     <key>NSUpdateSecurityPolicy</key>
     <dict>
         <key>AllowProcesses</key>

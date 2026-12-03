@@ -1365,6 +1365,7 @@ extension MultitrackAudioEngine {
         // Fire any MIDI Cues crossed during this tick (suppressed during pre-roll so prior section cues do not trigger)
         if !isPreRollActive && !isMIDIMuted && !currentSong.midiCues.isEmpty {
             let cues = currentSong.midiCues
+            var matched: [MIDICue] = []
             if currentSec >= prevSec {
                 let includeStart = (prevSec == scheduledStartOffset)
                 for cue in cues {
@@ -1374,7 +1375,7 @@ extension MultitrackAudioEngine {
                     if hit {
                         if isLoopActive && cue.disableLoop { continue }
                         if isMIDICueTrimmedOut(cue) { continue }
-                        MIDICueEngine.shared.fire(cue: cue)
+                        matched.append(cue)
                     }
                 }
             } else if isLoopActive, let loopSec = loopedSection {
@@ -1383,9 +1384,15 @@ extension MultitrackAudioEngine {
                     if (cue.time > prevSec && cue.time <= loopSec.endTime) ||
                        (cue.time >= loopSec.startTime - 0.002 && cue.time <= currentSec) {
                         if isMIDICueTrimmedOut(cue) { continue }
-                        MIDICueEngine.shared.fire(cue: cue)
+                        matched.append(cue)
                     }
                 }
+            }
+            if matched.count > 1 {
+                matched.sort { $0.time < $1.time }
+            }
+            for cue in matched {
+                MIDICueEngine.shared.fire(cue: cue)
             }
         }
         
@@ -2083,8 +2090,11 @@ extension MultitrackAudioEngine {
                 playlist: currentSong.proPresenterPlaylist,
                 playlistItem: currentSong.proPresenterPlaylistItem
             )
-            // Fire any MIDI cues in `[0, currentSeconds]` that occurred during the transition
-            for cue in currentSong.midiCues where cue.time >= 0.0 && cue.time <= currentSeconds {
+            // Fire any MIDI cues in `[0, currentSeconds]` that occurred during the transition in timeline order
+            let catchUpCues = currentSong.midiCues
+                .filter { $0.time >= 0.0 && $0.time <= currentSeconds }
+                .sorted { $0.time < $1.time }
+            for cue in catchUpCues {
                 MIDICueEngine.shared.fire(cue: cue)
             }
         }

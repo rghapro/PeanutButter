@@ -250,7 +250,9 @@ public final class MIDICueEngine: ObservableObject, @unchecked Sendable {
         return "MIDI Output Device"
     }
     
-    /// Fires ProPresenter Playlist (`F-1` = Note 17) and/or ProPresenter Playlist Item (`F#-1` = Note 18) when a song starts
+    /// Fires ProPresenter Playlist (`F-1` = Note 17) and/or ProPresenter Playlist Item (`F#-1` = Note 18) when a song starts.
+    /// Both cues are enqueued synchronously in strict FIFO order on the MIDI queue so any downbeat cues fired right after
+    /// cannot jump ahead of Playlist or Playlist Item.
     public func fireProPresenterSongStart(playlist: Int?, playlistItem: Int?) {
         let validPlaylist = (playlist != nil && playlist! >= 1 && playlist! <= 127) ? playlist! : nil
         let validItem = (playlistItem != nil && playlistItem! >= 1 && playlistItem! <= 127) ? playlistItem! : nil
@@ -272,19 +274,16 @@ public final class MIDICueEngine: ObservableObject, @unchecked Sendable {
         
         if let item = validItem {
             // F#-1 is MIDI Note 18 (ProPresenter Playlist Item)
-            let delay: TimeInterval = (validPlaylist != nil) ? 0.035 : 0.0
-            queue.asyncAfter(deadline: .now() + delay) { [weak self] in
-                let itemCue = MIDICue(
-                    time: 0,
-                    bus: .lyrics,
-                    messageType: .note,
-                    primaryValue: 18,
-                    secondaryValue: item,
-                    disableLoop: false,
-                    cueDescription: "ProPresenter Playlist Item \(item)"
-                )
-                self?.fire(cue: itemCue)
-            }
+            let itemCue = MIDICue(
+                time: 0,
+                bus: .lyrics,
+                messageType: .note,
+                primaryValue: 18,
+                secondaryValue: item,
+                disableLoop: false,
+                cueDescription: "ProPresenter Playlist Item \(item)"
+            )
+            fire(cue: itemCue)
         }
     }
     
@@ -324,6 +323,12 @@ public final class MIDICueEngine: ObservableObject, @unchecked Sendable {
         }
     }
     
+    internal var onRawBytesSentForTesting: (([UInt8], MIDIBus) -> Void)?
+
+    internal func flushQueueForTesting() {
+        queue.sync {}
+    }
+
     private func sendRawBytes(
         _ bytes: [UInt8],
         bus: MIDIBus,
@@ -331,6 +336,7 @@ public final class MIDICueEngine: ObservableObject, @unchecked Sendable {
         snapshotDestinations: [MIDIOutputDestination]
     ) {
         guard !bytes.isEmpty else { return }
+        onRawBytesSentForTesting?(bytes, bus)
         var packetList = MIDIPacketList()
         let packet = MIDIPacketListInit(&packetList)
         _ = MIDIPacketListAdd(&packetList, MemoryLayout<MIDIPacketList>.size, packet, 0, bytes.count, bytes)
