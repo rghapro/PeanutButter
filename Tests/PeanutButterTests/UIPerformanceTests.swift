@@ -171,4 +171,72 @@ struct UIPerformanceTests {
         #expect(abs(clickTrack.volume - 0.80) < 1e-5)
         #expect(abs(guideTrack.volume - 0.80) < 1e-5)
     }
+
+    @Test
+    @MainActor
+    func clickAndGuideSubdivisionFaderInteractiveDragZeroInvalidationUntilCommit() async throws {
+        let defaults = UserDefaults.standard
+        let savedLastSession = defaults.object(forKey: "Playback_LastSessionPath")
+        defaults.removeObject(forKey: "Playback_LastSessionPath")
+        defer {
+            if let v = savedLastSession {
+                defaults.set(v, forKey: "Playback_LastSessionPath")
+            } else {
+                defaults.removeObject(forKey: "Playback_LastSessionPath")
+            }
+        }
+
+        let engine = MultitrackAudioEngine()
+        engine.cancelAllSessionBackgroundTasks()
+        defer { engine.cancelAllSessionBackgroundTasks() }
+
+        let song = Song(
+            title: "Click/Guide Drag Perf",
+            artist: "Test",
+            bpm: 120.0,
+            originalBPM: 120.0,
+            musicalKey: "C",
+            sections: [SongSection(name: "Intro", startTime: 0, duration: 2.0)],
+            announceSongEnabled: false,
+            clickSource: .generated,
+            guideSource: .generated
+        )
+        engine.currentSetlist = Setlist(name: "Perf Set", songs: [song])
+        engine.selectSongInSetlist(at: 0)
+        engine.ensureClickAndGuideTracksExist()
+        let settledDeadline = Date().addingTimeInterval(3.0)
+        while (engine.isGeneratingClick || engine.isGeneratingGuide) && Date() < settledDeadline {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        engine.markSessionSaved()
+
+        let initialAccentVolume = engine.currentSong.clickAccentVolume
+        var engineInvalidations = 0
+        let cancellable = engine.objectWillChange.sink { _ in
+            engineInvalidations += 1
+        }
+        defer { cancellable.cancel() }
+
+        for step in 0..<120 {
+            let v = 0.20 + Float(step) * (0.70 / 119.0)
+            engine.setClickSubdivisionVolume(subdivision: .accent, volume: v, commit: false)
+            engine.setGuideSubChannelVolume(channel: .sections, volume: v, commit: false)
+        }
+
+        // Allow any silent live-drag click regen to complete without invalidating engine
+        try? await Task.sleep(nanoseconds: 120_000_000)
+
+        #expect(engineInvalidations == 0, "Live Click & Guide subdivision fader drags must not fire engine.objectWillChange")
+        #expect(!engine.hasUnsavedChanges, "Live Click & Guide drags must not mark session dirty before release")
+        #expect(abs(engine.currentSong.clickAccentVolume - initialAccentVolume) < 1e-5)
+        #expect(abs(engine.currentSong.guideSectionsVolume - 0.80) < 1e-5)
+
+        engine.setClickSubdivisionVolume(subdivision: .accent, volume: 0.42, commit: true)
+        engine.setGuideSubChannelVolume(channel: .sections, volume: 0.35, commit: true)
+
+        #expect(engineInvalidations >= 1)
+        #expect(abs(engine.currentSong.clickAccentVolume - 0.42) < 1e-5)
+        #expect(abs(engine.currentSong.guideSectionsVolume - 0.35) < 1e-5)
+        #expect(engine.hasUnsavedChanges)
+    }
 }

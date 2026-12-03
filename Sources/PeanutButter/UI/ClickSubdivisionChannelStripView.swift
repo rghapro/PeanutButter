@@ -9,6 +9,7 @@ public struct ClickSubdivisionChannelStripView: View {
     // Fader calibration: 0.0 = -inf, 0.80 = 0.0 dB (unity), 1.0 = +6.0 dB
     private let capHeight: CGFloat = 34
     private let capWidth: CGFloat = 42
+    @State private var draggingVolume: Float? = nil
     
     public init(subdivision: ClickSubdivision, engine: MultitrackAudioEngine) {
         self.subdivision = subdivision
@@ -25,6 +26,9 @@ public struct ClickSubdivisionChannelStripView: View {
     }
     
     private var volume: Float {
+        if let draggingVolume {
+            return draggingVolume
+        }
         switch subdivision {
         case .accent: return engine.currentSong.clickAccentVolume
         case .quarter: return engine.currentSong.clickQuarterVolume
@@ -43,7 +47,10 @@ public struct ClickSubdivisionChannelStripView: View {
     }
 
     private var isEffectivelyMuted: Bool {
-        !isSubdivisionEnabled || volume < 0.001
+        if let draggingVolume {
+            return draggingVolume < 0.001
+        }
+        return !isSubdivisionEnabled || volume < 0.001
     }
 
     private var isSoloed: Bool {
@@ -143,6 +150,7 @@ public struct ClickSubdivisionChannelStripView: View {
                     .position(x: slotWidth / 2, y: currentY)
                     .onTapGesture(count: 2) {
                         // Double-click resets to default fader level
+                        draggingVolume = nil
                         engine.setClickSubdivisionVolume(subdivision: subdivision, volume: engine.defaultChannelFaderLevel, commit: true)
                     }
                 }
@@ -153,13 +161,15 @@ public struct ClickSubdivisionChannelStripView: View {
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
                             let clampedY = max(capHeight / 2, min(slotHeight - capHeight / 2, value.location.y))
-                            let norm = 1.0 - Float((clampedY - capHeight / 2) / travel)
-                            engine.setClickSubdivisionVolume(subdivision: subdivision, volume: max(0.0, min(1.0, norm)), commit: false)
+                            let norm = max(0.0, min(1.0, 1.0 - Float((clampedY - capHeight / 2) / travel)))
+                            draggingVolume = norm
+                            engine.setClickSubdivisionVolume(subdivision: subdivision, volume: norm, commit: false)
                         }
                         .onEnded { value in
                             let clampedY = max(capHeight / 2, min(slotHeight - capHeight / 2, value.location.y))
-                            let norm = 1.0 - Float((clampedY - capHeight / 2) / travel)
-                            engine.setClickSubdivisionVolume(subdivision: subdivision, volume: max(0.0, min(1.0, norm)), commit: true)
+                            let norm = max(0.0, min(1.0, 1.0 - Float((clampedY - capHeight / 2) / travel)))
+                            draggingVolume = nil
+                            engine.setClickSubdivisionVolume(subdivision: subdivision, volume: norm, commit: true)
                         }
                 )
             }

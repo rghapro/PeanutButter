@@ -1,9 +1,10 @@
 import SwiftUI
 import AppKit
+import PDFKit
 import UniformTypeIdentifiers
 import JellyChartKit
 
-/// Windowed editor for importing, editing, mapping, and previewing a song's Jelly chord chart.
+/// Windowed editor for importing, editing, mapping, and previewing a song's Jelly charts & instrument parts.
 public struct SongChartEditorSheetView: View {
     @ObservedObject var engine: MultitrackAudioEngine
     let songId: UUID
@@ -16,9 +17,19 @@ public struct SongChartEditorSheetView: View {
     }
 
     @State private var selectedTab: EditorTab = .editSource
+    @State private var variants: [SongChartVariant] = []
+    @State private var selectedVariantId: UUID? = nil
+
     @State private var sourceText: String = ""
     @State private var workingChart: SongChart
     @State private var workingPdfData: Data?
+    @State private var workingMusicXmlData: Data?
+    @State private var workingMusicXmlInfo: MusicXMLImportResult? = nil
+    @State private var variantNameText: String = ""
+    @State private var variantPartNames: [String] = []
+    @State private var cachedPdfPageImages: [NSImage] = []
+    @State private var cachedPdfDataHash: Int = 0
+
     @State private var baseKeyText: String
     @State private var previewTargetKey: String
     @State private var previewCapo: Int = 0
@@ -35,8 +46,7 @@ public struct SongChartEditorSheetView: View {
         self.onDismiss = onDismiss
 
         let song = engine.currentSetlist.songs.first(where: { $0.id == songId }) ?? engine.currentSong
-
-        let initialChart = song.chart ?? SongChart(
+        let initialChart = song.defaultChartVariant?.chart ?? song.chart ?? SongChart(
             title: song.title,
             artist: song.artist,
             baseKey: song.musicalKey,
@@ -44,7 +54,8 @@ public struct SongChartEditorSheetView: View {
             sections: []
         )
         _workingChart = State(initialValue: initialChart)
-        _workingPdfData = State(initialValue: song.chartPdfData)
+        _workingPdfData = State(initialValue: song.defaultChartVariant?.pdfData ?? song.chartPdfData)
+        _workingMusicXmlData = State(initialValue: song.defaultChartVariant?.musicXmlData)
         _baseKeyText = State(initialValue: initialChart.baseKey.isEmpty ? song.musicalKey : initialChart.baseKey)
         _previewTargetKey = State(initialValue: song.currentTransposedKey)
         _sourceText = State(initialValue: initialChart.sourceFormat == .structured && !initialChart.sections.isEmpty
@@ -68,22 +79,25 @@ public struct SongChartEditorSheetView: View {
     }
 
     private var arrangementRefs: [ArrangementSectionRef] {
-        targetSong.sections.map { sec in
-            ArrangementSectionRef(
-                id: sec.id,
-                name: sec.name,
-                abbreviation: sec.displayAbbreviation,
-                colorHex: sec.colorHex,
-                startTime: sec.startTime,
-                endTime: sec.endTime
-            )
-        }
+        targetSong.jellyArrangementSectionRefs()
+    }
+
+    private var selectedVariantIndex: Int? {
+        guard let id = selectedVariantId else { return nil }
+        return variants.firstIndex(where: { $0.id == id })
+    }
+
+    private var selectedIsDefault: Bool {
+        guard let idx = selectedVariantIndex else { return true }
+        return variants[idx].isDefault
     }
 
     public var body: some View {
         VStack(spacing: 0) {
             headerBar
             Divider().background(Color(white: 0.20))
+            variantStripBar
+            Divider().background(Color(white: 0.16))
             toolbarBar
             Divider().background(Color(white: 0.16))
 
@@ -162,19 +176,123 @@ public struct SongChartEditorSheetView: View {
         .background(Color(red: 0.13, green: 0.14, blue: 0.16))
     }
 
+    private var variantStripBar: some View {
+        VStack(spacing: 6) {
+            if variants.count > 1 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(variants) { variant in
+                            let isSelected = (variant.id == selectedVariantId)
+                            Button(action: { selectVariant(variant.id) }) {
+                                HStack(spacing: 5) {
+                                    if variant.isDefault {
+                                        Image(systemName: "star.fill")
+                                            .font(.system(size: 9))
+                                            .foregroundColor(Color(red: 0.98, green: 0.75, blue: 0.28))
+                                    }
+                                    Text(variant.name)
+                                        .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                                        .foregroundColor(.white)
+                                    Text(formatShortBadge(for: variant.chart.sourceFormat))
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .foregroundColor(Color(white: 0.75))
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Color(white: 0.22))
+                                        .cornerRadius(4)
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(isSelected ? Color(red: 0.18, green: 0.42, blue: 0.68) : Color(white: 0.16))
+                                .cornerRadius(6)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Menu("+ Add Chart / Part") {
+                    Button("New ChordPro Chart") { addBlankChordProVariant() }
+                    Button("Import ChordPro / TXT...") { addChordProVariantFromFile() }
+                    Button("Import PDF...") { addPDFVariantFromFile() }
+                    Button("Import MusicXML / MXL...") { addMusicXMLVariantFromFile() }
+                }
+                .menuStyle(.borderedButton)
+                .controlSize(.small)
+                .fixedSize()
+
+                if !variants.isEmpty {
+                    Text("Title:")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(.secondary)
+
+                    TextField("Chart Title", text: $variantNameText)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 180)
+                        .font(.system(size: 11))
+                        .onChange(of: variantNameText) { _ in
+                            guard !isHydrating else { return }
+                            updateActiveVariantInArray()
+                            scheduleAutoSave()
+                        }
+                }
+
+                Spacer()
+
+                if variants.count > 1 {
+                    if !selectedIsDefault {
+                        Button("Set Default") { setSelectedAsDefault() }
+                            .controlSize(.small)
+                    } else {
+                        Text("Default")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundColor(Color(red: 0.98, green: 0.75, blue: 0.28))
+                    }
+
+                    Button("Delete") { deleteSelectedVariant() }
+                        .controlSize(.small)
+                        .foregroundColor(Color(red: 0.98, green: 0.45, blue: 0.48))
+                }
+            }
+            .padding(.horizontal, 16)
+        }
+        .padding(.vertical, 7)
+        .background(Color(red: 0.11, green: 0.12, blue: 0.14))
+    }
+
+    private func formatShortBadge(for format: ChartSourceFormat) -> String {
+        switch format {
+        case .structured: return "ChordPro"
+        case .pdf: return "PDF"
+        case .musicXml: return "MusicXML"
+        }
+    }
+
     private var toolbarBar: some View {
         HStack(spacing: 10) {
-            Button("Import File...") { importFile() }
-            Button("Paste Clipboard") { pasteFromClipboard() }
-            Button("Attach PDF...") { attachPDF() }
-            if !workingChart.sections.isEmpty || workingPdfData != nil {
-                Button("Export .jellychart...") { exportJellyChart() }
+            if workingChart.sourceFormat == .musicXml {
+                Button("Replace MusicXML...") { attachMusicXML(createNewVariant: false) }
+            } else {
+                Button("Import File...") { importFile() }
+                Button("Paste Clipboard") { pasteFromClipboard() }
+                Button("Attach PDF...") { attachPDF() }
+                Button("Import MusicXML...") { attachMusicXML(createNewVariant: false) }
+            }
+
+            if !workingChart.sections.isEmpty || workingPdfData != nil || workingMusicXmlData != nil {
+                if workingChart.sourceFormat != .musicXml {
+                    Button("Export .jellychart...") { exportJellyChart() }
+                }
                 Button("Clear") {
                     reparseTask?.cancel()
                     reparseTask = nil
                     autoSaveTask?.cancel()
                     autoSaveTask = nil
                     workingChart = SongChart(
+                        id: workingChart.id,
                         title: targetSong.title,
                         artist: targetSong.artist,
                         baseKey: targetSong.musicalKey,
@@ -182,6 +300,9 @@ public struct SongChartEditorSheetView: View {
                         sections: []
                     )
                     workingPdfData = nil
+                    workingMusicXmlData = nil
+                    workingMusicXmlInfo = nil
+                    variantPartNames = []
                     isHydrating = true
                     sourceText = ""
                     isHydrating = false
@@ -214,7 +335,9 @@ public struct SongChartEditorSheetView: View {
 
     private var editSourceView: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if workingChart.sourceFormat == .pdf {
+            if workingChart.sourceFormat == .musicXml {
+                musicXMLOverviewView
+            } else if workingChart.sourceFormat == .pdf {
                 HStack {
                     Image(systemName: "doc.richtext")
                         .foregroundColor(Color(red: 0.28, green: 0.75, blue: 0.98))
@@ -273,6 +396,66 @@ public struct SongChartEditorSheetView: View {
         .padding(16)
     }
 
+    private var musicXMLOverviewView: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Image(systemName: "music.note.list")
+                    .font(.system(size: 16))
+                    .foregroundColor(Color(red: 0.28, green: 0.75, blue: 0.98))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(workingChart.musicXmlFilename ?? "score.musicxml")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.white)
+                    Text("\(ByteCountFormatter.string(fromByteCount: Int64(workingMusicXmlData?.count ?? 0), countStyle: .file)) • \(workingMusicXmlInfo?.totalMeasures ?? 0) measures")
+                        .font(.system(size: 11))
+                        .foregroundColor(Color(white: 0.65))
+                }
+                Spacer()
+                Button("Replace MusicXML File...") {
+                    attachMusicXML(createNewVariant: false)
+                }
+            }
+            .padding(12)
+            .background(Color(white: 0.16))
+            .cornerRadius(8)
+
+            if !variantPartNames.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Detected Score Parts")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(Color(white: 0.75))
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(variantPartNames, id: \.self) { part in
+                                Text(part)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Color(white: 0.20))
+                                    .cornerRadius(5)
+                            }
+                        }
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Section Measure Mapping")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(Color(white: 0.75))
+                Text("Use the Section Map tab above to assign Start and End measure numbers to each PeanutButter arrangement section (for example, Intro: 1 to 8, Verse 1: 9 to 16).")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(Color(white: 0.62))
+            }
+            .padding(12)
+            .background(Color(white: 0.13))
+            .cornerRadius(8)
+
+            Spacer()
+        }
+    }
+
     private func pdfAnchorRow(for section: ChartSection) -> some View {
         let existing = workingChart.pdfSectionAnchors.first(where: { $0.chartSectionId == section.id })
         let pageIndex = existing?.pageIndex ?? 0
@@ -309,7 +492,8 @@ public struct SongChartEditorSheetView: View {
 
     private func upsertPDFAnchor(sectionId: UUID, pageIndex: Int, normalizedY: Double) {
         if let idx = workingChart.pdfSectionAnchors.firstIndex(where: { $0.chartSectionId == sectionId }) {
-            workingChart.pdfSectionAnchors[idx] = PDFSectionAnchor(chartSectionId: sectionId, pageIndex: pageIndex, normalizedY: normalizedY)
+            workingChart.pdfSectionAnchors[idx].pageIndex = pageIndex
+            workingChart.pdfSectionAnchors[idx].normalizedY = normalizedY
         } else {
             workingChart.pdfSectionAnchors.append(PDFSectionAnchor(chartSectionId: sectionId, pageIndex: pageIndex, normalizedY: normalizedY))
         }
@@ -317,16 +501,55 @@ public struct SongChartEditorSheetView: View {
         scheduleAutoSave()
     }
 
+    private var pdfPreviewPagesView: some View {
+        ScrollView {
+            VStack(spacing: 14) {
+                if cachedPdfPageImages.isEmpty {
+                    Text("No PDF pages available to preview.")
+                        .font(.system(size: 12))
+                        .foregroundColor(Color(white: 0.55))
+                        .padding(32)
+                } else {
+                    ForEach(Array(cachedPdfPageImages.enumerated()), id: \.offset) { pageIndex, image in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Page \(pageIndex + 1)")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundColor(Color(white: 0.55))
+
+                            Image(nsImage: image)
+                                .resizable()
+                                .aspectRatio(contentMode: .fit)
+                                .background(Color.white)
+                                .cornerRadius(4)
+                                .shadow(color: .black.opacity(0.35), radius: 6, x: 0, y: 2)
+                        }
+                    }
+                }
+            }
+            .padding(16)
+        }
+    }
+
     private var sectionMapView: some View {
+        if workingChart.sourceFormat == .musicXml {
+            return AnyView(musicXMLSectionMapView)
+        }
         let resolved = SectionMapper.resolve(arrangementSections: arrangementRefs, chart: workingChart)
-        return ScrollView {
+        return AnyView(ScrollView {
             VStack(spacing: 8) {
                 ForEach(resolved) { item in
-                    HStack {
+                    let existingBinding = workingChart.sectionBindings.first(where: { $0.arrangementSectionId == item.arrangementSection.id })
+                    let fullChartSection = item.chartSection.flatMap { cs in
+                        workingChart.sections.first(where: { $0.id == cs.id })
+                    }
+                    let nonEmptyLineCount = fullChartSection?.lines.filter { $0.kind != .empty }.count ?? 0
+
+                    HStack(spacing: 8) {
                         Text(item.arrangementSection.name)
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundColor(.white)
-                            .frame(width: 180, alignment: .leading)
+                            .frame(width: 165, alignment: .leading)
+                            .lineLimit(1)
 
                         Text(item.matchReason.rawValue)
                             .font(.system(size: 10.5, weight: .medium))
@@ -336,7 +559,98 @@ public struct SongChartEditorSheetView: View {
                             .background(Color(white: 0.16))
                             .cornerRadius(5)
 
+                        if item.isSliced, let sliceLabel = item.sliceLabel {
+                            Text(sliceLabel)
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundColor(Color(red: 0.98, green: 0.78, blue: 0.25))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Color(red: 0.98, green: 0.78, blue: 0.25).opacity(0.15))
+                                .cornerRadius(5)
+                        }
+
                         Spacer()
+
+                        if let fullCS = fullChartSection, nonEmptyLineCount > 1 {
+                            let hasLineOverride = existingBinding?.startLineIndex != nil || existingBinding?.endLineIndex != nil
+                            let effStart = max(0, min(nonEmptyLineCount - 1, existingBinding?.startLineIndex ?? 0))
+                            let effEnd = max(effStart, min(nonEmptyLineCount - 1, existingBinding?.endLineIndex ?? (nonEmptyLineCount - 1)))
+                            let linesLabel: String = {
+                                guard hasLineOverride else { return "Lines: Auto" }
+                                return effStart == effEnd ? "Line \(effStart + 1)" : "Lines \(effStart + 1)–\(effEnd + 1)"
+                            }()
+
+                            Menu {
+                                Button("Auto (Full / Trim)") {
+                                    updateBindingLineRange(
+                                        arrangementSection: item.arrangementSection,
+                                        chartSectionId: fullCS.id,
+                                        startLineIndex: nil,
+                                        endLineIndex: nil
+                                    )
+                                }
+
+                                Divider()
+
+                                let mid = nonEmptyLineCount / 2
+                                Button("First Half (1–\(mid))") {
+                                    updateBindingLineRange(
+                                        arrangementSection: item.arrangementSection,
+                                        chartSectionId: fullCS.id,
+                                        startLineIndex: 0,
+                                        endLineIndex: max(0, mid - 1)
+                                    )
+                                }
+                                Button("Second Half (\(mid + 1)–\(nonEmptyLineCount))") {
+                                    updateBindingLineRange(
+                                        arrangementSection: item.arrangementSection,
+                                        chartSectionId: fullCS.id,
+                                        startLineIndex: min(nonEmptyLineCount - 1, mid),
+                                        endLineIndex: nonEmptyLineCount - 1
+                                    )
+                                }
+
+                                Divider()
+
+                                Menu("Start Line (\(effStart + 1))") {
+                                    ForEach(0..<nonEmptyLineCount, id: \.self) { idx in
+                                        Button("Line \(idx + 1)") {
+                                            let clampedEnd = max(idx, effEnd)
+                                            updateBindingLineRange(
+                                                arrangementSection: item.arrangementSection,
+                                                chartSectionId: fullCS.id,
+                                                startLineIndex: idx,
+                                                endLineIndex: clampedEnd
+                                            )
+                                        }
+                                    }
+                                }
+
+                                Menu("End Line (\(effEnd + 1))") {
+                                    ForEach(0..<nonEmptyLineCount, id: \.self) { idx in
+                                        Button("Line \(idx + 1)") {
+                                            let clampedStart = min(effStart, idx)
+                                            updateBindingLineRange(
+                                                arrangementSection: item.arrangementSection,
+                                                chartSectionId: fullCS.id,
+                                                startLineIndex: clampedStart,
+                                                endLineIndex: idx
+                                            )
+                                        }
+                                    }
+                                }
+                            } label: {
+                                Text(linesLabel)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(hasLineOverride ? Color(red: 0.98, green: 0.78, blue: 0.25) : Color(white: 0.75))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Color(white: 0.20))
+                                    .cornerRadius(5)
+                            }
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                        }
 
                         Picker("", selection: Binding<UUID?>(
                             get: {
@@ -360,7 +674,7 @@ public struct SongChartEditorSheetView: View {
                                 Text(cSec.name).tag(Optional(cSec.id))
                             }
                         }
-                        .frame(width: 220)
+                        .frame(width: 200)
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
@@ -369,15 +683,206 @@ public struct SongChartEditorSheetView: View {
                 }
             }
             .padding(16)
+        })
+    }
+
+    private func updateBindingLineRange(
+        arrangementSection: ArrangementSectionRef,
+        chartSectionId: UUID,
+        startLineIndex: Int?,
+        endLineIndex: Int?
+    ) {
+        if let idx = workingChart.sectionBindings.firstIndex(where: { $0.arrangementSectionId == arrangementSection.id }) {
+            workingChart.sectionBindings[idx].startLineIndex = startLineIndex
+            workingChart.sectionBindings[idx].endLineIndex = endLineIndex
+        } else if startLineIndex != nil || endLineIndex != nil {
+            workingChart.sectionBindings.append(SectionBinding(
+                arrangementSectionId: arrangementSection.id,
+                arrangementSectionName: arrangementSection.name,
+                chartSectionId: chartSectionId,
+                startLineIndex: startLineIndex,
+                endLineIndex: endLineIndex
+            ))
+        }
+        workingChart.refreshRevisionHash()
+        commitChartToEngine()
+    }
+
+    private var musicXMLSectionMapView: some View {
+        let sections = targetSong.sections
+        let totalMeasures = workingMusicXmlInfo?.totalMeasures ?? 0
+
+        return VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Button("Fill from Song Measures") {
+                    workingChart.musicXmlSectionAnchors = MusicXMLImporter.anchorsFromSongMeasures(
+                        arrangementSections: sections,
+                        totalMeasures: totalMeasures
+                    )
+                    workingChart.refreshRevisionHash()
+                    commitChartToEngine()
+                    statusMessage = "Filled measure ranges from song sections"
+                }
+                .controlSize(.small)
+
+                if let marks = workingMusicXmlInfo?.rehearsalMarks, !marks.isEmpty {
+                    Button("Auto-Detect from Rehearsal Marks") {
+                        let suggested = MusicXMLImporter.suggestedSectionAnchors(
+                            rehearsalMarks: marks,
+                            totalMeasures: totalMeasures,
+                            arrangementSections: sections
+                        )
+                        if suggested.isEmpty {
+                            statusMessage = "No matching rehearsal marks found"
+                        } else {
+                            workingChart.musicXmlSectionAnchors = suggested
+                            workingChart.refreshRevisionHash()
+                            commitChartToEngine()
+                            statusMessage = "Mapped \(suggested.count) section(s) from rehearsal marks"
+                        }
+                    }
+                    .controlSize(.small)
+                }
+
+                Spacer()
+
+                if totalMeasures > 0 {
+                    Text("\(totalMeasures) measures in score")
+                        .font(.system(size: 11))
+                        .foregroundColor(Color(white: 0.6))
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+
+            Divider().background(Color(white: 0.16))
+
+            ScrollView {
+                VStack(spacing: 8) {
+                    ForEach(sections) { sec in
+                        let anchor = existingMusicXmlAnchor(for: sec)
+                        let startVal = anchor?.startMeasure ?? max(1, sec.startMeasure)
+                        let endVal = anchor?.endMeasure ?? max(startVal, startVal + max(1, sec.measureCount) - 1)
+
+                        HStack(spacing: 10) {
+                            Text(sec.name)
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundColor(.white)
+                                .frame(width: 170, alignment: .leading)
+
+                            Spacer()
+
+                            HStack(spacing: 4) {
+                                Text("Start:")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(Color(white: 0.65))
+                                TextField("1", value: Binding(
+                                    get: { startVal },
+                                    set: { newStart in
+                                        let clampedStart = max(1, newStart)
+                                        upsertMusicXmlAnchor(for: sec, startMeasure: clampedStart, endMeasure: max(clampedStart, endVal))
+                                    }
+                                ), format: .number)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 56)
+                            }
+
+                            HStack(spacing: 4) {
+                                Text("End:")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(Color(white: 0.65))
+                                TextField("8", value: Binding(
+                                    get: { endVal },
+                                    set: { newEnd in
+                                        upsertMusicXmlAnchor(for: sec, startMeasure: startVal, endMeasure: max(startVal, newEnd))
+                                    }
+                                ), format: .number)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 56)
+                            }
+
+                            if anchor != nil {
+                                Button("Clear") {
+                                    workingChart.musicXmlSectionAnchors.removeAll { $0.arrangementSectionId == sec.id || $0.arrangementSectionName == sec.name }
+                                    workingChart.refreshRevisionHash()
+                                    scheduleAutoSave()
+                                }
+                                .font(.system(size: 10.5))
+                                .foregroundColor(Color(white: 0.6))
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Color(white: 0.14))
+                        .cornerRadius(8)
+                    }
+                }
+                .padding(16)
+            }
         }
     }
 
+    private func existingMusicXmlAnchor(for section: SongSection) -> MusicXmlSectionAnchor? {
+        workingChart.musicXmlSectionAnchors.first(where: { $0.arrangementSectionId == section.id })
+            ?? workingChart.musicXmlSectionAnchors.first(where: { $0.arrangementSectionName.caseInsensitiveCompare(section.name) == .orderedSame })
+    }
+
+    private func upsertMusicXmlAnchor(for section: SongSection, startMeasure: Int, endMeasure: Int) {
+        let newAnchor = MusicXmlSectionAnchor(
+            arrangementSectionId: section.id,
+            arrangementSectionName: section.name,
+            startMeasure: startMeasure,
+            endMeasure: endMeasure
+        )
+        if let idx = workingChart.musicXmlSectionAnchors.firstIndex(where: { $0.arrangementSectionId == section.id }) {
+            workingChart.musicXmlSectionAnchors[idx] = newAnchor
+        } else {
+            workingChart.musicXmlSectionAnchors.append(newAnchor)
+        }
+        workingChart.refreshRevisionHash()
+        scheduleAutoSave()
+    }
+
     private var livePreviewView: some View {
+        if workingChart.sourceFormat == .pdf {
+            return AnyView(pdfPreviewPagesView)
+        }
+        if workingChart.sourceFormat == .musicXml {
+            return AnyView(ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("MusicXML Section Measure Summary")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.white)
+                    if workingChart.musicXmlSectionAnchors.isEmpty {
+                        Text("No measure anchors assigned yet. Open the Section Map tab to map arrangement sections to measure numbers.")
+                            .font(.system(size: 12))
+                            .foregroundColor(Color(white: 0.6))
+                    } else {
+                        ForEach(workingChart.musicXmlSectionAnchors, id: \.arrangementSectionName) { anchor in
+                            HStack {
+                                Text(anchor.arrangementSectionName)
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundColor(.white)
+                                Spacer()
+                                Text("Measures \(anchor.startMeasure)\(anchor.endMeasure.map { " - \($0)" } ?? "")")
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .foregroundColor(Color(red: 0.28, green: 0.75, blue: 0.98))
+                            }
+                            .padding(10)
+                            .background(Color(white: 0.14))
+                            .cornerRadius(6)
+                        }
+                    }
+                }
+                .padding(16)
+            })
+        }
+
         let fromKey = MusicalKey(parsing: baseKeyText) ?? MusicalKey(root: .c)
         let toKey = MusicalKey(parsing: previewTargetKey) ?? fromKey
         let resolved = SectionMapper.resolve(arrangementSections: arrangementRefs, chart: workingChart)
 
-        return VStack(spacing: 0) {
+        return AnyView(VStack(spacing: 0) {
             HStack(spacing: 14) {
                 HStack(spacing: 6) {
                     Text("Key:")
@@ -416,25 +921,26 @@ public struct SongChartEditorSheetView: View {
                                 .font(.system(size: 11, weight: .bold))
                                 .foregroundColor(Color(red: 0.28, green: 0.75, blue: 0.98))
 
-                            if let cSec = item.chartSection {
-                                ForEach(cSec.lines) { line in
+                            if let sec = item.chartSection {
+                                ForEach(sec.lines) { line in
                                     previewLineView(line: line, fromKey: fromKey, toKey: toKey)
                                 }
                             } else {
-                                Text("No chart mapped for this section")
-                                    .font(.system(size: 11, design: .monospaced))
+                                Text("No chart section mapped")
+                                    .font(.system(size: 11))
+                                    .italic()
                                     .foregroundColor(Color(white: 0.45))
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(10)
+                        .padding(12)
                         .background(Color(white: 0.14))
                         .cornerRadius(8)
                     }
                 }
                 .padding(16)
             }
-        }
+        })
     }
 
     @ViewBuilder
@@ -480,38 +986,224 @@ public struct SongChartEditorSheetView: View {
         }
     }
 
+    // MARK: - Variant Management
+
     private func syncFromTargetSong() {
         reparseTask?.cancel()
         reparseTask = nil
         autoSaveTask?.cancel()
         autoSaveTask = nil
         isHydrating = true
+
         let song = targetSong
-        let chart = song.chart ?? SongChart(
-            title: song.title,
-            artist: song.artist,
-            baseKey: song.musicalKey,
-            sourceFormat: .structured,
-            sections: []
-        )
-        workingChart = chart
-        workingPdfData = song.chartPdfData
-        baseKeyText = chart.baseKey.isEmpty ? song.musicalKey : chart.baseKey
+        var resolved = song.resolvedChartVariants
+        if resolved.isEmpty {
+            let blank = SongChart(
+                title: song.title,
+                artist: song.artist,
+                baseKey: song.musicalKey,
+                sourceFormat: .structured,
+                sections: []
+            )
+            resolved = [
+                SongChartVariant(
+                    id: blank.id,
+                    name: "Chord Chart",
+                    instrumentRole: .chordChart,
+                    chart: blank,
+                    pdfData: nil,
+                    musicXmlData: nil,
+                    partNames: [],
+                    isDefault: true
+                )
+            ]
+        }
+        variants = resolved
+        let initialVariant = resolved.first(where: { $0.isDefault }) ?? resolved[0]
+        selectedVariantId = initialVariant.id
+        hydrateWorkingState(from: initialVariant, fallbackKey: song.musicalKey)
         previewTargetKey = song.currentTransposedKey
-        sourceText = (chart.sourceFormat == .structured && !chart.sections.isEmpty)
-            ? ChordProSerializer.serialize(chart)
-            : ""
         isDirty = false
+
         DispatchQueue.main.async {
             isHydrating = false
         }
     }
 
+    private func hydrateWorkingState(from variant: SongChartVariant, fallbackKey: String) {
+        workingChart = variant.chart
+        workingPdfData = variant.pdfData
+        workingMusicXmlData = variant.musicXmlData
+        variantNameText = variant.name
+        variantPartNames = variant.partNames
+        baseKeyText = variant.chart.baseKey.isEmpty ? fallbackKey : variant.chart.baseKey
+        sourceText = (variant.chart.sourceFormat == .structured && !variant.chart.sections.isEmpty)
+            ? ChordProSerializer.serialize(variant.chart)
+            : ""
+        if variant.chart.sourceFormat == .musicXml, let xmlData = variant.musicXmlData {
+            workingMusicXmlInfo = try? MusicXMLImporter.inspect(
+                xmlData: xmlData,
+                filename: variant.chart.musicXmlFilename ?? "score.musicxml"
+            )
+            if variantPartNames.isEmpty, let info = workingMusicXmlInfo {
+                variantPartNames = info.partNames
+            }
+        } else {
+            workingMusicXmlInfo = nil
+        }
+        refreshPdfPageImagesIfNeeded()
+    }
+
+    private func selectVariant(_ id: UUID) {
+        guard id != selectedVariantId,
+              let next = variants.first(where: { $0.id == id }) else { return }
+        flushPendingReparse()
+        updateActiveVariantInArray()
+        isHydrating = true
+        selectedVariantId = id
+        hydrateWorkingState(from: next, fallbackKey: targetSong.musicalKey)
+        DispatchQueue.main.async {
+            isHydrating = false
+        }
+    }
+
+    private func updateActiveVariantInArray() {
+        guard let idx = selectedVariantIndex else { return }
+        var finalized = workingChart
+        finalized.baseKey = baseKeyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? targetSong.musicalKey : baseKeyText
+        finalized.refreshRevisionHash()
+
+        let trimmedName = variantNameText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let defaultName: String
+        switch finalized.sourceFormat {
+        case .musicXml: defaultName = "Sheet Music"
+        case .pdf: defaultName = "PDF Chart"
+        case .structured: defaultName = "Chord Chart"
+        }
+        let resolvedName = trimmedName.isEmpty ? defaultName : trimmedName
+        variants[idx].name = resolvedName
+        variants[idx].instrumentRole = Self.inferRole(
+            from: variantPartNames,
+            title: resolvedName,
+            sourceFormat: finalized.sourceFormat
+        )
+        variants[idx].chart = finalized
+        variants[idx].pdfData = (finalized.sourceFormat == .pdf) ? workingPdfData : nil
+        variants[idx].musicXmlData = (finalized.sourceFormat == .musicXml) ? workingMusicXmlData : nil
+        variants[idx].partNames = variantPartNames
+    }
+
+    private func setSelectedAsDefault() {
+        guard let selectedId = selectedVariantId else { return }
+        updateActiveVariantInArray()
+        for idx in variants.indices {
+            variants[idx].isDefault = (variants[idx].id == selectedId)
+        }
+        commitChartToEngine()
+        statusMessage = "Set as default chart"
+    }
+
+    private func deleteSelectedVariant() {
+        guard variants.count > 1, let idx = selectedVariantIndex else { return }
+        let wasDefault = variants[idx].isDefault
+        variants.remove(at: idx)
+        if wasDefault && !variants.isEmpty {
+            variants[0].isDefault = true
+        }
+        isHydrating = true
+        let next = variants.first(where: { $0.isDefault }) ?? variants[0]
+        selectedVariantId = next.id
+        hydrateWorkingState(from: next, fallbackKey: targetSong.musicalKey)
+        isHydrating = false
+        commitChartToEngine()
+        statusMessage = "Removed chart part"
+    }
+
+    private func addBlankChordProVariant() {
+        flushPendingReparse()
+        updateActiveVariantInArray()
+        let newChart = SongChart(
+            title: targetSong.title,
+            artist: targetSong.artist,
+            baseKey: targetSong.musicalKey,
+            sourceFormat: .structured,
+            sections: []
+        )
+        let newVariant = SongChartVariant(
+            id: newChart.id,
+            name: "Part \(variants.count + 1)",
+            instrumentRole: .other,
+            chart: newChart,
+            isDefault: variants.isEmpty
+        )
+        variants.append(newVariant)
+        isHydrating = true
+        selectedVariantId = newVariant.id
+        hydrateWorkingState(from: newVariant, fallbackKey: targetSong.musicalKey)
+        isHydrating = false
+        commitChartToEngine()
+    }
+
+    private func addChordProVariantFromFile() {
+        addBlankChordProVariant()
+        importFile()
+    }
+
+    private func addPDFVariantFromFile() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.pdf]
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        flushPendingReparse()
+        updateActiveVariantInArray()
+        do {
+            let data = try Data(contentsOf: url)
+            let newId = UUID()
+            let baseName = url.deletingPathExtension().lastPathComponent
+            let sections = targetSong.sections.map { ChartSection(name: $0.name, abbreviation: $0.displayAbbreviation) }
+            let songKey = targetSong.musicalKey
+            let newChart = SongChart(
+                id: newId,
+                title: targetSong.title,
+                artist: targetSong.artist,
+                baseKey: songKey,
+                sourceFormat: .pdf,
+                sections: sections,
+                pdfFilename: url.lastPathComponent
+            )
+            let resolvedTitle = baseName.isEmpty ? "PDF Chart" : baseName
+            let inferredRole = Self.inferRole(from: [], title: resolvedTitle, sourceFormat: .pdf)
+            let newVariant = SongChartVariant(
+                id: newId,
+                name: resolvedTitle,
+                instrumentRole: inferredRole,
+                chart: newChart,
+                pdfData: data,
+                isDefault: variants.isEmpty
+            )
+            variants.append(newVariant)
+            isHydrating = true
+            selectedVariantId = newVariant.id
+            hydrateWorkingState(from: newVariant, fallbackKey: targetSong.musicalKey)
+            isHydrating = false
+            commitChartToEngine()
+            statusMessage = "Added PDF part \(url.lastPathComponent)"
+        } catch {
+            statusMessage = "PDF import failed: \(error.localizedDescription)"
+        }
+    }
+
+    private func addMusicXMLVariantFromFile() {
+        attachMusicXML(createNewVariant: true)
+    }
+
+    // MARK: - Reparse, Import & Save
+
     private func flushPendingReparse() {
         guard reparseTask != nil else { return }
         reparseTask?.cancel()
         reparseTask = nil
-        if workingChart.sourceFormat != .pdf {
+        if workingChart.sourceFormat == .structured {
             reparseSourceText(sourceText)
         }
     }
@@ -519,7 +1211,7 @@ public struct SongChartEditorSheetView: View {
     private func reparseSourceText(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
-            if workingChart.sourceFormat != .pdf {
+            if workingChart.sourceFormat == .structured {
                 workingChart.sections = []
                 workingChart.refreshRevisionHash()
             }
@@ -530,7 +1222,6 @@ public struct SongChartEditorSheetView: View {
             ? ChordProParser.parse(text, defaultTitle: targetSong.title, defaultKey: baseKeyText)
             : PlainTextChartParser.parse(text, defaultTitle: targetSong.title, defaultKey: baseKeyText)
 
-        // Preserve existing ChartSection IDs by (normalizedName, occurrenceIndex) so manual sectionBindings survive edits.
         var existingByKey: [String: [UUID]] = [:]
         for sec in workingChart.sections {
             let key = sec.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -590,6 +1281,8 @@ public struct SongChartEditorSheetView: View {
         }
         workingChart.sourceFormat = .structured
         workingPdfData = nil
+        workingMusicXmlData = nil
+        workingMusicXmlInfo = nil
         isHydrating = true
         sourceText = text
         isHydrating = false
@@ -606,6 +1299,8 @@ public struct SongChartEditorSheetView: View {
         do {
             let data = try Data(contentsOf: url)
             workingPdfData = data
+            workingMusicXmlData = nil
+            workingMusicXmlInfo = nil
             var sections = workingChart.sections
             if sections.isEmpty {
                 sections = targetSong.sections.map { ChartSection(name: $0.name, abbreviation: $0.displayAbbreviation) }
@@ -621,11 +1316,135 @@ public struct SongChartEditorSheetView: View {
                 pdfFilename: url.lastPathComponent,
                 pdfSectionAnchors: workingChart.pdfSectionAnchors
             )
+            refreshPdfPageImagesIfNeeded()
             commitChartToEngine()
             statusMessage = "Attached PDF \(url.lastPathComponent)"
         } catch {
             statusMessage = "PDF attach failed: \(error.localizedDescription)"
         }
+    }
+
+    private func refreshPdfPageImagesIfNeeded() {
+        guard workingChart.sourceFormat == .pdf, let pdfData = workingPdfData else {
+            cachedPdfPageImages = []
+            cachedPdfDataHash = 0
+            return
+        }
+        let hash = pdfData.hashValue
+        guard hash != cachedPdfDataHash || cachedPdfPageImages.isEmpty else { return }
+        cachedPdfDataHash = hash
+
+        guard let document = PDFDocument(data: pdfData) else {
+            cachedPdfPageImages = []
+            return
+        }
+
+        var images: [NSImage] = []
+        images.reserveCapacity(document.pageCount)
+        let targetWidth: CGFloat = 960
+        for idx in 0..<document.pageCount {
+            guard let page = document.page(at: idx) else { continue }
+            let cropBox = page.bounds(for: .cropBox)
+            let aspect = cropBox.width > 0 ? (cropBox.height / cropBox.width) : (11.0 / 8.5)
+            let size = NSSize(width: targetWidth, height: max(100, targetWidth * aspect))
+            images.append(page.thumbnail(of: size, for: .cropBox))
+        }
+        cachedPdfPageImages = images
+    }
+
+    private func attachMusicXML(createNewVariant: Bool) {
+        let panel = NSOpenPanel()
+        var allowed: [UTType] = [.xml]
+        if let mxl = UTType(filenameExtension: "mxl") { allowed.append(mxl) }
+        if let musicxml = UTType(filenameExtension: "musicxml") { allowed.append(musicxml) }
+        panel.allowedContentTypes = allowed
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        do {
+            let result = try MusicXMLImporter.importFile(at: url)
+            if createNewVariant {
+                flushPendingReparse()
+                updateActiveVariantInArray()
+            }
+
+            let existingAnchors = createNewVariant ? [] : workingChart.musicXmlSectionAnchors
+            let anchors: [MusicXmlSectionAnchor] = existingAnchors.isEmpty
+                ? MusicXMLImporter.suggestedSectionAnchors(
+                    rehearsalMarks: result.rehearsalMarks,
+                    totalMeasures: result.totalMeasures,
+                    arrangementSections: targetSong.sections
+                )
+                : existingAnchors
+
+            let resolvedBaseKey = result.detectedBaseKey ?? (baseKeyText.isEmpty ? targetSong.musicalKey : baseKeyText)
+            let newChartId = createNewVariant ? UUID() : workingChart.id
+            let newChart = SongChart(
+                id: newChartId,
+                title: targetSong.title,
+                artist: targetSong.artist,
+                baseKey: resolvedBaseKey,
+                sourceFormat: .musicXml,
+                sections: targetSong.sections.map { ChartSection(name: $0.name, abbreviation: $0.displayAbbreviation) },
+                musicXmlFilename: result.filename,
+                musicXmlSectionAnchors: anchors
+            )
+
+            if createNewVariant {
+                let baseName = url.deletingPathExtension().lastPathComponent
+                let inferredRole = Self.inferRole(from: result.partNames, title: baseName, sourceFormat: .musicXml)
+                let newVariant = SongChartVariant(
+                    id: newChartId,
+                    name: baseName.isEmpty ? "Sheet Music" : baseName,
+                    instrumentRole: inferredRole,
+                    chart: newChart,
+                    pdfData: nil,
+                    musicXmlData: result.xmlData,
+                    partNames: result.partNames,
+                    isDefault: variants.isEmpty
+                )
+                variants.append(newVariant)
+                isHydrating = true
+                selectedVariantId = newVariant.id
+                hydrateWorkingState(from: newVariant, fallbackKey: targetSong.musicalKey)
+                isHydrating = false
+            } else {
+                isHydrating = true
+                workingChart = newChart
+                workingPdfData = nil
+                workingMusicXmlData = result.xmlData
+                workingMusicXmlInfo = result
+                variantPartNames = result.partNames
+                baseKeyText = resolvedBaseKey
+                sourceText = ""
+                isHydrating = false
+            }
+
+            commitChartToEngine()
+            statusMessage = "Imported MusicXML \(result.filename)"
+        } catch {
+            statusMessage = "MusicXML import failed: \(error.localizedDescription)"
+        }
+    }
+
+    private static func inferRole(
+        from partNames: [String],
+        title: String,
+        sourceFormat: ChartSourceFormat
+    ) -> ChartInstrumentRole {
+        let joined = (partNames.joined(separator: " ") + " " + title).lowercased()
+        if joined.contains("chord") { return .chordChart }
+        if joined.contains("piano") { return .piano }
+        if joined.contains("key") || joined.contains("synth") { return .keys }
+        if joined.contains("vocal") || joined.contains("satb") || joined.contains("choir") { return .vocals }
+        if joined.contains("acoustic") { return .acousticGuitar }
+        if joined.contains("electric") || joined.contains("guitar") { return .electricGuitar }
+        if joined.contains("bass") { return .bass }
+        if joined.contains("drum") || joined.contains("percussion") { return .drums }
+        if joined.contains("brass") || joined.contains("trumpet") || joined.contains("sax") || joined.contains("horn") { return .brass }
+        if joined.contains("string") || joined.contains("violin") || joined.contains("cello") { return .strings }
+        if joined.contains("lead") { return .leadSheet }
+        return sourceFormat == .structured ? .chordChart : .other
     }
 
     private func exportJellyChart() {
@@ -663,21 +1482,29 @@ public struct SongChartEditorSheetView: View {
             isDirty = false
             return
         }
-        var finalized = workingChart
-        finalized.baseKey = baseKeyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? targetSong.musicalKey : baseKeyText
-        finalized.refreshRevisionHash()
+        updateActiveVariantInArray()
 
-        let hasContent = !finalized.sections.isEmpty || (finalized.sourceFormat == .pdf && workingPdfData != nil)
-        let chartToSave: SongChart? = hasContent ? finalized : nil
-        let pdfToSave: Data? = (finalized.sourceFormat == .pdf && hasContent) ? workingPdfData : nil
+        let nonEmptyVariants = variants.filter { variant in
+            !variant.chart.sections.isEmpty ||
+            (variant.chart.sourceFormat == .pdf && variant.pdfData != nil) ||
+            (variant.chart.sourceFormat == .musicXml && variant.musicXmlData != nil)
+        }
 
         if let idx = resolvedSongIndex {
-            engine.currentSetlist.songs[idx].chart = chartToSave
-            engine.currentSetlist.songs[idx].chartPdfData = pdfToSave
+            engine.currentSetlist.songs[idx].chartVariants = nonEmptyVariants
+            if nonEmptyVariants.isEmpty {
+                engine.currentSetlist.songs[idx].chart = nil
+                engine.currentSetlist.songs[idx].chartPdfData = nil
+            }
+            engine.currentSetlist.songs[idx].normalizeChartVariants()
         }
         if engine.currentSong.id == songId {
-            engine.currentSong.chart = chartToSave
-            engine.currentSong.chartPdfData = pdfToSave
+            engine.currentSong.chartVariants = nonEmptyVariants
+            if nonEmptyVariants.isEmpty {
+                engine.currentSong.chart = nil
+                engine.currentSong.chartPdfData = nil
+            }
+            engine.currentSong.normalizeChartVariants()
         }
         engine.markSessionChanged()
         engine.remoteServer.broadcastChartsSetlistUpdated()

@@ -64,6 +64,12 @@ struct PeanutButterApp: App {
                     }
                 }
             }
+            CommandGroup(replacing: .appSettings) {
+                Button("Settings...") {
+                    NotificationCenter.default.post(name: Notification.Name("PeanutButter.OpenSettings"), object: nil)
+                }
+                .keyboardShortcut(",", modifiers: .command)
+            }
             CommandGroup(replacing: .undoRedo) {
                 Button("Undo") {
                     NotificationCenter.default.post(name: NSNotification.Name("PlaybackUndo"), object: nil)

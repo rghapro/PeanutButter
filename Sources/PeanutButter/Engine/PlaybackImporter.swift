@@ -506,18 +506,40 @@ public final class PlaybackImporter {
     }
 
     private struct ParsedClickSubdivisions {
-        var quarterVol: Float = 0.80
-        var eighthVol: Float = 0.70
-        var sixteenthVol: Float = 0.0
-        var accentVol: Float = 0.80
-        var quarterOn: Bool = true
-        var eighthOn: Bool = true
-        var sixteenthOn: Bool = false
-        var accentOn: Bool = true
+        var quarterVol: Float
+        var eighthVol: Float
+        var sixteenthVol: Float
+        var accentVol: Float
+        var quarterOn: Bool
+        var eighthOn: Bool
+        var sixteenthOn: Bool
+        var accentOn: Bool
+
+        init(bpm: Double, timeSignatureDenominator: Int) {
+            let defaults = Song.defaultClickSubdivisionSettings(
+                bpm: bpm,
+                timeSignatureDenominator: timeSignatureDenominator
+            )
+            self.quarterVol = defaults.quarterVolume
+            self.eighthVol = defaults.eighthVolume
+            self.sixteenthVol = defaults.sixteenthVolume
+            self.accentVol = defaults.accentVolume
+            self.quarterOn = defaults.quarterEnabled
+            self.eighthOn = defaults.eighthEnabled
+            self.sixteenthOn = defaults.sixteenthEnabled
+            self.accentOn = defaults.accentEnabled
+        }
     }
 
-    private func parseClickSubdivisions(from slots: [PlaybackTrackSlot]) -> ParsedClickSubdivisions {
-        var result = ParsedClickSubdivisions()
+    private func parseClickSubdivisions(
+        from slots: [PlaybackTrackSlot],
+        bpm: Double,
+        timeSignatureDenominator: Int
+    ) -> ParsedClickSubdivisions {
+        var result = ParsedClickSubdivisions(
+            bpm: bpm,
+            timeSignatureDenominator: timeSignatureDenominator
+        )
         for slot in slots {
             let fnLower = slot.filename.lowercased()
             let vol = min(1.0, max(0.0, slot.volume))
@@ -1704,7 +1726,6 @@ public final class PlaybackImporter {
             let targetKey = keyMap[keyId] ?? originalKey
             let transposeSemitones = computeSemitoneDelta(from: originalKey, to: targetKey)
             
-            let subdivisions = parseClickSubdivisions(from: trackSlots)
             var stemTracks: [StemTrack] = []
             var trackUUIDByPlaybackUUID: [String: UUID] = [:]
             var trackIDByOrderBy: [Int: UUID] = [:]
@@ -1760,6 +1781,11 @@ public final class PlaybackImporter {
             
             let timeSignatures = parseTimeSignaturesJSON(timeSignaturesData)
             let initialTS = timeSignatures.first ?? PlaybackTimeSigEntry(time: 0.0, numerator: 4, denominator: 4)
+            let subdivisions = parseClickSubdivisions(
+                from: trackSlots,
+                bpm: bpm,
+                timeSignatureDenominator: initialTS.denominator
+            )
             let tempoPoints = fetchTempoPoints(db: db, songPK: songPK)
             let songClicks = fetchSongClickTimestamps(db: db, songPK: songPK)
             let totalEndTime = max(sections.last?.endTime ?? 0.0, defaultSections.last?.endTime ?? 0.0)
@@ -1906,7 +1932,11 @@ public final class PlaybackImporter {
         )
         let totalDur = sections.last?.endTime ?? 0.0
 
-        let subdivisions = parseClickSubdivisions(from: trackSlots)
+        let subdivisions = parseClickSubdivisions(
+            from: trackSlots,
+            bpm: safeBpm,
+            timeSignatureDenominator: ts.den
+        )
         var clickTrackVol: Float = 0.80
         var clickTrackMuted = false
         var guideTrackVol: Float = 0.80

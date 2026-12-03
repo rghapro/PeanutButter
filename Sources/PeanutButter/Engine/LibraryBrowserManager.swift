@@ -119,6 +119,8 @@ public final class LibraryBrowserManager: ObservableObject {
     @Published public private(set) var isScanningSetlists: Bool = false
     @Published public private(set) var cloudRootURL: URL? = nil
     @Published public private(set) var cloudSyncWarning: String? = nil
+    @Published public private(set) var isSyncingJellyFolder: Bool = false
+    @Published public private(set) var jellySyncStatusMessage: String? = nil
 
     private var activeSecurityScopedCloudURL: URL? = nil
     private var cloudSongsWatcher: DispatchSourceFileSystemObject?
@@ -1088,6 +1090,9 @@ public final class LibraryBrowserManager: ObservableObject {
         let fileName = Self.sanitizedPackageFilename(rawTitle, ext: "pbsong")
         let destURL = songsDirectory.appendingPathComponent(fileName)
         try engine.exportSongPackage(forSongIndex: songIndex, to: destURL)
+        if let cloudRoot = cloudRootURL {
+            JellyCloudMirror.shared.mirrorSongAsync(song, cloudRoot: cloudRoot)
+        }
         refreshSongs()
         return destURL
     }
@@ -1110,6 +1115,9 @@ public final class LibraryBrowserManager: ObservableObject {
         let fileName = Self.sanitizedPackageFilename(rawTitle, ext: "pbsong")
         let destURL = cloudDir.appendingPathComponent(fileName)
         try engine.exportSongPackage(forSongIndex: songIndex, to: destURL)
+        if let cloudRoot = cloudRootURL {
+            JellyCloudMirror.shared.mirrorSongAsync(song, cloudRoot: cloudRoot)
+        }
         refreshSongs()
         return destURL
     }
@@ -1608,6 +1616,7 @@ public final class LibraryBrowserManager: ObservableObject {
     /// Deletes only the `.pbsession` file/package from either Local or Cloud Setlists,
     /// without deleting any songs from the user's song library.
     public func deleteSetlist(_ item: SetlistLibraryItem) throws {
+        let deletedSetlistId: UUID? = (item.source == .cloud) ? Self.readSessionMetadata(at: item.url)?.id : nil
         let fm = FileManager.default
         if fm.fileExists(atPath: item.url.path) {
             try fm.removeItem(at: item.url)
@@ -1617,6 +1626,9 @@ public final class LibraryBrowserManager: ObservableObject {
             if fm.fileExists(atPath: placeholder.path) {
                 try fm.removeItem(at: placeholder)
             }
+        }
+        if item.source == .cloud, let setlistId = deletedSetlistId, let cloudRoot = cloudRootURL {
+            JellyCloudMirror.shared.removeSetlistAsync(setlistId: setlistId, cloudRoot: cloudRoot)
         }
         refreshSetlists()
     }
@@ -1624,6 +1636,7 @@ public final class LibraryBrowserManager: ObservableObject {
     /// Deletes a `.pbsong` / `.multitrack` package from either Local or Cloud Songs library
     /// and refreshes the song library list.
     public func deleteSong(_ item: SongLibraryItem) throws {
+        let deletedIdentity = (item.source == .cloud) ? Self.readSongChartIdentity(at: item.url) : nil
         let fm = FileManager.default
         if fm.fileExists(atPath: item.url.path) {
             try fm.removeItem(at: item.url)
@@ -1634,7 +1647,61 @@ public final class LibraryBrowserManager: ObservableObject {
                 try fm.removeItem(at: placeholder)
             }
         }
+        if item.source == .cloud, let identity = deletedIdentity, let cloudRoot = cloudRootURL {
+            JellyCloudMirror.shared.removeSongAsync(songId: identity.songId, variantIds: identity.variantIds, cloudRoot: cloudRoot)
+        }
         refreshSongs()
+    }
+
+    private nonisolated static func readSongChartIdentity(at url: URL) -> (songId: UUID, variantIds: [UUID])? {
+        let fm = FileManager.default
+        let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+        if isDir {
+            let jsonURL = url.appendingPathComponent("song.json")
+            guard let data = try? Data(contentsOf: jsonURL),
+                  let meta = try? JSONDecoder().decode(SongPackageMetadata.self, from: data) else { return nil }
+            return (meta.id, meta.chartVariants?.map(\.id) ?? [])
+        }
+        guard checkIsDownloaded(at: url) else { return nil }
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("pb_song_id_\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: tempDir) }
+        try? PlaybackFileManager.shared.unzipSelectedEntries(
+            archiveURL: url,
+            entryPatterns: ["song.json"],
+            toFolderURL: tempDir,
+            requiredRelativeFile: "song.json"
+        )
+        guard let data = try? Data(contentsOf: tempDir.appendingPathComponent("song.json")),
+              let meta = try? JSONDecoder().decode(SongPackageMetadata.self, from: data) else { return nil }
+        return (meta.id, meta.chartVariants?.map(\.id) ?? [])
+    }
+
+    /// Scans existing Cloud Setlists & Songs (metadata only, never loading audio stems)
+    /// and mirrors them into `<cloudRootURL>/Jelly/`.
+    public func syncChartsToJellyFolder() {
+        guard !isSyncingJellyFolder, let cloudRoot = cloudRootURL else { return }
+        isSyncingJellyFolder = true
+        jellySyncStatusMessage = "Syncing charts to Jelly folder..."
+        Task.detached(priority: .utility) {
+            do {
+                let result = try JellyCloudMirror.shared.backfillCloudLibrarySync(cloudRoot: cloudRoot)
+                await MainActor.run { [weak self] in
+                    guard let self = self else { return }
+                    self.isSyncingJellyFolder = false
+                    var msg = "Synced \(result.setlistCount) set\(result.setlistCount == 1 ? "" : "s"), \(result.chartCount) chart\(result.chartCount == 1 ? "" : "s")"
+                    if result.skippedOfflineCount > 0 {
+                        msg += " (\(result.skippedOfflineCount) offline skipped)"
+                    }
+                    self.jellySyncStatusMessage = msg
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    guard let self = self else { return }
+                    self.isSyncingJellyFolder = false
+                    self.jellySyncStatusMessage = "Sync failed: \(error.localizedDescription)"
+                }
+            }
+        }
     }
 
     /// Updates any existing `.pbsong` copy of the given song in Local and/or Cloud Song Libraries.
@@ -1665,6 +1732,9 @@ public final class LibraryBrowserManager: ObservableObject {
             if fm.fileExists(atPath: cloudMatch.path) {
                 try engine.exportSongPackage(forSongIndex: songIndex, to: cloudMatch)
                 updatedLocations.append("Cloud")
+                if let cloudRoot = cloudRootURL {
+                    JellyCloudMirror.shared.mirrorSongAsync(song, cloudRoot: cloudRoot)
+                }
             }
         }
 

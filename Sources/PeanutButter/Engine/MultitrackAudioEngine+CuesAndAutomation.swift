@@ -1489,7 +1489,7 @@ extension MultitrackAudioEngine {
         return silent
     }
 
-    public func applyClickBuffer() {
+    public func applyClickBuffer(silentUI: Bool = false) {
         if currentSong.excludesClickAndGuide { return }
         deduplicateUtilityTracks(inCurrentSong: true, check: { Self.isClickTrack($0) })
         var clickTrack = tracks.first(where: { $0.role == .click || StemCategory.category(for: $0.name, role: $0.role) == .click })
@@ -1502,6 +1502,7 @@ extension MultitrackAudioEngine {
         }
         guard let track = clickTrack else { return }
         
+        let hadExistingChannel = channels[track.id] != nil
         var applied = false
         var needsRegen = false
         let canonicalFmt = getCanonicalProcessingFormat()
@@ -1552,7 +1553,9 @@ extension MultitrackAudioEngine {
         }
         if applied {
             syncCachedClickAndGuideBuffers(forSongId: currentSong.id)
-            updateMatrix()
+            if !(silentUI && !trackWasAppended && hadExistingChannel) {
+                updateMatrix()
+            }
             syncMixState()
             if playbackState != .playing {
                 mixState.setPlayhead(seconds: playbackOffsetSeconds)
@@ -2094,6 +2097,17 @@ extension MultitrackAudioEngine {
     
     public func setClickSubdivisionVolume(subdivision: ClickSubdivision, volume: Float, commit: Bool = true) {
         let clamped = max(0.0, min(1.0, volume))
+        if !commit {
+            interactiveClickSubdivisionVolumes[subdivision] = clamped
+            if !currentSong.excludesClickAndGuide && currentSong.clickSource == .generated {
+                scheduleThrottledLiveClickRegen()
+            } else if isPostSongClickActive {
+                activateOrRefreshPostSongClick(mode: postSongClickOriginMode, preserveRunningPhase: true)
+            }
+            return
+        }
+
+        interactiveClickSubdivisionVolumes.removeValue(forKey: subdivision)
         switch subdivision {
         case .accent:
             currentSong.clickAccentVolume = clamped
@@ -2118,11 +2132,32 @@ extension MultitrackAudioEngine {
             currentSetlist.songs[currentSongIndex].clickEighthEnabled = currentSong.clickEighthEnabled
             currentSetlist.songs[currentSongIndex].clickSixteenthEnabled = currentSong.clickSixteenthEnabled
         }
-        if commit {
-            markSessionChanged()
-            regenerateClickTrack()
-        } else if isPostSongClickActive {
-            activateOrRefreshPostSongClick(mode: postSongClickOriginMode, preserveRunningPhase: true)
+        clickLiveDragRegenWorkItem?.cancel()
+        clickLiveDragRegenWorkItem = nil
+        lastClickLiveDragRegenTime = CACurrentMediaTime()
+        markSessionChanged()
+        regenerateClickTrack(silentUI: false)
+    }
+
+    private func scheduleThrottledLiveClickRegen() {
+        let throttleInterval: CFTimeInterval = 0.050
+        let now = CACurrentMediaTime()
+        let elapsed = now - lastClickLiveDragRegenTime
+        if elapsed >= throttleInterval {
+            clickLiveDragRegenWorkItem?.cancel()
+            clickLiveDragRegenWorkItem = nil
+            lastClickLiveDragRegenTime = now
+            regenerateClickTrack(silentUI: true)
+        } else if clickLiveDragRegenWorkItem == nil {
+            let delay = max(0.005, throttleInterval - elapsed)
+            let workItem = DispatchWorkItem { [weak self] in
+                guard let self = self else { return }
+                self.clickLiveDragRegenWorkItem = nil
+                self.lastClickLiveDragRegenTime = CACurrentMediaTime()
+                self.regenerateClickTrack(silentUI: true)
+            }
+            clickLiveDragRegenWorkItem = workItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
         }
     }
     
@@ -2148,6 +2183,12 @@ extension MultitrackAudioEngine {
 
     public func setGuideSubChannelVolume(channel: GuideSubChannel, volume: Float, commit: Bool = true) {
         let clamped = max(0.0, min(1.0, volume))
+        if !commit {
+            interactiveGuideSubChannelVolumes[channel] = clamped
+            return
+        }
+
+        interactiveGuideSubChannelVolumes.removeValue(forKey: channel)
         switch channel {
         case .sections:
             currentSong.guideSectionsVolume = clamped
@@ -2167,10 +2208,8 @@ extension MultitrackAudioEngine {
             currentSetlist.songs[currentSongIndex].guideFallbackVolume = currentSong.guideFallbackVolume
             currentSetlist.songs[currentSongIndex].guideFallbackEnabled = currentSong.guideFallbackEnabled
         }
-        if commit {
-            markSessionChanged()
-            refreshGuideForSubChannelChange()
-        }
+        markSessionChanged()
+        refreshGuideForSubChannelChange()
     }
 
     /// Toggles mute/unmute for a single Guide sub-channel in the Guide Tray while preserving its fader level.
@@ -2331,7 +2370,23 @@ extension MultitrackAudioEngine {
         }
     }
     
-    public func regenerateClickTrack() {
+    private static let activeClickRegenQueue = DispatchQueue(
+        label: "com.peanutbutter.active-click-regen",
+        qos: .userInteractive
+    )
+
+    /// True only when the active song uses generated click, is currently rendering it, and has no click buffer yet.
+    public var isWaitingForGeneratedClick: Bool {
+        guard !isPostSongClickActive,
+              !currentSong.excludesClickAndGuide,
+              currentSong.clickSource == .generated,
+              isGeneratingClick else {
+            return false
+        }
+        return (generatedClickBuffers[currentSong.id]?.frameLength ?? 0) <= 1
+    }
+
+    public func regenerateClickTrack(silentUI: Bool = false) {
         if currentSong.excludesClickAndGuide { return }
         let targetSong = currentSong
         let targetSongId = targetSong.id
@@ -2344,59 +2399,86 @@ extension MultitrackAudioEngine {
             }
             return currentSongDuration > 0 ? currentSongDuration : (tracks.map { $0.duration }.max() ?? 240.0)
         }()
+        let beatGrid = targetSong.effectiveBeatGrid(totalDuration: durationToUse)
+        let subdivisions = clickSoloedSubdivisions
+        let clickGen = self.clickGenerator
+        let accentEff = effectiveClickSubdivisionLevel(.accent)
+        let quarterEff = effectiveClickSubdivisionLevel(.quarter)
+        let eighthEff = effectiveClickSubdivisionLevel(.eighth)
+        let sixteenthEff = effectiveClickSubdivisionLevel(.sixteenth)
         
         let suppressEndCutoff = targetSong.isContinueClickEffective(isLastSongInSetlist: currentSongIndex >= currentSetlist.songs.count - 1)
-        isGeneratingClick = true
-        updateGenerationStatus()
-        objectWillChange.send()
+        if !silentUI {
+            isGeneratingClick = true
+            updateGenerationStatus()
+            objectWillChange.send()
+        }
         if isPostSongClickActive {
             activateOrRefreshPostSongClick(mode: postSongClickOriginMode, preserveRunningPhase: true)
         }
         
-        Task {
-            let genBuf = await Task.detached(priority: .userInitiated) { [targetSong, canonicalFormat, durationToUse, subdivisions = self.clickSoloedSubdivisions, suppressEndCutoff] in
-                return self.clickGenerator.generateClickBuffer(
-                    bpm: targetSong.bpm,
-                    timeSignatureNumerator: targetSong.timeSignatureNumerator,
-                    timeSignatureDenominator: targetSong.timeSignatureDenominator,
-                    duration: durationToUse,
-                    beatGrid: targetSong.effectiveBeatGrid(totalDuration: durationToUse),
-                    sections: targetSong.sections,
-                    soundType: targetSong.clickSound,
-                    accentEnabled: targetSong.clickAccentEnabled,
-                    quarterEnabled: targetSong.clickQuarterEnabled,
-                    eighthEnabled: targetSong.clickEighthEnabled,
-                    sixteenthEnabled: targetSong.clickSixteenthEnabled,
-                    accentVolume: targetSong.clickAccentVolume,
-                    quarterVolume: targetSong.clickQuarterVolume,
-                    eighthVolume: targetSong.clickEighthVolume,
-                    sixteenthVolume: targetSong.clickSixteenthVolume,
-                    soloedSubdivisions: subdivisions,
-                    suppressEndCutoff: suppressEndCutoff,
-                    format: canonicalFormat
-                )
-            }.value
+        Self.activeClickRegenQueue.async { [weak self] in
+            let genBuf = clickGen.generateClickBuffer(
+                bpm: targetSong.bpm,
+                timeSignatureNumerator: targetSong.timeSignatureNumerator,
+                timeSignatureDenominator: targetSong.timeSignatureDenominator,
+                duration: durationToUse,
+                beatGrid: beatGrid,
+                sections: targetSong.sections,
+                soundType: targetSong.clickSound,
+                accentEnabled: accentEff.enabled,
+                quarterEnabled: quarterEff.enabled,
+                eighthEnabled: eighthEff.enabled,
+                sixteenthEnabled: sixteenthEff.enabled,
+                accentVolume: accentEff.volume,
+                quarterVolume: quarterEff.volume,
+                eighthVolume: eighthEff.volume,
+                sixteenthVolume: sixteenthEff.volume,
+                soloedSubdivisions: subdivisions,
+                suppressEndCutoff: suppressEndCutoff,
+                format: canonicalFormat
+            )
             
-            await MainActor.run {
-                if regenGen == self.clickRegenerationGeneration {
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                if !silentUI && regenGen == self.clickRegenerationGeneration {
                     self.isGeneratingClick = false
                 }
                 if let buf = genBuf, regenGen == self.clickRegenerationGeneration {
                     if self.currentSong.id == targetSongId && !self.currentSong.excludesClickAndGuide {
                         self.generatedClickBuffers[targetSongId] = buf
-                        if self.uploadedClickBuffers[targetSongId] == nil {
+                        if self.uploadedClickBuffers[targetSongId] == nil && self.currentSong.clickSource != .generated {
                             self.currentSong.clickSource = .generated
                         }
                         if self.currentSong.clickSource == .generated {
-                            self.applyClickBuffer()
+                            self.applyClickBuffer(silentUI: silentUI)
                         }
                     } else if let idx = self.currentSetlist.songs.firstIndex(where: { $0.id == targetSongId }),
                               !self.currentSetlist.songs[idx].excludesClickAndGuide {
                         self.generatedClickBuffers[targetSongId] = buf
                     }
                 }
-                self.updateGenerationStatus()
-                self.objectWillChange.send()
+                if !silentUI {
+                    self.updateGenerationStatus()
+                    self.objectWillChange.send()
+                }
+                if self.pendingPlayAfterHydration &&
+                   !self.isCurrentSongHydrating &&
+                   !self.isCurrentSongTransposing &&
+                   !self.isCurrentSongDownloading &&
+                   !self.isCurrentSongResampling &&
+                   !self.isWaitingForGeneratedClick {
+                    let queuedSection = self.pendingPlaySectionAfterHydration
+                    let skipAnnounce = self.pendingPlaySkipAnnouncement
+                    self.pendingPlayAfterHydration = false
+                    self.pendingPlaySectionAfterHydration = nil
+                    self.pendingPlaySkipAnnouncement = false
+                    if let sec = queuedSection {
+                        self.playSection(sec)
+                    } else {
+                        self.play(skipSongAnnouncement: skipAnnounce)
+                    }
+                }
             }
         }
     }

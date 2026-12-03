@@ -126,6 +126,8 @@ public struct WaveformTimelineView: View {
     // Trim Mode Handle Tracking (anchors Cancel/Apply popout to last interacted handle)
     enum TrimHandleSide { case left, right }
     @State private var trimActiveHandleSide: TrimHandleSide = .left
+    @State private var trimDragStartLeading: TimeInterval? = nil
+    @State private var trimDragStartTrailing: TimeInterval? = nil
     
     // MIDI Cue Section Copy/Paste Popover
     @State private var activeMIDICueSection: SongSection? = nil
@@ -574,6 +576,8 @@ public struct WaveformTimelineView: View {
             }
             .onChange(of: engine.trimmingSection?.id) { _ in
                 trimActiveHandleSide = .left
+                trimDragStartLeading = nil
+                trimDragStartTrailing = nil
             }
             .onChange(of: engine.requestedEditMIDICueId) { reqId in
                 guard let id = reqId else { return }
@@ -1265,9 +1269,13 @@ public struct WaveformTimelineView: View {
         .shadow(color: Color.black.opacity(0.55), radius: 2)
         .offset(x: activeX - 8, y: midY - 22)
         .gesture(
-            DragGesture()
+            DragGesture(minimumDistance: 1, coordinateSpace: .global)
                 .onChanged { gesture in
                     trimActiveHandleSide = .left
+                    let startLeading = trimDragStartLeading ?? engine.trimLeadingDuration
+                    if trimDragStartLeading == nil {
+                        trimDragStartLeading = startLeading
+                    }
                     let localBPM = engine.currentSong.instantaneousBPM(atSourceTime: trimming.baseAudioStartTime)
                     let (_, tsDen) = engine.currentSong.timeSignature(atSourceTime: trimming.baseAudioStartTime)
                     let secPerBeat = (60.0 / localBPM) * (4.0 / Double(max(1, tsDen)))
@@ -1275,13 +1283,16 @@ public struct WaveformTimelineView: View {
                     let deltaBeats = round(Double(gesture.translation.width / pxPerBeat))
                     let baseBeats = Int(round(trimming.baseDuration / secPerBeat))
                     let currentTrailingBeats = Int(round(engine.trimTrailingDuration / secPerBeat))
-                    let startLeadingBeats = Int(round(trimming.leadingTrimDuration / secPerBeat))
+                    let startLeadingBeats = Int(round(startLeading / secPerBeat))
                     let maxLeadingBeats = max(0, baseBeats - currentTrailingBeats - 1)
                     let newLeadingBeats = max(0, min(maxLeadingBeats, startLeadingBeats + Int(deltaBeats)))
                     let newLeadDur = Double(newLeadingBeats) * secPerBeat
                     if abs(engine.trimLeadingDuration - newLeadDur) > 0.001 {
                         engine.trimLeadingDuration = newLeadDur
                     }
+                }
+                .onEnded { _ in
+                    trimDragStartLeading = nil
                 }
         )
         
@@ -1297,9 +1308,13 @@ public struct WaveformTimelineView: View {
         .shadow(color: Color.black.opacity(0.55), radius: 2)
         .offset(x: activeX + activeW - 8, y: midY - 22)
         .gesture(
-            DragGesture()
+            DragGesture(minimumDistance: 1, coordinateSpace: .global)
                 .onChanged { gesture in
                     trimActiveHandleSide = .right
+                    let startTrailing = trimDragStartTrailing ?? engine.trimTrailingDuration
+                    if trimDragStartTrailing == nil {
+                        trimDragStartTrailing = startTrailing
+                    }
                     let endRefTime = trimming.baseAudioStartTime + max(0.0, trimming.baseDuration - 0.1)
                     let localBPM = engine.currentSong.instantaneousBPM(atSourceTime: endRefTime)
                     let (_, tsDen) = engine.currentSong.timeSignature(atSourceTime: endRefTime)
@@ -1308,13 +1323,16 @@ public struct WaveformTimelineView: View {
                     let deltaBeats = round(Double(-gesture.translation.width / pxPerBeat))
                     let baseBeats = Int(round(trimming.baseDuration / secPerBeat))
                     let currentLeadingBeats = Int(round(engine.trimLeadingDuration / secPerBeat))
-                    let startTrailingBeats = Int(round(trimming.trailingTrimDuration / secPerBeat))
+                    let startTrailingBeats = Int(round(startTrailing / secPerBeat))
                     let maxTrailingBeats = max(0, baseBeats - currentLeadingBeats - 1)
                     let newTrailingBeats = max(0, min(maxTrailingBeats, startTrailingBeats + Int(deltaBeats)))
                     let newTrailDur = Double(newTrailingBeats) * secPerBeat
                     if abs(engine.trimTrailingDuration - newTrailDur) > 0.001 {
                         engine.trimTrailingDuration = newTrailDur
                     }
+                }
+                .onEnded { _ in
+                    trimDragStartTrailing = nil
                 }
         )
         

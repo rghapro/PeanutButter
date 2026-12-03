@@ -1846,7 +1846,7 @@ public final class RemoteControlServer: ObservableObject {
 
     // MARK: - Jelly Charts Sync (v1)
 
-    private static func chartsTransitionTypeString(_ type: SongTransitionType) -> String {
+    nonisolated static func chartsTransitionTypeString(_ type: SongTransitionType) -> String {
         switch type {
         case .autoLink: return "autoLink"
         case .overlap: return "overlap"
@@ -1886,22 +1886,30 @@ public final class RemoteControlServer: ObservableObject {
                     return nil
                 }
             }()
-            let arrSections = song.sections.map { sec in
-                ArrangementSectionRef(
-                    id: sec.id,
-                    name: sec.name,
-                    abbreviation: sec.displayAbbreviation,
-                    colorHex: sec.colorHex,
-                    startTime: sec.startTime,
-                    endTime: sec.endTime
-                )
-            }
+            let arrSections = song.jellyArrangementSectionRefs()
             let cues = song.directionalCues.map { cue in
                 DirectionalCueSummary(
                     id: cue.id,
                     time: cue.time,
                     label: cue.label,
                     sectionId: cue.sectionId
+                )
+            }
+            let variants = song.resolvedChartVariants
+            let defaultVariant = variants.first(where: { $0.isDefault }) ?? variants.first
+            let variantSummaries: [ChartVariantSummary] = variants.map { variant in
+                var chartCopy = variant.chart
+                chartCopy.refreshRevisionHash()
+                return ChartVariantSummary(
+                    id: variant.id,
+                    name: variant.name,
+                    instrumentRole: variant.instrumentRole,
+                    sourceFormat: chartCopy.sourceFormat,
+                    revisionHash: chartCopy.revisionHash,
+                    hasPdf: variant.pdfData != nil && chartCopy.sourceFormat == .pdf,
+                    hasMusicXml: variant.musicXmlData != nil && chartCopy.sourceFormat == .musicXml,
+                    partNames: variant.partNames,
+                    isDefault: variant.isDefault
                 )
             }
             return ChartSetlistSongSummary(
@@ -1917,11 +1925,12 @@ public final class RemoteControlServer: ObservableObject {
                 timeSignatureDenominator: song.timeSignatureDenominator,
                 sections: arrSections,
                 directionalCues: cues,
-                chartRevisionHash: song.chart?.revisionHash,
-                hasPdf: song.chartPdfData != nil && song.chart?.sourceFormat == .pdf,
+                chartRevisionHash: defaultVariant?.chart.revisionHash ?? song.chart?.revisionHash,
+                hasPdf: ((defaultVariant?.pdfData ?? song.chartPdfData) != nil) && (defaultVariant?.chart.sourceFormat ?? song.chart?.sourceFormat) == .pdf,
                 skipInCharts: song.skipInJellyCharts,
                 transitionType: transitionTypeStr,
-                transitionStartTime: transitionStartTime
+                transitionStartTime: transitionStartTime,
+                chartVariants: variantSummaries
             )
         }
         return ChartSetlistResponse(
@@ -1933,20 +1942,42 @@ public final class RemoteControlServer: ObservableObject {
         )
     }
 
-    public func chart(forSongId songId: UUID) -> SongChart? {
+    private func findSongForCharts(songId: UUID) -> Song? {
         guard let engine = engine else { return nil }
         if engine.currentSong.id == songId || engine.currentSong.sourceSongId == songId {
-            return engine.currentSong.chart
+            return engine.currentSong
         }
-        return engine.currentSetlist.songs.first(where: { $0.id == songId || $0.sourceSongId == songId })?.chart
+        return engine.currentSetlist.songs.first(where: { $0.id == songId || $0.sourceSongId == songId })
+    }
+
+    public func chart(forSongId songId: UUID) -> SongChart? {
+        guard let song = findSongForCharts(songId: songId) else { return nil }
+        return song.defaultChartVariant?.chart ?? song.chart
     }
 
     public func chartPdfData(forSongId songId: UUID) -> Data? {
-        guard let engine = engine else { return nil }
-        if engine.currentSong.id == songId || engine.currentSong.sourceSongId == songId {
-            return engine.currentSong.chartPdfData
-        }
-        return engine.currentSetlist.songs.first(where: { $0.id == songId || $0.sourceSongId == songId })?.chartPdfData
+        guard let song = findSongForCharts(songId: songId) else { return nil }
+        return song.defaultChartVariant?.pdfData ?? song.chartPdfData
+    }
+
+    public func chartMusicXmlData(forSongId songId: UUID) -> Data? {
+        guard let song = findSongForCharts(songId: songId) else { return nil }
+        return song.defaultChartVariant?.musicXmlData
+    }
+
+    public func chartVariant(forSongId songId: UUID, variantId: UUID) -> SongChart? {
+        guard let song = findSongForCharts(songId: songId) else { return nil }
+        return song.resolvedChartVariants.first(where: { $0.id == variantId })?.chart
+    }
+
+    public func chartVariantPdfData(forSongId songId: UUID, variantId: UUID) -> Data? {
+        guard let song = findSongForCharts(songId: songId) else { return nil }
+        return song.resolvedChartVariants.first(where: { $0.id == variantId })?.pdfData
+    }
+
+    public func chartVariantMusicXmlData(forSongId songId: UUID, variantId: UUID) -> Data? {
+        guard let song = findSongForCharts(songId: songId) else { return nil }
+        return song.resolvedChartVariants.first(where: { $0.id == variantId })?.musicXmlData
     }
 
     public func broadcastChartsSetlistUpdated() {
@@ -2050,6 +2081,47 @@ public final class RemoteControlServer: ObservableObject {
                 sendHTTPResponse(status: "404 Not Found", contentType: "text/plain", body: Data("PDF not found".utf8), on: connection)
             }
             return
+        }
+
+        if parts.count == 2 && parts[1] == "musicxml" {
+            if let xml = chartMusicXmlData(forSongId: songId) {
+                sendHTTPResponse(status: "200 OK", contentType: "application/vnd.recordare.musicxml+xml; charset=utf-8", body: xml, on: connection)
+            } else {
+                sendHTTPResponse(status: "404 Not Found", contentType: "text/plain", body: Data("MusicXML not found".utf8), on: connection)
+            }
+            return
+        }
+
+        if parts.count >= 3 && parts[1] == "variant" {
+            guard let variantId = UUID(uuidString: String(parts[2])) else {
+                sendHTTPResponse(status: "400 Bad Request", contentType: "text/plain", body: Data("Invalid variant ID".utf8), on: connection)
+                return
+            }
+            if parts.count == 3 {
+                if let chart = chartVariant(forSongId: songId, variantId: variantId),
+                   let json = try? JSONEncoder().encode(chart) {
+                    sendHTTPResponse(status: "200 OK", contentType: "application/json; charset=utf-8", body: json, on: connection)
+                } else {
+                    sendHTTPResponse(status: "404 Not Found", contentType: "text/plain", body: Data("Variant chart not found".utf8), on: connection)
+                }
+                return
+            }
+            if parts.count == 4 && parts[3] == "pdf" {
+                if let pdf = chartVariantPdfData(forSongId: songId, variantId: variantId) {
+                    sendHTTPResponse(status: "200 OK", contentType: "application/pdf", body: pdf, on: connection)
+                } else {
+                    sendHTTPResponse(status: "404 Not Found", contentType: "text/plain", body: Data("Variant PDF not found".utf8), on: connection)
+                }
+                return
+            }
+            if parts.count == 4 && parts[3] == "musicxml" {
+                if let xml = chartVariantMusicXmlData(forSongId: songId, variantId: variantId) {
+                    sendHTTPResponse(status: "200 OK", contentType: "application/vnd.recordare.musicxml+xml; charset=utf-8", body: xml, on: connection)
+                } else {
+                    sendHTTPResponse(status: "404 Not Found", contentType: "text/plain", body: Data("Variant MusicXML not found".utf8), on: connection)
+                }
+                return
+            }
         }
 
         if parts.count == 1 {
@@ -2273,8 +2345,13 @@ public final class RemoteControlServer: ObservableObject {
 
     private func currentSetlistChartsSignature(for engine: MultitrackAudioEngine) -> String {
         let items = engine.currentSetlist.songs.map { song in
-            let secSig = song.sections.map { "\($0.id.uuidString):\($0.name)" }.joined(separator: ",")
-            return "\(song.id.uuidString):\(song.chart?.revisionHash ?? ""):\(song.skipInJellyCharts):\(song.transitionType.rawValue):\(secSig)"
+            let secSig = song.sections.map {
+                "\($0.id.uuidString):\($0.name):\(Int(($0.leadingTrimDuration * 100).rounded())):\(Int(($0.trailingTrimDuration * 100).rounded())):\(Int(($0.duration * 100).rounded())):\(Int(($0.sourceAudioStartTime * 100).rounded()))"
+            }.joined(separator: ",")
+            let varSig = song.resolvedChartVariants.map {
+                "\($0.id.uuidString):\($0.isDefault):\($0.name):\($0.instrumentRole.rawValue):\($0.chart.revisionHash)"
+            }.joined(separator: ";")
+            return "\(song.id.uuidString):\(song.chart?.revisionHash ?? ""):\(song.skipInJellyCharts):\(song.transitionType.rawValue):\(secSig):\(varSig)"
         }.joined(separator: "|")
         return "\(engine.currentSetlist.id.uuidString)|\(engine.currentSetlist.name)|\(items)"
     }

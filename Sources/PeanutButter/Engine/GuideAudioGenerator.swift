@@ -859,7 +859,7 @@ public final class GuideAudioGenerator: @unchecked Sendable {
         if sourceBuffer.format == targetFormat {
             normalizedBuffer = sourceBuffer
         } else {
-            normalizedBuffer = MasteringAudioResampler.convertBuffer(sourceBuffer, to: targetFormat) ?? sourceBuffer
+            normalizedBuffer = MasteringAudioResampler.convertBuffer(sourceBuffer, to: targetFormat, quality: .livePlayback) ?? sourceBuffer
         }
         
         // Auto-trim dead silence, compress mid-word syllable breaks, and calculate perceptual onset advance

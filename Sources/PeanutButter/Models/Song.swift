@@ -571,6 +571,54 @@ public struct KeyChangeEvent: Identifiable, Hashable, Sendable, Codable {
     }
 }
 
+/// A single chart or instrument part attached to a `Song` (ChordPro, PDF, or MusicXML).
+public struct SongChartVariant: Identifiable, Hashable, Sendable, Codable {
+    public var id: UUID
+    public var name: String
+    public var instrumentRole: ChartInstrumentRole
+    public var chart: SongChart
+    public var pdfData: Data?
+    public var musicXmlData: Data?
+    public var partNames: [String]
+    public var isDefault: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, instrumentRole, chart, pdfData, musicXmlData, partNames, isDefault
+    }
+
+    public init(
+        id: UUID = UUID(),
+        name: String,
+        instrumentRole: ChartInstrumentRole = .chordChart,
+        chart: SongChart,
+        pdfData: Data? = nil,
+        musicXmlData: Data? = nil,
+        partNames: [String] = [],
+        isDefault: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.instrumentRole = instrumentRole
+        self.chart = chart
+        self.pdfData = pdfData
+        self.musicXmlData = musicXmlData
+        self.partNames = partNames
+        self.isDefault = isDefault
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.name = try c.decodeIfPresent(String.self, forKey: .name) ?? "Chart"
+        self.instrumentRole = try c.decodeIfPresent(ChartInstrumentRole.self, forKey: .instrumentRole) ?? .chordChart
+        self.chart = try c.decode(SongChart.self, forKey: .chart)
+        self.pdfData = try c.decodeIfPresent(Data.self, forKey: .pdfData)
+        self.musicXmlData = try c.decodeIfPresent(Data.self, forKey: .musicXmlData)
+        self.partNames = try c.decodeIfPresent([String].self, forKey: .partNames) ?? []
+        self.isDefault = try c.decodeIfPresent(Bool.self, forKey: .isDefault) ?? false
+    }
+}
+
 public struct Song: Identifiable, Hashable, Sendable, Codable {
     public var id: UUID
     /// Original package ID when a song is added multiple times to a setlist so each instance has a unique `id`.
@@ -645,13 +693,57 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
     public var usesDefaultClickSound: Bool = true
     public var usesDefaultGuideVoice: Bool = true
     public var usesDefaultGuideFallback: Bool = true
-    public var clickAccentEnabled: Bool = true
+    public static func defaultClickSubdivisionSettings(
+        bpm: Double,
+        timeSignatureDenominator: Int = 4
+    ) -> (
+        accentEnabled: Bool,
+        quarterEnabled: Bool,
+        eighthEnabled: Bool,
+        sixteenthEnabled: Bool,
+        accentVolume: Float,
+        quarterVolume: Float,
+        eighthVolume: Float,
+        sixteenthVolume: Float
+    ) {
+        let eighthVolume: Float
+        let eighthEnabled: Bool
+        if bpm < 80.0 {
+            eighthVolume = 0.68
+            eighthEnabled = true
+        } else if bpm < 100.0 {
+            eighthVolume = 0.60
+            eighthEnabled = true
+        } else if bpm < 160.0 {
+            eighthVolume = 0.40
+            eighthEnabled = true
+        } else if timeSignatureDenominator == 8 {
+            eighthVolume = 0.40
+            eighthEnabled = true
+        } else {
+            eighthVolume = 0.0
+            eighthEnabled = false
+        }
+
+        return (
+            accentEnabled: false,
+            quarterEnabled: true,
+            eighthEnabled: eighthEnabled,
+            sixteenthEnabled: false,
+            accentVolume: 0.16,
+            quarterVolume: 0.80,
+            eighthVolume: eighthVolume,
+            sixteenthVolume: 0.0
+        )
+    }
+
+    public var clickAccentEnabled: Bool = false
     public var clickQuarterEnabled: Bool = true
     public var clickEighthEnabled: Bool = true
     public var clickSixteenthEnabled: Bool = false
-    public var clickAccentVolume: Float = 0.80
+    public var clickAccentVolume: Float = 0.16
     public var clickQuarterVolume: Float = 0.80
-    public var clickEighthVolume: Float = 0.70
+    public var clickEighthVolume: Float = 0.40
     public var clickSixteenthVolume: Float = 0.0
     public var guideCountInEnabled: Bool = true
     public var speakDirectionalCuesOnUploadedGuide: Bool = true
@@ -665,7 +757,75 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
     public var excludesClickAndGuide: Bool = false
     public var chart: SongChart? = nil
     public var chartPdfData: Data? = nil
+    public var chartVariants: [SongChartVariant] = []
     public var skipInJellyCharts: Bool = false
+
+    /// Returns `chartVariants` if present, or synthesizes a single default variant from legacy `chart` / `chartPdfData`.
+    public var resolvedChartVariants: [SongChartVariant] {
+        if !chartVariants.isEmpty {
+            return chartVariants
+        }
+        guard let legacyChart = chart else { return [] }
+        let defaultName = legacyChart.sourceFormat == .pdf ? "PDF Chart" : (legacyChart.sourceFormat == .musicXml ? "MusicXML Score" : "Chord Chart")
+        return [
+            SongChartVariant(
+                id: legacyChart.id,
+                name: defaultName,
+                instrumentRole: .chordChart,
+                chart: legacyChart,
+                pdfData: chartPdfData,
+                musicXmlData: nil,
+                partNames: [],
+                isDefault: true
+            )
+        ]
+    }
+
+    /// Returns the active default chart variant (if any).
+    public var defaultChartVariant: SongChartVariant? {
+        let resolved = resolvedChartVariants
+        return resolved.first(where: { $0.isDefault }) ?? resolved.first
+    }
+
+    /// Ensures `chartVariants` and legacy `chart` / `chartPdfData` stay bridged and consistent.
+    public mutating func normalizeChartVariants() {
+        if chartVariants.isEmpty {
+            if var legacyChart = chart {
+                legacyChart.refreshRevisionHash()
+                let defaultName = legacyChart.sourceFormat == .pdf ? "PDF Chart" : (legacyChart.sourceFormat == .musicXml ? "MusicXML Score" : "Chord Chart")
+                chartVariants = [
+                    SongChartVariant(
+                        id: legacyChart.id,
+                        name: defaultName,
+                        instrumentRole: .chordChart,
+                        chart: legacyChart,
+                        pdfData: chartPdfData,
+                        musicXmlData: nil,
+                        partNames: [],
+                        isDefault: true
+                    )
+                ]
+                self.chart = legacyChart
+            }
+            return
+        }
+
+        for idx in chartVariants.indices {
+            chartVariants[idx].chart.refreshRevisionHash()
+        }
+        if let firstDefaultIdx = chartVariants.firstIndex(where: { $0.isDefault }) {
+            for idx in chartVariants.indices {
+                chartVariants[idx].isDefault = (idx == firstDefaultIdx)
+            }
+        } else {
+            chartVariants[0].isDefault = true
+        }
+
+        if let def = chartVariants.first(where: { $0.isDefault }) ?? chartVariants.first {
+            self.chart = def.chart
+            self.chartPdfData = def.pdfData
+        }
+    }
     
     public var effectiveKey: String {
         MusicalKeyHelper.transposedKey(originalKey: musicalKey, semitones: transposeSemitones)
@@ -1765,14 +1925,14 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         usesDefaultClickSound: Bool = true,
         usesDefaultGuideVoice: Bool = true,
         usesDefaultGuideFallback: Bool = true,
-        clickAccentEnabled: Bool = true,
-        clickQuarterEnabled: Bool = true,
-        clickEighthEnabled: Bool = true,
-        clickSixteenthEnabled: Bool = false,
-        clickAccentVolume: Float = 0.80,
-        clickQuarterVolume: Float = 0.80,
-        clickEighthVolume: Float = 0.70,
-        clickSixteenthVolume: Float = 0.0,
+        clickAccentEnabled: Bool? = nil,
+        clickQuarterEnabled: Bool? = nil,
+        clickEighthEnabled: Bool? = nil,
+        clickSixteenthEnabled: Bool? = nil,
+        clickAccentVolume: Float? = nil,
+        clickQuarterVolume: Float? = nil,
+        clickEighthVolume: Float? = nil,
+        clickSixteenthVolume: Float? = nil,
         guideCountInEnabled: Bool = true,
         speakDirectionalCuesOnUploadedGuide: Bool = true,
         guideSectionsVolume: Float = 0.80,
@@ -1785,6 +1945,7 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         excludesClickAndGuide: Bool = false,
         chart: SongChart? = nil,
         chartPdfData: Data? = nil,
+        chartVariants: [SongChartVariant] = [],
         skipInJellyCharts: Bool = false
     ) {
         self.id = id
@@ -1835,14 +1996,18 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         self.usesDefaultClickSound = usesDefaultClickSound
         self.usesDefaultGuideVoice = usesDefaultGuideVoice
         self.usesDefaultGuideFallback = usesDefaultGuideFallback
-        self.clickAccentEnabled = clickAccentEnabled
-        self.clickQuarterEnabled = clickQuarterEnabled
-        self.clickEighthEnabled = clickEighthEnabled
-        self.clickSixteenthEnabled = clickSixteenthEnabled
-        self.clickAccentVolume = clickAccentVolume
-        self.clickQuarterVolume = clickQuarterVolume
-        self.clickEighthVolume = clickEighthVolume
-        self.clickSixteenthVolume = clickSixteenthVolume
+        let clickDefaults = Self.defaultClickSubdivisionSettings(
+            bpm: bpm,
+            timeSignatureDenominator: timeSignatureDenominator
+        )
+        self.clickAccentEnabled = clickAccentEnabled ?? clickDefaults.accentEnabled
+        self.clickQuarterEnabled = clickQuarterEnabled ?? clickDefaults.quarterEnabled
+        self.clickEighthEnabled = clickEighthEnabled ?? clickDefaults.eighthEnabled
+        self.clickSixteenthEnabled = clickSixteenthEnabled ?? clickDefaults.sixteenthEnabled
+        self.clickAccentVolume = clickAccentVolume ?? clickDefaults.accentVolume
+        self.clickQuarterVolume = clickQuarterVolume ?? clickDefaults.quarterVolume
+        self.clickEighthVolume = clickEighthVolume ?? clickDefaults.eighthVolume
+        self.clickSixteenthVolume = clickSixteenthVolume ?? clickDefaults.sixteenthVolume
         self.guideCountInEnabled = guideCountInEnabled
         self.speakDirectionalCuesOnUploadedGuide = speakDirectionalCuesOnUploadedGuide
         self.guideSectionsVolume = guideSectionsVolume
@@ -1855,7 +2020,9 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         self.excludesClickAndGuide = excludesClickAndGuide
         self.chart = chart
         self.chartPdfData = chartPdfData
+        self.chartVariants = chartVariants
         self.skipInJellyCharts = skipInJellyCharts
+        self.normalizeChartVariants()
         
         if !self.beatGrid.isEmpty || !self.timeSignatureChanges.isEmpty || !self.tempoEvents.isEmpty {
             self.reconcileSectionMeasuresWithBeatGrid()
@@ -1864,7 +2031,7 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
     
     enum CodingKeys: String, CodingKey {
         case id, title, artist, bpm, originalBPM, timeSignatureNumerator, timeSignatureDenominator, timeSignatureChanges, tempoEvents, keyChanges, musicalKey, transposeSemitones, preserveVocalFormants, sections, defaultSections, savedArrangements, activeArrangementId, defaultMidiCues, defaultDirectionalCues, defaultAutomationPoints, defaultSmpteCue, stemURLs, beatGrid, midiCues, directionalCues, automationPoints, smpteCue, proPresenterPlaylist, proPresenterPlaylistItem, transitionType, continuePad, continueClick, cueNextSongSection, announceSongEnabled, endFadeOutEnabled, fadeEndSectionEnabled, startPadWithSong, padPresetId, padIntroOutroOnly
-        case clickSource, guideSource, guideVoice, guideFallbackVoice, clickSound, usesDefaultClickSound, usesDefaultGuideVoice, usesDefaultGuideFallback, clickAccentEnabled, clickQuarterEnabled, clickEighthEnabled, clickSixteenthEnabled, clickAccentVolume, clickQuarterVolume, clickEighthVolume, clickSixteenthVolume, guideCountInEnabled, speakDirectionalCuesOnUploadedGuide, guideSectionsVolume, guideSectionsEnabled, guideDirectionsVolume, guideDirectionsEnabled, guideFallbackVolume, guideFallbackEnabled, autoInfiniteLoop, excludesClickAndGuide, chart, chartPdfData, skipInJellyCharts
+        case clickSource, guideSource, guideVoice, guideFallbackVoice, clickSound, usesDefaultClickSound, usesDefaultGuideVoice, usesDefaultGuideFallback, clickAccentEnabled, clickQuarterEnabled, clickEighthEnabled, clickSixteenthEnabled, clickAccentVolume, clickQuarterVolume, clickEighthVolume, clickSixteenthVolume, guideCountInEnabled, speakDirectionalCuesOnUploadedGuide, guideSectionsVolume, guideSectionsEnabled, guideDirectionsVolume, guideDirectionsEnabled, guideFallbackVolume, guideFallbackEnabled, autoInfiniteLoop, excludesClickAndGuide, chart, chartPdfData, chartVariants, skipInJellyCharts
     }
     
     public init(from decoder: Decoder) throws {
@@ -1923,14 +2090,18 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         self.clickSound = decodedClickSound ?? ClickSoundType.defaultSound
         self.usesDefaultClickSound = try container.decodeIfPresent(Bool.self, forKey: .usesDefaultClickSound) ?? (decodedClickSound == nil)
         self.usesDefaultGuideVoice = try container.decodeIfPresent(Bool.self, forKey: .usesDefaultGuideVoice) ?? (decodedGuideVoice == nil)
-        self.clickAccentEnabled = try container.decodeIfPresent(Bool.self, forKey: .clickAccentEnabled) ?? true
-        self.clickQuarterEnabled = try container.decodeIfPresent(Bool.self, forKey: .clickQuarterEnabled) ?? true
-        self.clickEighthEnabled = try container.decodeIfPresent(Bool.self, forKey: .clickEighthEnabled) ?? true
-        self.clickSixteenthEnabled = try container.decodeIfPresent(Bool.self, forKey: .clickSixteenthEnabled) ?? false
-        self.clickAccentVolume = try container.decodeIfPresent(Float.self, forKey: .clickAccentVolume) ?? 0.80
-        self.clickQuarterVolume = try container.decodeIfPresent(Float.self, forKey: .clickQuarterVolume) ?? 0.80
-        self.clickEighthVolume = try container.decodeIfPresent(Float.self, forKey: .clickEighthVolume) ?? 0.70
-        self.clickSixteenthVolume = try container.decodeIfPresent(Float.self, forKey: .clickSixteenthVolume) ?? 0.0
+        let clickDefaults = Self.defaultClickSubdivisionSettings(
+            bpm: self.bpm,
+            timeSignatureDenominator: self.timeSignatureDenominator
+        )
+        self.clickAccentEnabled = try container.decodeIfPresent(Bool.self, forKey: .clickAccentEnabled) ?? clickDefaults.accentEnabled
+        self.clickQuarterEnabled = try container.decodeIfPresent(Bool.self, forKey: .clickQuarterEnabled) ?? clickDefaults.quarterEnabled
+        self.clickEighthEnabled = try container.decodeIfPresent(Bool.self, forKey: .clickEighthEnabled) ?? clickDefaults.eighthEnabled
+        self.clickSixteenthEnabled = try container.decodeIfPresent(Bool.self, forKey: .clickSixteenthEnabled) ?? clickDefaults.sixteenthEnabled
+        self.clickAccentVolume = try container.decodeIfPresent(Float.self, forKey: .clickAccentVolume) ?? clickDefaults.accentVolume
+        self.clickQuarterVolume = try container.decodeIfPresent(Float.self, forKey: .clickQuarterVolume) ?? clickDefaults.quarterVolume
+        self.clickEighthVolume = try container.decodeIfPresent(Float.self, forKey: .clickEighthVolume) ?? clickDefaults.eighthVolume
+        self.clickSixteenthVolume = try container.decodeIfPresent(Float.self, forKey: .clickSixteenthVolume) ?? clickDefaults.sixteenthVolume
         self.guideCountInEnabled = try container.decodeIfPresent(Bool.self, forKey: .guideCountInEnabled) ?? true
         self.speakDirectionalCuesOnUploadedGuide = try container.decodeIfPresent(Bool.self, forKey: .speakDirectionalCuesOnUploadedGuide) ?? true
         self.guideSectionsVolume = try container.decodeIfPresent(Float.self, forKey: .guideSectionsVolume) ?? 0.80
@@ -1943,7 +2114,9 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         self.excludesClickAndGuide = try container.decodeIfPresent(Bool.self, forKey: .excludesClickAndGuide) ?? false
         self.chart = try container.decodeIfPresent(SongChart.self, forKey: .chart)
         self.chartPdfData = try container.decodeIfPresent(Data.self, forKey: .chartPdfData)
+        self.chartVariants = try container.decodeIfPresent([SongChartVariant].self, forKey: .chartVariants) ?? []
         self.skipInJellyCharts = try container.decodeIfPresent(Bool.self, forKey: .skipInJellyCharts) ?? false
+        self.normalizeChartVariants()
         
         if !self.beatGrid.isEmpty || !self.timeSignatureChanges.isEmpty || !self.tempoEvents.isEmpty {
             self.reconcileSectionMeasuresWithBeatGrid()
@@ -2019,6 +2192,64 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
             return true
         case .cueNextSong, .stayInSong, .cueFirstSong:
             return false
+        }
+    }
+
+    /// Builds `ArrangementSectionRef` entries with normalized `trimStartFraction` / `trimEndFraction`
+    /// for both explicitly trimmed sections and sections split from `defaultSections`.
+    public func jellyArrangementSectionRefs() -> [ArrangementSectionRef] {
+        func splitBaseName(for name: String) -> String {
+            var trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let suffixes = [" (Part 1)", " (Part 2)", " B"]
+            for suffix in suffixes {
+                if trimmed.count > suffix.count && trimmed.lowercased().hasSuffix(suffix.lowercased()) {
+                    trimmed = String(trimmed.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    break
+                }
+            }
+            return trimmed
+        }
+
+        return sections.map { sec in
+            var trimStart: Double? = nil
+            var trimEnd: Double? = nil
+
+            if sec.isTrimmed && sec.baseDuration > 0.01 {
+                let s = max(0.0, min(1.0, sec.leadingTrimDuration / sec.baseDuration))
+                let e = max(s, min(1.0, (sec.baseDuration - sec.trailingTrimDuration) / sec.baseDuration))
+                if !(s <= 0.02 && e >= 0.98) {
+                    trimStart = s
+                    trimEnd = e
+                }
+            } else if !defaultSections.isEmpty && sec.duration > 0.01 {
+                let baseName = splitBaseName(for: sec.name)
+                let secSrcStart = sec.sourceAudioStartTime
+                let secSrcEnd = secSrcStart + sec.duration
+                if let def = defaultSections.first(where: { d in
+                    d.name.caseInsensitiveCompare(baseName) == .orderedSame &&
+                    d.duration > sec.duration + 0.05 &&
+                    secSrcStart >= d.sourceAudioStartTime - 0.05 &&
+                    secSrcEnd <= d.sourceAudioStartTime + d.duration + 0.05
+                }) {
+                    let s = max(0.0, min(1.0, (secSrcStart - def.sourceAudioStartTime) / def.duration))
+                    let e = max(s, min(1.0, (secSrcEnd - def.sourceAudioStartTime) / def.duration))
+                    if !(s <= 0.02 && e >= 0.98) {
+                        trimStart = s
+                        trimEnd = e
+                    }
+                }
+            }
+
+            return ArrangementSectionRef(
+                id: sec.id,
+                name: sec.name,
+                abbreviation: sec.displayAbbreviation,
+                colorHex: sec.colorHex,
+                startTime: sec.startTime,
+                endTime: sec.endTime,
+                trimStartFraction: trimStart,
+                trimEndFraction: trimEnd
+            )
         }
     }
 }

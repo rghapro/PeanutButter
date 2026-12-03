@@ -109,6 +109,44 @@ public struct TrackFileMetadata: Codable, Sendable {
     }
 }
 
+/// Lightweight metadata for a single chart variant stored under `charts/<variantId>.*` in `.pbsong` / `.pbsession`.
+public struct SongChartVariantMetadata: Codable, Sendable, Equatable {
+    public var id: UUID
+    public var name: String
+    public var instrumentRole: ChartInstrumentRole
+    public var sourceFormat: ChartSourceFormat
+    public var isDefault: Bool
+    public var musicXmlFilename: String?
+    public var partNames: [String]
+    public var revisionHash: String
+    public var hasPdf: Bool
+    public var hasMusicXml: Bool
+
+    public init(
+        id: UUID,
+        name: String,
+        instrumentRole: ChartInstrumentRole = .chordChart,
+        sourceFormat: ChartSourceFormat = .structured,
+        isDefault: Bool = false,
+        musicXmlFilename: String? = nil,
+        partNames: [String] = [],
+        revisionHash: String = "",
+        hasPdf: Bool = false,
+        hasMusicXml: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.instrumentRole = instrumentRole
+        self.sourceFormat = sourceFormat
+        self.isDefault = isDefault
+        self.musicXmlFilename = musicXmlFilename
+        self.partNames = partNames
+        self.revisionHash = revisionHash
+        self.hasPdf = hasPdf
+        self.hasMusicXml = hasMusicXml
+    }
+}
+
 /// Metadata specification for a standalone song package (.pbsong or .multitrack)
 public struct SongPackageMetadata: Codable, Sendable {
     public var version: Int = 3
@@ -182,6 +220,7 @@ public struct SongPackageMetadata: Codable, Sendable {
     public var excludesClickAndGuide: Bool? = nil
     public var chart: SongChart? = nil
     public var chartPdfData: Data? = nil
+    public var chartVariants: [SongChartVariantMetadata]? = nil
     public var skipInJellyCharts: Bool? = nil
     
     public init(
@@ -254,6 +293,7 @@ public struct SongPackageMetadata: Codable, Sendable {
         excludesClickAndGuide: Bool? = nil,
         chart: SongChart? = nil,
         chartPdfData: Data? = nil,
+        chartVariants: [SongChartVariantMetadata]? = nil,
         skipInJellyCharts: Bool? = nil
     ) {
         self.version = version
@@ -325,6 +365,7 @@ public struct SongPackageMetadata: Codable, Sendable {
         self.excludesClickAndGuide = excludesClickAndGuide
         self.chart = chart
         self.chartPdfData = chartPdfData
+        self.chartVariants = chartVariants
         self.skipInJellyCharts = skipInJellyCharts
     }
     
@@ -337,7 +378,7 @@ public struct SongPackageMetadata: Codable, Sendable {
         case clickSource, guideSource, guideVoice, guideFallbackVoice, clickSound, usesDefaultClickSound, usesDefaultGuideVoice, usesDefaultGuideFallback
         case clickAccentEnabled, clickQuarterEnabled, clickEighthEnabled, clickSixteenthEnabled
         case clickAccentVolume, clickQuarterVolume, clickEighthVolume, clickSixteenthVolume
-        case guideCountInEnabled, speakDirectionalCuesOnUploadedGuide, guideSectionsVolume, guideSectionsEnabled, guideDirectionsVolume, guideDirectionsEnabled, guideFallbackVolume, guideFallbackEnabled, autoInfiniteLoop, excludesClickAndGuide, chart, chartPdfData, skipInJellyCharts
+        case guideCountInEnabled, speakDirectionalCuesOnUploadedGuide, guideSectionsVolume, guideSectionsEnabled, guideDirectionsVolume, guideDirectionsEnabled, guideFallbackVolume, guideFallbackEnabled, autoInfiniteLoop, excludesClickAndGuide, chart, chartPdfData, chartVariants, skipInJellyCharts
     }
     
     public init(from decoder: Decoder) throws {
@@ -413,6 +454,7 @@ public struct SongPackageMetadata: Codable, Sendable {
         self.excludesClickAndGuide = try container.decodeIfPresent(Bool.self, forKey: .excludesClickAndGuide)
         self.chart = try container.decodeIfPresent(SongChart.self, forKey: .chart)
         self.chartPdfData = try container.decodeIfPresent(Data.self, forKey: .chartPdfData)
+        self.chartVariants = try container.decodeIfPresent([SongChartVariantMetadata].self, forKey: .chartVariants)
         self.skipInJellyCharts = try container.decodeIfPresent(Bool.self, forKey: .skipInJellyCharts)
     }
 }
@@ -2220,6 +2262,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
         
         writeArtworkIfNeeded(song.artworkData, to: targetRoot.appendingPathComponent("artwork.png"))
         writePeaksSidecarIfNeeded(peaksByTrackId, to: targetRoot.appendingPathComponent("peaks.bin"))
+        try writeChartVariantSidecars(for: song, into: targetRoot)
         
         let songMeta = makeSongPackageMetadata(song: song, tracks: trackEntries, embedArtworkInJSON: false)
         
@@ -2355,7 +2398,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
             do {
                 try unzipSelectedEntries(
                     archiveURL: sourceURL,
-                    entryPatterns: ["song.json", "artwork.png", "peaks.bin"],
+                    entryPatterns: ["song.json", "artwork.png", "peaks.bin", "charts/*"],
                     toFolderURL: tempDir,
                     requiredRelativeFile: "song.json"
                 )
@@ -2430,12 +2473,14 @@ public final class PlaybackFileManager: @unchecked Sendable {
             stubTracks.append((stemTrack, tinyBuf))
         }
 
+        let loadedVariants = readChartVariantSidecars(meta: songMeta, from: rootFolder)
         let builtSong = buildSong(
             from: songMeta,
             artworkOverride: loadedArtwork ?? songMeta.artworkData,
             stemURLs: resolvedStemURLs,
             resolvedClickSource: resolvedClickSource,
-            resolvedGuideSource: resolvedGuideSource
+            resolvedGuideSource: resolvedGuideSource,
+            chartVariantsOverride: loadedVariants
         )
         return FastHydratedSong(
             song: builtSong,
@@ -2834,6 +2879,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
             }
             cursor += count
             writePeaksSidecarIfNeeded(songPeaksByTrackId, to: songSubDirs[songIndex].appendingPathComponent("peaks.bin"))
+            try writeChartVariantSidecars(for: songData.song, into: songSubDirs[songIndex])
             let songMeta = makeSongPackageMetadata(song: songData.song, tracks: trackEntries, embedArtworkInJSON: false)
             songPackageEntries.append(songMeta)
             if cloudStemsDir != nil {
@@ -2988,6 +3034,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
             let (song, loadedTracks, loadedTransposed) = decodeSongEntry(
                 songEntry: songEntry,
                 rootFolder: rootFolder,
+                chartSidecarFolder: songDir,
                 artworkOverride: loadedArtwork,
                 canonicalFormat: canonicalFormat,
                 preloadedPeaksByTrackId: sidecarPeaks
@@ -3235,6 +3282,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
                 excludesClickAndGuide: songEntry.excludesClickAndGuide ?? false,
                 chart: songEntry.chart,
                 chartPdfData: songEntry.chartPdfData,
+                chartVariants: readChartVariantSidecars(meta: songEntry, from: songDir),
                 skipInJellyCharts: songEntry.skipInJellyCharts ?? false
             )
             song.timeSignatureChanges = songEntry.timeSignatureChanges
@@ -3405,6 +3453,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
         canonicalFormat: AVAudioFormat?,
         localLibraryIndex: [LocalLibrarySongEntry]? = nil,
         keepPCMInMemory: Bool = true,
+        maxTrackConcurrency: Int? = nil,
         isCancelled: (() -> Bool)? = nil,
         progressHandler: ((Int, Int) -> Void)? = nil
     ) -> (tracks: [(StemTrack, AVAudioPCMBuffer)], transposedBuffers: [UUID: AVAudioPCMBuffer]) {
@@ -3413,11 +3462,13 @@ public final class PlaybackFileManager: @unchecked Sendable {
         let (_, loadedTracks, loadedTransposed) = decodeSongEntry(
             songEntry: songEntry,
             rootFolder: rootFolder,
+            chartSidecarFolder: songDir,
             artworkOverride: songEntry.artworkData,
             canonicalFormat: canonicalFormat,
             preloadedPeaksByTrackId: preloadedPeaks,
             localLibraryIndex: localLibraryIndex,
             keepPCMInMemory: keepPCMInMemory,
+            maxTrackConcurrency: maxTrackConcurrency,
             isCancelled: isCancelled,
             progressHandler: progressHandler
         )
@@ -3474,11 +3525,13 @@ public final class PlaybackFileManager: @unchecked Sendable {
     private func decodeSongEntry(
         songEntry: SongPackageMetadata,
         rootFolder: URL,
+        chartSidecarFolder: URL? = nil,
         artworkOverride: Data?,
         canonicalFormat: AVAudioFormat?,
         preloadedPeaksByTrackId: [UUID: [Float]] = [:],
         localLibraryIndex: [LocalLibrarySongEntry]? = nil,
         keepPCMInMemory: Bool = true,
+        maxTrackConcurrency: Int? = nil,
         isCancelled: (() -> Bool)? = nil,
         progressHandler: ((Int, Int) -> Void)? = nil
     ) -> (song: Song, tracks: [(StemTrack, AVAudioPCMBuffer)], transposedBuffers: [UUID: AVAudioPCMBuffer]) {
@@ -3532,23 +3585,38 @@ public final class PlaybackFileManager: @unchecked Sendable {
                 }
             }
 
-            DispatchQueue.concurrentPerform(iterations: trackCount) { idx in
-                defer {
-                    if let progressHandler = progressHandler {
-                        progressLock.lock()
-                        completedTracks += 1
-                        let done = completedTracks
-                        progressLock.unlock()
-                        if packReportedProgress {
-                            let scaled = 800 + (done * 200) / trackCount
-                            progressHandler(scaled, 1000)
-                        } else {
-                            progressHandler(done, trackCount)
+            let defaultConcurrency = max(2, min(6, ProcessInfo.processInfo.activeProcessorCount / 2))
+            let workerCount = max(1, min(trackCount, maxTrackConcurrency ?? defaultConcurrency))
+            let nextIndexLock = NSLock()
+            var nextIndex = 0
+            DispatchQueue.concurrentPerform(iterations: workerCount) { _ in
+                while true {
+                    if isCancelled?() == true { return }
+                    nextIndexLock.lock()
+                    let idx = nextIndex
+                    if idx >= trackCount {
+                        nextIndexLock.unlock()
+                        return
+                    }
+                    nextIndex += 1
+                    nextIndexLock.unlock()
+
+                    defer {
+                        if let progressHandler = progressHandler {
+                            progressLock.lock()
+                            completedTracks += 1
+                            let done = completedTracks
+                            progressLock.unlock()
+                            if packReportedProgress {
+                                let scaled = 800 + (done * 200) / trackCount
+                                progressHandler(scaled, 1000)
+                            } else {
+                                progressHandler(done, trackCount)
+                            }
                         }
                     }
-                }
-                if isCancelled?() == true { return }
-                let tm = songEntry.tracks[idx]
+                    if isCancelled?() == true { return }
+                    let tm = songEntry.tracks[idx]
                 let cachedURL = self.cachedStemURL(for: tm.id)
                 
                 // Case 1: Generated Click / Guide track with no audio file on disk
@@ -3797,6 +3865,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
                     bufferToReturn = finalBuffer
                 }
                 decodedBox[idx] = DecodedTrackItem(track: stemTrack, buffer: bufferToReturn, persistentURL: persistentURL, transposedBuffer: transposedBuffer)
+                }
             }
         }
         
@@ -3827,12 +3896,14 @@ public final class PlaybackFileManager: @unchecked Sendable {
         let resolvedClickSource: ClickSource = hasUploadedClickFile ? (songEntry.clickSource ?? .uploaded) : .generated
         let resolvedGuideSource: GuideSource = hasUploadedGuideFile ? (songEntry.guideSource ?? .uploaded) : .generated
         
+        let loadedVariants = readChartVariantSidecars(meta: songEntry, from: chartSidecarFolder ?? rootFolder)
         let song = buildSong(
             from: songEntry,
             artworkOverride: artworkOverride,
             stemURLs: stemURLs,
             resolvedClickSource: resolvedClickSource,
-            resolvedGuideSource: resolvedGuideSource
+            resolvedGuideSource: resolvedGuideSource,
+            chartVariantsOverride: loadedVariants
         )
         
         return (song, loadedTracks, loadedTransposed)
@@ -3875,7 +3946,8 @@ public final class PlaybackFileManager: @unchecked Sendable {
         artworkOverride: Data?,
         stemURLs: [URL],
         resolvedClickSource: ClickSource,
-        resolvedGuideSource: GuideSource
+        resolvedGuideSource: GuideSource,
+        chartVariantsOverride: [SongChartVariant] = []
     ) -> Song {
         let resolvedGuide = Self.resolvedGuideVoiceSettings(for: songEntry)
         let resolvedFallback = Self.resolvedFallbackSettings(for: songEntry)
@@ -3948,6 +4020,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
             excludesClickAndGuide: songEntry.excludesClickAndGuide ?? false,
             chart: songEntry.chart,
             chartPdfData: songEntry.chartPdfData,
+            chartVariants: chartVariantsOverride,
             skipInJellyCharts: songEntry.skipInJellyCharts ?? false
         )
     }
@@ -4027,27 +4100,189 @@ public final class PlaybackFileManager: @unchecked Sendable {
             excludesClickAndGuide: song.excludesClickAndGuide ? true : nil,
             chart: song.chart,
             chartPdfData: song.chartPdfData,
+            chartVariants: song.resolvedChartVariants.isEmpty ? nil : song.resolvedChartVariants.map { variant in
+                var chartCopy = variant.chart
+                chartCopy.refreshRevisionHash()
+                return SongChartVariantMetadata(
+                    id: variant.id,
+                    name: variant.name,
+                    instrumentRole: variant.instrumentRole,
+                    sourceFormat: chartCopy.sourceFormat,
+                    isDefault: variant.isDefault,
+                    musicXmlFilename: chartCopy.musicXmlFilename,
+                    partNames: variant.partNames,
+                    revisionHash: chartCopy.revisionHash,
+                    hasPdf: variant.pdfData != nil && chartCopy.sourceFormat == .pdf,
+                    hasMusicXml: variant.musicXmlData != nil && chartCopy.sourceFormat == .musicXml
+                )
+            },
             skipInJellyCharts: song.skipInJellyCharts ? true : nil
         )
     }
 
-    /// Exports a lightweight `.jellyset` JSON bundle for offline practice in Jelly.
-    public func exportJellySetlistBundle(setlist: Setlist, to url: URL) throws {
+    internal func writeChartVariantSidecars(for song: Song, into songFolder: URL) throws {
+        let fm = FileManager.default
+        let chartsDir = songFolder.appendingPathComponent("charts", isDirectory: true)
+        let variants = song.resolvedChartVariants
+        if variants.isEmpty {
+            if fm.fileExists(atPath: chartsDir.path) {
+                try? fm.removeItem(at: chartsDir)
+            }
+            return
+        }
+        try fm.createDirectory(at: chartsDir, withIntermediateDirectories: true)
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+
+        var expectedFiles = Set<String>()
+        for variant in variants {
+            var chartCopy = variant.chart
+            chartCopy.refreshRevisionHash()
+
+            let chartFile = "\(variant.id.uuidString).jellychart"
+            expectedFiles.insert(chartFile)
+            let chartURL = chartsDir.appendingPathComponent(chartFile)
+            try coordinatedWriteData(try encoder.encode(chartCopy), to: chartURL)
+
+            if chartCopy.sourceFormat == .pdf, let pdfData = variant.pdfData {
+                let pdfFile = "\(variant.id.uuidString).pdf"
+                expectedFiles.insert(pdfFile)
+                try coordinatedWriteData(pdfData, to: chartsDir.appendingPathComponent(pdfFile))
+            }
+            if chartCopy.sourceFormat == .musicXml, let xmlData = variant.musicXmlData {
+                let xmlFile = "\(variant.id.uuidString).musicxml"
+                expectedFiles.insert(xmlFile)
+                try coordinatedWriteData(xmlData, to: chartsDir.appendingPathComponent(xmlFile))
+            }
+        }
+
+        if let existing = try? fm.contentsOfDirectory(at: chartsDir, includingPropertiesForKeys: nil) {
+            for file in existing where !expectedFiles.contains(file.lastPathComponent) {
+                try? fm.removeItem(at: file)
+            }
+        }
+    }
+
+    internal func readChartVariantSidecars(meta: SongPackageMetadata, from songFolder: URL) -> [SongChartVariant] {
+        guard let variantMetas = meta.chartVariants, !variantMetas.isEmpty else {
+            return []
+        }
+        let fm = FileManager.default
+        let chartsDir = songFolder.appendingPathComponent("charts", isDirectory: true)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+
+        var loaded: [SongChartVariant] = []
+        for vm in variantMetas {
+            let chartURL = chartsDir.appendingPathComponent("\(vm.id.uuidString).jellychart")
+            var decodedChart: SongChart?
+            if fm.fileExists(atPath: chartURL.path),
+               let data = try? Data(contentsOf: chartURL) {
+                decodedChart = try? decoder.decode(SongChart.self, from: data)
+            }
+            if decodedChart == nil, vm.isDefault, let legacy = meta.chart {
+                decodedChart = legacy
+            }
+            guard var chart = decodedChart else { continue }
+            chart.refreshRevisionHash()
+
+            let pdfURL = chartsDir.appendingPathComponent("\(vm.id.uuidString).pdf")
+            var pdfData: Data? = nil
+            if vm.hasPdf || chart.sourceFormat == .pdf {
+                if fm.fileExists(atPath: pdfURL.path) {
+                    pdfData = try? Data(contentsOf: pdfURL)
+                } else if vm.isDefault {
+                    pdfData = meta.chartPdfData
+                }
+            }
+
+            let xmlURL = chartsDir.appendingPathComponent("\(vm.id.uuidString).musicxml")
+            var xmlData: Data? = nil
+            if (vm.hasMusicXml || chart.sourceFormat == .musicXml), fm.fileExists(atPath: xmlURL.path) {
+                xmlData = try? Data(contentsOf: xmlURL)
+            }
+
+            loaded.append(
+                SongChartVariant(
+                    id: vm.id,
+                    name: vm.name,
+                    instrumentRole: vm.instrumentRole,
+                    chart: chart,
+                    pdfData: pdfData,
+                    musicXmlData: xmlData,
+                    partNames: vm.partNames,
+                    isDefault: vm.isDefault
+                )
+            )
+        }
+        return loaded
+    }
+
+    /// Encodes a lightweight `.jellyset` JSON bundle for offline practice in Jelly.
+    public func encodeJellySetlistBundleData(setlist: Setlist) throws -> Data {
         var chartsBySongId: [String: SongChart] = [:]
-        let summaries: [ChartSetlistSongSummary] = setlist.songs.map { song in
-            if let chart = song.chart {
+        var variantChartsById: [String: SongChart] = [:]
+        var variantMusicXmlById: [String: String] = [:]
+        let songs = setlist.songs
+        let summaries: [ChartSetlistSongSummary] = songs.enumerated().map { idx, song in
+            let variants = song.resolvedChartVariants
+            let defaultVariant = variants.first(where: { $0.isDefault }) ?? variants.first
+            if var chart = defaultVariant?.chart ?? song.chart {
+                chart.refreshRevisionHash()
                 chartsBySongId[song.id.uuidString] = chart
             }
-            let arrSections = song.sections.map { sec in
-                ArrangementSectionRef(
-                    id: sec.id,
-                    name: sec.name,
-                    abbreviation: sec.displayAbbreviation,
-                    colorHex: sec.colorHex,
-                    startTime: sec.startTime,
-                    endTime: sec.endTime
+            var variantSummaries: [ChartVariantSummary] = []
+            for variant in variants {
+                var chartCopy = variant.chart
+                chartCopy.refreshRevisionHash()
+                variantChartsById[variant.id.uuidString] = chartCopy
+                let hasPdf = (variant.pdfData != nil && chartCopy.sourceFormat == .pdf)
+                let hasMusicXml = (variant.musicXmlData != nil && chartCopy.sourceFormat == .musicXml)
+                if hasMusicXml, let xmlData = variant.musicXmlData, let xmlString = String(data: xmlData, encoding: .utf8) {
+                    variantMusicXmlById[variant.id.uuidString] = xmlString
+                }
+                variantSummaries.append(
+                    ChartVariantSummary(
+                        id: variant.id,
+                        name: variant.name,
+                        instrumentRole: variant.instrumentRole,
+                        sourceFormat: chartCopy.sourceFormat,
+                        revisionHash: chartCopy.revisionHash,
+                        hasPdf: hasPdf,
+                        hasMusicXml: hasMusicXml,
+                        partNames: variant.partNames,
+                        isDefault: variant.isDefault
+                    )
                 )
             }
+
+            let nextSong: Song? = (idx + 1 < songs.count) ? songs[idx + 1] : nil
+            let transitionTypeStr = RemoteControlServer.chartsTransitionTypeString(song.transitionType)
+            let transitionStartTime: TimeInterval? = {
+                guard let nextSong = nextSong else { return nil }
+                let secMax = song.sections.map(\.endTime).max() ?? 0.0
+                let songDuration = secMax > 0 ? secMax : song.totalDuration
+                guard songDuration > 0 else { return nil }
+                switch song.transitionType {
+                case .autoLink:
+                    return song.sections.sorted { $0.startTime < $1.startTime }.last?.endTime ?? songDuration
+                case .overlap:
+                    return MultitrackAudioEngine.overlapTransitionStartTime(
+                        from: song,
+                        currentDuration: songDuration,
+                        to: nextSong
+                    )
+                case .crossfade:
+                    let nextBPM = nextSong.bpm > 20.0 ? nextSong.bpm : 120.0
+                    let twoBarsSec = max(0.5, (60.0 / nextBPM) * (4.0 / Double(max(1, nextSong.timeSignatureDenominator))) * Double(max(1, nextSong.timeSignatureNumerator)) * 2.0)
+                    return max(0.0, songDuration - min(songDuration, twoBarsSec))
+                case .cueNextSong, .stayInSong, .cueFirstSong:
+                    return nil
+                }
+            }()
+            let arrSections = song.jellyArrangementSectionRefs()
             let cues = song.directionalCues.map { cue in
                 DirectionalCueSummary(
                     id: cue.id,
@@ -4056,6 +4291,9 @@ public final class PlaybackFileManager: @unchecked Sendable {
                     sectionId: cue.sectionId
                 )
             }
+            var defaultChartCopy = defaultVariant?.chart ?? song.chart
+            defaultChartCopy?.refreshRevisionHash()
+            let defaultHasPdf = ((defaultVariant?.pdfData ?? song.chartPdfData) != nil && defaultChartCopy?.sourceFormat == .pdf)
             return ChartSetlistSongSummary(
                 songId: song.id,
                 sourceSongId: song.sourceSongId,
@@ -4069,21 +4307,31 @@ public final class PlaybackFileManager: @unchecked Sendable {
                 timeSignatureDenominator: song.timeSignatureDenominator,
                 sections: arrSections,
                 directionalCues: cues,
-                chartRevisionHash: song.chart?.revisionHash,
-                hasPdf: song.chartPdfData != nil && song.chart?.sourceFormat == .pdf,
-                skipInCharts: song.skipInJellyCharts
+                chartRevisionHash: defaultChartCopy?.revisionHash,
+                hasPdf: defaultHasPdf,
+                skipInCharts: song.skipInJellyCharts,
+                transitionType: transitionTypeStr,
+                transitionStartTime: transitionStartTime,
+                chartVariants: variantSummaries
             )
         }
         let bundle = JellySetlistBundle(
             setlistId: setlist.id,
             setlistName: setlist.name,
             songs: summaries,
-            charts: chartsBySongId
+            charts: chartsBySongId,
+            variantCharts: variantChartsById.isEmpty ? nil : variantChartsById,
+            variantMusicXml: variantMusicXmlById.isEmpty ? nil : variantMusicXmlById
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
-        let data = try encoder.encode(bundle)
+        return try encoder.encode(bundle)
+    }
+
+    /// Exports a lightweight `.jellyset` JSON bundle for offline practice in Jelly.
+    public func exportJellySetlistBundle(setlist: Setlist, to url: URL) throws {
+        let data = try encodeJellySetlistBundleData(setlist: setlist)
         try data.write(to: url, options: .atomic)
     }
     
@@ -4249,7 +4497,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
         if stereoBuffer.format.sampleRate == targetFormat.sampleRate && stereoBuffer.format.channelCount == targetFormat.channelCount {
             normalized = stereoBuffer
         } else {
-            normalized = MasteringAudioResampler.convertBuffer(stereoBuffer, to: targetFormat) ?? stereoBuffer
+            normalized = MasteringAudioResampler.convertBuffer(stereoBuffer, to: targetFormat, quality: .livePlayback) ?? stereoBuffer
         }
         return compactInt16 ? CompactPCMBuffer.compressToCompactInt16(normalized) : normalized
     }
@@ -5120,7 +5368,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
     private func unzipMetadataOnly(archiveURL: URL, toFolderURL: URL) throws {
         try unzipSelectedEntries(
             archiveURL: archiveURL,
-            entryPatterns: ["session.json", "songs/*/artwork.png", "songs/*/peaks.bin"],
+            entryPatterns: ["session.json", "songs/*/artwork.png", "songs/*/peaks.bin", "songs/*/charts/*"],
             toFolderURL: toFolderURL,
             requiredRelativeFile: "session.json"
         )

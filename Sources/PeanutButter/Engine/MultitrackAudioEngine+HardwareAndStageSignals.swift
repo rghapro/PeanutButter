@@ -655,7 +655,7 @@ extension MultitrackAudioEngine {
             }
         }
 
-        guard prefetchNeighbors else { return }
+        guard prefetchNeighbors, !isSessionHydrationActive else { return }
 
         // Pass 3: Proactively prefetch Next song (0.00ms transitions) and Prev song (if within budget)
         let nextIdx = currentSongIndex + 1

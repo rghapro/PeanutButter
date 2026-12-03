@@ -1,0 +1,837 @@
+import Foundation
+import JellyChartKit
+
+// MARK: - <BYOC>/Jelly/index.json Models
+
+public struct JellyCloudIndex: Codable, Sendable, Equatable {
+    public var schemaVersion: Int
+    public var updatedAt: Date
+    public var setlists: [JellyCloudSetlistIndexEntry]
+    public var charts: [JellyCloudChartIndexEntry]
+
+    public init(
+        schemaVersion: Int = 1,
+        updatedAt: Date = Date(),
+        setlists: [JellyCloudSetlistIndexEntry] = [],
+        charts: [JellyCloudChartIndexEntry] = []
+    ) {
+        self.schemaVersion = schemaVersion
+        self.updatedAt = updatedAt
+        self.setlists = setlists
+        self.charts = charts
+    }
+}
+
+public struct JellyCloudSetlistIndexEntry: Codable, Sendable, Equatable {
+    public var setlistId: UUID
+    public var setlistName: String
+    public var songCount: Int
+    public var chartedSongCount: Int
+    public var updatedAt: Date
+    public var fileName: String
+
+    public init(
+        setlistId: UUID,
+        setlistName: String,
+        songCount: Int,
+        chartedSongCount: Int,
+        updatedAt: Date,
+        fileName: String
+    ) {
+        self.setlistId = setlistId
+        self.setlistName = setlistName
+        self.songCount = songCount
+        self.chartedSongCount = chartedSongCount
+        self.updatedAt = updatedAt
+        self.fileName = fileName
+    }
+}
+
+public struct JellyCloudChartIndexEntry: Codable, Sendable, Equatable {
+    public var songId: UUID
+    public var sourceSongId: UUID?
+    public var title: String
+    public var artist: String
+    public var baseKey: String
+    public var bpm: Double
+    public var timeSignatureNumerator: Int
+    public var timeSignatureDenominator: Int
+    public var hasPdf: Bool
+    public var revisionHash: String
+    public var updatedAt: Date
+    public var variantIds: [UUID]?
+
+    public init(
+        songId: UUID,
+        sourceSongId: UUID? = nil,
+        title: String,
+        artist: String,
+        baseKey: String,
+        bpm: Double,
+        timeSignatureNumerator: Int,
+        timeSignatureDenominator: Int,
+        hasPdf: Bool,
+        revisionHash: String,
+        updatedAt: Date,
+        variantIds: [UUID]? = nil
+    ) {
+        self.songId = songId
+        self.sourceSongId = sourceSongId
+        self.title = title
+        self.artist = artist
+        self.baseKey = baseKey
+        self.bpm = bpm
+        self.timeSignatureNumerator = timeSignatureNumerator
+        self.timeSignatureDenominator = timeSignatureDenominator
+        self.hasPdf = hasPdf
+        self.revisionHash = revisionHash
+        self.updatedAt = updatedAt
+        self.variantIds = variantIds
+    }
+}
+
+public struct JellyCloudBackfillResult: Sendable, Equatable {
+    public let setlistCount: Int
+    public let chartCount: Int
+    public let skippedOfflineCount: Int
+
+    public init(setlistCount: Int, chartCount: Int, skippedOfflineCount: Int) {
+        self.setlistCount = setlistCount
+        self.chartCount = chartCount
+        self.skippedOfflineCount = skippedOfflineCount
+    }
+}
+
+// MARK: - JellyCloudMirror
+
+/// Mirrors lightweight, stem-free `.jellyset`, `.jellychart`, `.pdf`, and `index.json` files
+/// into `<BYOC>/Jelly/` so Jelly clients can browse upcoming sets & charts without touching `Stems/`.
+public final class JellyCloudMirror: @unchecked Sendable {
+    public static let shared = JellyCloudMirror()
+
+    private let queue = DispatchQueue(label: "com.peanutbutter.jelly-cloud-mirror", qos: .utility)
+
+    private init() {}
+
+    // MARK: - Async Fire-and-Forget Entrypoints (Never fail PeanutButter saves)
+
+    public func mirrorSetlistAsync(_ setlist: Setlist, cloudRoot: URL) {
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            do {
+                try self.mirrorSetlistSync(setlist, cloudRoot: cloudRoot)
+            } catch {
+                PeanutButterLog.storage.warning("Jelly cloud mirror failed for setlist '\(setlist.name, privacy: .public)': \(error.localizedDescription, privacy: .public)")
+            }
+        }
+    }
+
+    public func mirrorSongAsync(_ song: Song, cloudRoot: URL) {
+        guard !song.resolvedChartVariants.isEmpty || song.chart != nil else { return }
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            do {
+                try self.mirrorSongSync(song, cloudRoot: cloudRoot)
+            } catch {
+                PeanutButterLog.storage.warning("Jelly cloud mirror failed for song '\(song.title, privacy: .public)': \(error.localizedDescription, privacy: .public)")
+            }
+        }
+    }
+
+    public func removeSetlistAsync(setlistId: UUID, cloudRoot: URL) {
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            do {
+                try self.removeSetlistSync(setlistId: setlistId, cloudRoot: cloudRoot)
+            } catch {
+                PeanutButterLog.storage.warning("Jelly cloud mirror removal failed for setlist \(setlistId.uuidString, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            }
+        }
+    }
+
+    public func removeSongAsync(songId: UUID, variantIds: [UUID] = [], cloudRoot: URL) {
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            do {
+                try self.removeSongSync(songId: songId, variantIds: variantIds, cloudRoot: cloudRoot)
+            } catch {
+                PeanutButterLog.storage.warning("Jelly cloud mirror removal failed for song \(songId.uuidString, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            }
+        }
+    }
+
+    // MARK: - Synchronous Mirroring Operations
+
+    public func mirrorSetlistSync(_ setlist: Setlist, cloudRoot: URL) throws {
+        try withSecurityScopedAccess(to: cloudRoot) {
+            let dirs = try ensureJellyDirectories(at: cloudRoot)
+            try writeSetlistBundle(setlist, in: dirs.setlists)
+
+            var overrides: [UUID: JellyCloudChartIndexEntry] = [:]
+            let now = Date()
+            for song in setlist.songs {
+                if let entry = try writeChartFilesIfNeeded(for: song, chartsDir: dirs.charts, updatedAt: now) {
+                    overrides[song.id] = entry
+                }
+            }
+            try rebuildIndex(at: dirs.jellyRoot, chartMetadataOverrides: overrides)
+        }
+    }
+
+    public func mirrorSongSync(_ song: Song, cloudRoot: URL) throws {
+        guard !song.resolvedChartVariants.isEmpty || song.chart != nil else { return }
+        try withSecurityScopedAccess(to: cloudRoot) {
+            let dirs = try ensureJellyDirectories(at: cloudRoot)
+            var overrides: [UUID: JellyCloudChartIndexEntry] = [:]
+            if let entry = try writeChartFilesIfNeeded(for: song, chartsDir: dirs.charts, updatedAt: Date()) {
+                overrides[song.id] = entry
+            }
+            try rebuildIndex(at: dirs.jellyRoot, chartMetadataOverrides: overrides)
+        }
+    }
+
+    public func removeSetlistSync(setlistId: UUID, cloudRoot: URL) throws {
+        try withSecurityScopedAccess(to: cloudRoot) {
+            let dirs = try ensureJellyDirectories(at: cloudRoot)
+            let fm = FileManager.default
+            let decoder = makeDecoder()
+            if let files = try? fm.contentsOfDirectory(
+                at: dirs.setlists,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            ) {
+                for url in files where url.pathExtension.lowercased() == "jellyset" {
+                    let stem = url.deletingPathExtension().lastPathComponent
+                    let matchesUUIDName = stem.caseInsensitiveCompare(setlistId.uuidString) == .orderedSame
+                    let matchesDecodedId: Bool = {
+                        guard let data = try? Data(contentsOf: url),
+                              let bundle = try? decoder.decode(JellySetlistBundle.self, from: data) else {
+                            return false
+                        }
+                        return bundle.setlistId == setlistId
+                    }()
+                    if matchesUUIDName || matchesDecodedId {
+                        try? fm.removeItem(at: url)
+                    }
+                }
+            }
+            try rebuildIndex(at: dirs.jellyRoot)
+        }
+    }
+
+    public func removeSongSync(songId: UUID, variantIds: [UUID] = [], cloudRoot: URL) throws {
+        try withSecurityScopedAccess(to: cloudRoot) {
+            let dirs = try ensureJellyDirectories(at: cloudRoot)
+            let fm = FileManager.default
+            var idsToDelete = Set(variantIds)
+            let indexURL = dirs.jellyRoot.appendingPathComponent("index.json")
+            if let existingData = try? Data(contentsOf: indexURL),
+               let existingIndex = try? makeDecoder().decode(JellyCloudIndex.self, from: existingData),
+               let entry = existingIndex.charts.first(where: { $0.songId == songId }) {
+                for vId in entry.variantIds ?? [] {
+                    idsToDelete.insert(vId)
+                }
+            }
+            idsToDelete.insert(songId)
+            for id in idsToDelete {
+                for ext in ["jellychart", "pdf", "musicxml"] {
+                    let file = dirs.charts.appendingPathComponent("\(id.uuidString).\(ext)")
+                    if fm.fileExists(atPath: file.path) {
+                        try fm.removeItem(at: file)
+                    }
+                }
+            }
+            try rebuildIndex(at: dirs.jellyRoot)
+        }
+    }
+
+    /// Scans existing `<cloudRoot>/Setlists/` and `<cloudRoot>/Songs/` metadata (never touching `Stems/`)
+    /// and populates `<cloudRoot>/Jelly/` + `index.json`.
+    public func backfillCloudLibrarySync(cloudRoot: URL) throws -> JellyCloudBackfillResult {
+        try withSecurityScopedAccess(to: cloudRoot) {
+            let fm = FileManager.default
+            let dirs = try ensureJellyDirectories(at: cloudRoot)
+            let setlistsDir = cloudRoot.appendingPathComponent("Setlists", isDirectory: true)
+            let songsDir = cloudRoot.appendingPathComponent("Songs", isDirectory: true)
+
+            var overrides: [UUID: JellyCloudChartIndexEntry] = [:]
+            var mirroredSetlists = 0
+            var skippedOffline = 0
+            let now = Date()
+
+            if fm.fileExists(atPath: setlistsDir.path),
+               let items = try? fm.contentsOfDirectory(at: setlistsDir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
+                for url in items where url.pathExtension.lowercased() == "pbsession" {
+                    guard let loadedSetlist = readSessionLightweightWithVariants(at: url) else {
+                        skippedOffline += 1
+                        continue
+                    }
+                    try writeSetlistBundle(loadedSetlist, in: dirs.setlists)
+                    mirroredSetlists += 1
+
+                    for song in loadedSetlist.songs {
+                        if let entry = try writeChartFilesIfNeeded(for: song, chartsDir: dirs.charts, updatedAt: now) {
+                            overrides[song.id] = entry
+                        }
+                    }
+                }
+            }
+
+            if fm.fileExists(atPath: songsDir.path),
+               let items = try? fm.contentsOfDirectory(at: songsDir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
+                for url in items {
+                    let ext = url.pathExtension.lowercased()
+                    guard ext == "pbsong" || ext == "multitrack" else { continue }
+                    guard let song = readSongLightweightWithVariants(at: url) else {
+                        skippedOffline += 1
+                        continue
+                    }
+                    if let entry = try writeChartFilesIfNeeded(for: song, chartsDir: dirs.charts, updatedAt: now) {
+                        overrides[song.id] = entry
+                    }
+                }
+            }
+
+            let index = try rebuildIndex(at: dirs.jellyRoot, chartMetadataOverrides: overrides)
+            return JellyCloudBackfillResult(
+                setlistCount: index.setlists.count > 0 ? mirroredSetlists : 0,
+                chartCount: index.charts.count,
+                skippedOfflineCount: skippedOffline
+            )
+        }
+    }
+
+    // MARK: - Internal Helpers
+
+    private func withSecurityScopedAccess<T>(to root: URL, _ work: () throws -> T) rethrows -> T {
+        let accessed = root.startAccessingSecurityScopedResource()
+        defer {
+            if accessed {
+                root.stopAccessingSecurityScopedResource()
+            }
+        }
+        return try work()
+    }
+
+    private func ensureJellyDirectories(at cloudRoot: URL) throws -> (jellyRoot: URL, setlists: URL, charts: URL) {
+        let fm = FileManager.default
+        let jellyRoot = cloudRoot.appendingPathComponent("Jelly", isDirectory: true)
+        let setlists = jellyRoot.appendingPathComponent("Setlists", isDirectory: true)
+        let charts = jellyRoot.appendingPathComponent("Charts", isDirectory: true)
+        try fm.createDirectory(at: jellyRoot, withIntermediateDirectories: true)
+        try fm.createDirectory(at: setlists, withIntermediateDirectories: true)
+        try fm.createDirectory(at: charts, withIntermediateDirectories: true)
+        return (jellyRoot, setlists, charts)
+    }
+
+    private func makeEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        return encoder
+    }
+
+    private func makeDecoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return decoder
+    }
+
+    internal static func sanitizedSetlistBaseName(from rawName: String) -> String {
+        let illegal: Set<Character> = ["/", "\\", ":", "?", "%", "*", "|", "\"", "<", ">"]
+        let mapped = String(rawName.map { ch -> Character in
+            if illegal.contains(ch) || ch.isNewline || ch.unicodeScalars.contains(where: { $0.value < 0x20 }) {
+                return "-"
+            }
+            return ch
+        })
+        let trimChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "."))
+        var cleaned = mapped.trimmingCharacters(in: trimChars)
+        if cleaned.count > 80 {
+            cleaned = String(cleaned.prefix(80)).trimmingCharacters(in: trimChars)
+        }
+        return cleaned.isEmpty ? "Setlist" : cleaned
+    }
+
+    private func resolveSetlistFileURL(
+        for setlist: Setlist,
+        in setlistsDir: URL
+    ) -> (targetURL: URL, staleURLsToRemove: [URL]) {
+        let fm = FileManager.default
+        let decoder = makeDecoder()
+        let baseName = Self.sanitizedSetlistBaseName(from: setlist.name)
+
+        var ownerByLowerName: [String: UUID] = [:]
+        var existingOwnedURLs: [URL] = []
+
+        if let files = try? fm.contentsOfDirectory(
+            at: setlistsDir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) {
+            for url in files where url.pathExtension.lowercased() == "jellyset" {
+                let stem = url.deletingPathExtension().lastPathComponent
+                let lowerName = url.lastPathComponent.lowercased()
+                if let data = try? Data(contentsOf: url),
+                   let bundle = try? decoder.decode(JellySetlistBundle.self, from: data) {
+                    ownerByLowerName[lowerName] = bundle.setlistId
+                    if bundle.setlistId == setlist.id {
+                        existingOwnedURLs.append(url)
+                    }
+                } else if stem.caseInsensitiveCompare(setlist.id.uuidString) == .orderedSame {
+                    existingOwnedURLs.append(url)
+                }
+            }
+        }
+
+        var chosenFileName = "\(baseName).jellyset"
+        var suffix = 2
+        while let ownerId = ownerByLowerName[chosenFileName.lowercased()], ownerId != setlist.id {
+            chosenFileName = "\(baseName) (\(suffix)).jellyset"
+            suffix += 1
+        }
+
+        let targetURL = setlistsDir.appendingPathComponent(chosenFileName)
+        let staleURLs = existingOwnedURLs.filter { $0.lastPathComponent != chosenFileName }
+        return (targetURL, staleURLs)
+    }
+
+    private func writeSetlistBundle(_ setlist: Setlist, in setlistsDir: URL) throws {
+        let fm = FileManager.default
+        let (targetURL, staleURLs) = resolveSetlistFileURL(for: setlist, in: setlistsDir)
+        for staleURL in staleURLs where fm.fileExists(atPath: staleURL.path) {
+            try? fm.removeItem(at: staleURL)
+        }
+        let bundleData = try PlaybackFileManager.shared.encodeJellySetlistBundleData(setlist: setlist)
+        try writeDataIfChanged(bundleData, to: targetURL)
+    }
+
+    private func writeDataIfChanged(_ data: Data, to url: URL) throws {
+        if FileManager.default.fileExists(atPath: url.path),
+           let existing = try? Data(contentsOf: url),
+           existing == data {
+            return
+        }
+        try data.write(to: url, options: .atomic)
+    }
+
+    private func writeChartFilesIfNeeded(
+        for song: Song,
+        chartsDir: URL,
+        updatedAt: Date
+    ) throws -> JellyCloudChartIndexEntry? {
+        let variants = song.resolvedChartVariants
+        let defaultVariant = variants.first(where: { $0.isDefault }) ?? variants.first
+        guard var defaultChart = defaultVariant?.chart ?? song.chart else { return nil }
+        defaultChart.refreshRevisionHash()
+
+        let encoder = makeEncoder()
+
+        // 1. Write v1-compatible song-level files (<songId>.jellychart / .pdf / .musicxml)
+        let chartURL = chartsDir.appendingPathComponent("\(song.id.uuidString).jellychart")
+        try writeDataIfChanged(try encoder.encode(defaultChart), to: chartURL)
+
+        let defaultPdfData = defaultVariant?.pdfData ?? song.chartPdfData
+        let pdfURL = chartsDir.appendingPathComponent("\(song.id.uuidString).pdf")
+        let hasPdf = (defaultPdfData != nil && defaultChart.sourceFormat == .pdf)
+        if hasPdf, let pdfData = defaultPdfData {
+            try writeDataIfChanged(pdfData, to: pdfURL)
+        } else if FileManager.default.fileExists(atPath: pdfURL.path) {
+            try? FileManager.default.removeItem(at: pdfURL)
+        }
+
+        let defaultXmlURL = chartsDir.appendingPathComponent("\(song.id.uuidString).musicxml")
+        if defaultChart.sourceFormat == .musicXml, let xmlData = defaultVariant?.musicXmlData {
+            try writeDataIfChanged(xmlData, to: defaultXmlURL)
+        } else if FileManager.default.fileExists(atPath: defaultXmlURL.path) {
+            try? FileManager.default.removeItem(at: defaultXmlURL)
+        }
+
+        // 2. Write per-variant sidecar files (<variantId>.jellychart / .pdf / .musicxml)
+        for variant in variants {
+            var vChart = variant.chart
+            vChart.refreshRevisionHash()
+            let vChartURL = chartsDir.appendingPathComponent("\(variant.id.uuidString).jellychart")
+            try writeDataIfChanged(try encoder.encode(vChart), to: vChartURL)
+
+            let vPdfURL = chartsDir.appendingPathComponent("\(variant.id.uuidString).pdf")
+            if vChart.sourceFormat == .pdf, let vPdf = variant.pdfData {
+                try writeDataIfChanged(vPdf, to: vPdfURL)
+            } else if FileManager.default.fileExists(atPath: vPdfURL.path) {
+                try? FileManager.default.removeItem(at: vPdfURL)
+            }
+
+            let vXmlURL = chartsDir.appendingPathComponent("\(variant.id.uuidString).musicxml")
+            if vChart.sourceFormat == .musicXml, let vXml = variant.musicXmlData {
+                try writeDataIfChanged(vXml, to: vXmlURL)
+            } else if FileManager.default.fileExists(atPath: vXmlURL.path) {
+                try? FileManager.default.removeItem(at: vXmlURL)
+            }
+        }
+
+        let modDate = (try? chartURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? updatedAt
+        return JellyCloudChartIndexEntry(
+            songId: song.id,
+            sourceSongId: song.sourceSongId,
+            title: song.title,
+            artist: song.artist,
+            baseKey: defaultChart.baseKey.isEmpty ? song.musicalKey : defaultChart.baseKey,
+            bpm: song.bpm,
+            timeSignatureNumerator: song.timeSignatureNumerator,
+            timeSignatureDenominator: song.timeSignatureDenominator,
+            hasPdf: hasPdf,
+            revisionHash: defaultChart.revisionHash,
+            updatedAt: modDate,
+            variantIds: variants.map(\.id)
+        )
+    }
+
+    @discardableResult
+    private func rebuildIndex(
+        at jellyRoot: URL,
+        chartMetadataOverrides: [UUID: JellyCloudChartIndexEntry] = [:]
+    ) throws -> JellyCloudIndex {
+        let fm = FileManager.default
+        let encoder = makeEncoder()
+        let decoder = makeDecoder()
+
+        let indexURL = jellyRoot.appendingPathComponent("index.json")
+        var previousChartsById: [UUID: JellyCloudChartIndexEntry] = [:]
+        if let existingData = try? Data(contentsOf: indexURL),
+           let existingIndex = try? decoder.decode(JellyCloudIndex.self, from: existingData) {
+            for entry in existingIndex.charts {
+                previousChartsById[entry.songId] = entry
+            }
+        }
+
+        let setlistsDir = jellyRoot.appendingPathComponent("Setlists", isDirectory: true)
+        let chartsDir = jellyRoot.appendingPathComponent("Charts", isDirectory: true)
+
+        var bestSetlistById: [UUID: (entry: JellyCloudSetlistIndexEntry, isConflict: Bool)] = [:]
+        var summaryChartsById: [UUID: (summary: ChartSetlistSongSummary, updatedAt: Date)] = [:]
+        var variantOnlyIds = Set<UUID>()
+        for prev in previousChartsById.values {
+            for vId in prev.variantIds ?? [] where vId != prev.songId {
+                variantOnlyIds.insert(vId)
+            }
+        }
+        for override in chartMetadataOverrides.values {
+            for vId in override.variantIds ?? [] where vId != override.songId {
+                variantOnlyIds.insert(vId)
+            }
+        }
+
+        if let setlistFiles = try? fm.contentsOfDirectory(
+            at: setlistsDir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for url in setlistFiles where url.pathExtension.lowercased() == "jellyset" {
+                guard let data = try? Data(contentsOf: url),
+                      let bundle = try? decoder.decode(JellySetlistBundle.self, from: data) else {
+                    continue
+                }
+                let modDate = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date()
+                let chartedCount = bundle.songs.filter { bundle.charts[$0.songId.uuidString] != nil }.count
+                let candidate = JellyCloudSetlistIndexEntry(
+                    setlistId: bundle.setlistId,
+                    setlistName: bundle.setlistName,
+                    songCount: bundle.songs.count,
+                    chartedSongCount: chartedCount,
+                    updatedAt: modDate,
+                    fileName: url.lastPathComponent
+                )
+                let candidateIsConflict = url.lastPathComponent.lowercased().contains("conflicted copy")
+                if let existing = bestSetlistById[bundle.setlistId] {
+                    let shouldReplace: Bool = {
+                        if candidate.updatedAt != existing.entry.updatedAt {
+                            return candidate.updatedAt > existing.entry.updatedAt
+                        }
+                        if candidateIsConflict != existing.isConflict {
+                            return !candidateIsConflict
+                        }
+                        return candidate.fileName.count < existing.entry.fileName.count
+                    }()
+                    if shouldReplace {
+                        bestSetlistById[bundle.setlistId] = (candidate, candidateIsConflict)
+                    }
+                } else {
+                    bestSetlistById[bundle.setlistId] = (candidate, candidateIsConflict)
+                }
+
+                for summary in bundle.songs where bundle.charts[summary.songId.uuidString] != nil {
+                    for v in summary.chartVariants where v.id != summary.songId {
+                        variantOnlyIds.insert(v.id)
+                    }
+                    if let existing = summaryChartsById[summary.songId], existing.updatedAt >= modDate {
+                        continue
+                    }
+                    summaryChartsById[summary.songId] = (summary, modDate)
+                }
+            }
+        }
+
+        var setlistEntries = bestSetlistById.values.map(\.entry)
+        setlistEntries.sort {
+            if $0.updatedAt != $1.updatedAt {
+                return $0.updatedAt > $1.updatedAt
+            }
+            return $0.setlistId.uuidString < $1.setlistId.uuidString
+        }
+
+        var chartEntries: [JellyCloudChartIndexEntry] = []
+        if let chartFiles = try? fm.contentsOfDirectory(
+            at: chartsDir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for url in chartFiles where url.pathExtension.lowercased() == "jellychart" {
+                let stem = url.deletingPathExtension().lastPathComponent
+                guard let songId = UUID(uuidString: stem),
+                      !variantOnlyIds.contains(songId),
+                      let data = try? Data(contentsOf: url),
+                      var chart = try? decoder.decode(SongChart.self, from: data) else {
+                    continue
+                }
+                chart.refreshRevisionHash()
+                let modDate = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date()
+                let pdfExists = fm.fileExists(atPath: chartsDir.appendingPathComponent("\(songId.uuidString).pdf").path)
+
+                if let override = chartMetadataOverrides[songId] {
+                    var entry = override
+                    entry.hasPdf = pdfExists
+                    entry.revisionHash = chart.revisionHash
+                    chartEntries.append(entry)
+                } else if let fromSetlist = summaryChartsById[songId]?.summary {
+                    chartEntries.append(
+                        JellyCloudChartIndexEntry(
+                            songId: songId,
+                            sourceSongId: fromSetlist.sourceSongId,
+                            title: fromSetlist.title,
+                            artist: fromSetlist.artist,
+                            baseKey: chart.baseKey.isEmpty ? fromSetlist.originalKey : chart.baseKey,
+                            bpm: fromSetlist.bpm,
+                            timeSignatureNumerator: fromSetlist.timeSignatureNumerator,
+                            timeSignatureDenominator: fromSetlist.timeSignatureDenominator,
+                            hasPdf: pdfExists,
+                            revisionHash: chart.revisionHash,
+                            updatedAt: modDate
+                        )
+                    )
+                } else if let prev = previousChartsById[songId] {
+                    var entry = prev
+                    entry.baseKey = chart.baseKey.isEmpty ? prev.baseKey : chart.baseKey
+                    entry.hasPdf = pdfExists
+                    entry.revisionHash = chart.revisionHash
+                    entry.updatedAt = modDate
+                    chartEntries.append(entry)
+                } else {
+                    chartEntries.append(
+                        JellyCloudChartIndexEntry(
+                            songId: songId,
+                            sourceSongId: nil,
+                            title: chart.title,
+                            artist: chart.artist,
+                            baseKey: chart.baseKey,
+                            bpm: 120.0,
+                            timeSignatureNumerator: 4,
+                            timeSignatureDenominator: 4,
+                            hasPdf: pdfExists,
+                            revisionHash: chart.revisionHash,
+                            updatedAt: modDate
+                        )
+                    )
+                }
+            }
+        }
+
+        chartEntries.sort {
+            let cmp = $0.title.localizedCaseInsensitiveCompare($1.title)
+            if cmp != .orderedSame {
+                return cmp == .orderedAscending
+            }
+            return $0.songId.uuidString < $1.songId.uuidString
+        }
+
+        let newIndex = JellyCloudIndex(
+            schemaVersion: 1,
+            updatedAt: Date(),
+            setlists: setlistEntries,
+            charts: chartEntries
+        )
+
+        if let existingData = try? Data(contentsOf: indexURL),
+           let existingIndex = try? decoder.decode(JellyCloudIndex.self, from: existingData),
+           existingIndex.schemaVersion == newIndex.schemaVersion,
+           existingIndex.setlists == newIndex.setlists,
+           existingIndex.charts == newIndex.charts {
+            return existingIndex
+        }
+
+        let indexData = try encoder.encode(newIndex)
+        try indexData.write(to: indexURL, options: .atomic)
+        return newIndex
+    }
+
+    // MARK: - Lightweight Metadata Readers (Never touch Stems/)
+
+    private func isPackageLocallyAvailable(_ url: URL) -> Bool {
+        if let vals = try? url.resourceValues(forKeys: [.isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey]),
+           vals.isUbiquitousItem == true {
+            return vals.ubiquitousItemDownloadingStatus == .current ||
+                   vals.ubiquitousItemDownloadingStatus == .downloaded
+        }
+        return true
+    }
+
+    private func readSessionMetadataLightweight(at url: URL) -> SessionPackageMetadata? {
+        let fm = FileManager.default
+        let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+        if isDir {
+            let sessionURL = url.appendingPathComponent("session.json")
+            guard fm.fileExists(atPath: sessionURL.path),
+                  isPackageLocallyAvailable(sessionURL),
+                  let data = try? Data(contentsOf: sessionURL) else {
+                return nil
+            }
+            return try? JSONDecoder().decode(SessionPackageMetadata.self, from: data)
+        }
+        guard isPackageLocallyAvailable(url) else { return nil }
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("pb_jelly_meta_\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: tempDir) }
+        try? PlaybackFileManager.shared.unzipSelectedEntries(
+            archiveURL: url,
+            entryPatterns: ["session.json"],
+            toFolderURL: tempDir,
+            requiredRelativeFile: "session.json"
+        )
+        guard let data = try? Data(contentsOf: tempDir.appendingPathComponent("session.json")) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(SessionPackageMetadata.self, from: data)
+    }
+
+    private func readSongMetadataLightweight(at url: URL) -> SongPackageMetadata? {
+        let fm = FileManager.default
+        let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+        if isDir {
+            let songURL = url.appendingPathComponent("song.json")
+            guard fm.fileExists(atPath: songURL.path),
+                  isPackageLocallyAvailable(songURL),
+                  let data = try? Data(contentsOf: songURL) else {
+                return nil
+            }
+            return try? JSONDecoder().decode(SongPackageMetadata.self, from: data)
+        }
+        guard isPackageLocallyAvailable(url) else { return nil }
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("pb_jelly_song_\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: tempDir) }
+        try? PlaybackFileManager.shared.unzipSelectedEntries(
+            archiveURL: url,
+            entryPatterns: ["song.json"],
+            toFolderURL: tempDir,
+            requiredRelativeFile: "song.json"
+        )
+        guard let data = try? Data(contentsOf: tempDir.appendingPathComponent("song.json")) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(SongPackageMetadata.self, from: data)
+    }
+
+    private func readSessionLightweightWithVariants(at url: URL) -> Setlist? {
+        let fm = FileManager.default
+        let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+        if isDir {
+            guard let meta = readSessionMetadataLightweight(at: url) else { return nil }
+            let songs = meta.songEntries.enumerated().map { idx, entry in
+                let songDir = PlaybackFileManager.resolveSessionSongDirectory(rootFolder: url, songId: entry.id, fallbackIndex: idx)
+                let variants = PlaybackFileManager.shared.readChartVariantSidecars(meta: entry, from: songDir)
+                return makeLightweightSong(from: entry, variants: variants)
+            }
+            return Setlist(
+                id: meta.id,
+                name: meta.name,
+                date: meta.date,
+                serviceType: meta.serviceType,
+                serviceTime: meta.serviceTime,
+                scheduledDate: meta.scheduledDate,
+                songs: songs
+            )
+        }
+        guard isPackageLocallyAvailable(url) else { return nil }
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("pb_jelly_meta_\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: tempDir) }
+        try? PlaybackFileManager.shared.unzipSelectedEntries(
+            archiveURL: url,
+            entryPatterns: ["session.json", "songs/*/charts/*"],
+            toFolderURL: tempDir,
+            requiredRelativeFile: "session.json"
+        )
+        guard let data = try? Data(contentsOf: tempDir.appendingPathComponent("session.json")),
+              let meta = try? JSONDecoder().decode(SessionPackageMetadata.self, from: data) else {
+            return nil
+        }
+        let songs = meta.songEntries.enumerated().map { idx, entry in
+            let songDir = PlaybackFileManager.resolveSessionSongDirectory(rootFolder: tempDir, songId: entry.id, fallbackIndex: idx)
+            let variants = PlaybackFileManager.shared.readChartVariantSidecars(meta: entry, from: songDir)
+            return makeLightweightSong(from: entry, variants: variants)
+        }
+        return Setlist(
+            id: meta.id,
+            name: meta.name,
+            date: meta.date,
+            serviceType: meta.serviceType,
+            serviceTime: meta.serviceTime,
+            scheduledDate: meta.scheduledDate,
+            songs: songs
+        )
+    }
+
+    private func readSongLightweightWithVariants(at url: URL) -> Song? {
+        let fm = FileManager.default
+        let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+        if isDir {
+            guard let meta = readSongMetadataLightweight(at: url) else { return nil }
+            let variants = PlaybackFileManager.shared.readChartVariantSidecars(meta: meta, from: url)
+            return makeLightweightSong(from: meta, variants: variants)
+        }
+        guard isPackageLocallyAvailable(url) else { return nil }
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("pb_jelly_song_\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: tempDir) }
+        try? PlaybackFileManager.shared.unzipSelectedEntries(
+            archiveURL: url,
+            entryPatterns: ["song.json", "charts/*"],
+            toFolderURL: tempDir,
+            requiredRelativeFile: "song.json"
+        )
+        guard let data = try? Data(contentsOf: tempDir.appendingPathComponent("song.json")),
+              let meta = try? JSONDecoder().decode(SongPackageMetadata.self, from: data) else {
+            return nil
+        }
+        let variants = PlaybackFileManager.shared.readChartVariantSidecars(meta: meta, from: tempDir)
+        return makeLightweightSong(from: meta, variants: variants)
+    }
+
+    private func makeLightweightSong(from meta: SongPackageMetadata, variants: [SongChartVariant] = []) -> Song {
+        Song(
+            id: meta.id,
+            title: meta.title,
+            artist: meta.artist,
+            bpm: meta.bpm,
+            originalBPM: meta.originalBPM,
+            timeSignatureNumerator: meta.timeSignatureNumerator,
+            timeSignatureDenominator: meta.timeSignatureDenominator,
+            musicalKey: meta.musicalKey,
+            transposeSemitones: meta.transposeSemitones,
+            preserveVocalFormants: meta.preserveVocalFormants,
+            sections: meta.sections,
+            defaultSections: meta.defaultSections,
+            directionalCues: meta.directionalCues,
+            transitionType: meta.transitionType,
+            chart: meta.chart,
+            chartPdfData: meta.chartPdfData,
+            chartVariants: variants,
+            skipInJellyCharts: meta.skipInJellyCharts ?? false
+        )
+    }
+}

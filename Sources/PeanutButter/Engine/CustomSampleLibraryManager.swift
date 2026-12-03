@@ -128,8 +128,15 @@ public struct CustomGuidePack: Identifiable, Codable, Hashable, Sendable {
     }
     
     public func fileURL(forNormalizedPhrase key: String) -> URL? {
-        guard let filename = phraseFiles[key], !filename.isEmpty,
-              let url = PlaybackFileManager.containedFileURL(baseDirectory: folderURL, relativePath: filename) else {
+        guard let filename = phraseFiles[key], !filename.isEmpty else {
+            return nil
+        }
+        let url: URL
+        if !filename.contains("/") && !filename.contains("\\") && filename != "." && filename != ".." {
+            url = folderURL.appendingPathComponent(filename, isDirectory: false)
+        } else if let contained = PlaybackFileManager.containedFileURL(baseDirectory: folderURL, relativePath: filename) {
+            url = contained
+        } else {
             return nil
         }
         return FileManager.default.fileExists(atPath: url.path) ? url : nil

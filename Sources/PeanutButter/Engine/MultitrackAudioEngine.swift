@@ -993,12 +993,40 @@ public final class MultitrackAudioEngine: ObservableObject {
     }
     var generatedGuideLoopStates: [UUID: GeneratedGuideLoopState] = [:]
     var clickRegenerationGeneration: UInt64 = 0
+    var clickLiveDragRegenWorkItem: DispatchWorkItem? = nil
+    var lastClickLiveDragRegenTime: CFTimeInterval = 0
+    var interactiveClickSubdivisionVolumes: [ClickSubdivision: Float] = [:]
+    var interactiveGuideSubChannelVolumes: [GuideSubChannel: Float] = [:]
+
+    func effectiveClickSubdivisionLevel(_ subdivision: ClickSubdivision) -> (volume: Float, enabled: Bool) {
+        if let override = interactiveClickSubdivisionVolumes[subdivision] {
+            return (override, override > 0.001)
+        }
+        switch subdivision {
+        case .accent: return (currentSong.clickAccentVolume, currentSong.clickAccentEnabled)
+        case .quarter: return (currentSong.clickQuarterVolume, currentSong.clickQuarterEnabled)
+        case .eighth: return (currentSong.clickEighthVolume, currentSong.clickEighthEnabled)
+        case .sixteenth: return (currentSong.clickSixteenthVolume, currentSong.clickSixteenthEnabled)
+        }
+    }
+
+    func effectiveGuideSubChannelLevel(_ channel: GuideSubChannel) -> (volume: Float, enabled: Bool) {
+        if let override = interactiveGuideSubChannelVolumes[channel] {
+            return (override, override > 0.001)
+        }
+        switch channel {
+        case .sections: return (currentSong.guideSectionsVolume, currentSong.guideSectionsEnabled)
+        case .directions: return (currentSong.guideDirectionsVolume, currentSong.guideDirectionsEnabled)
+        case .fallback: return (currentSong.guideFallbackVolume, currentSong.guideFallbackEnabled)
+        }
+    }
     var guideRegenerationGeneration: UInt64 = 0
     var preGeneratingClickGuideSongIds: Set<UUID> = []
     var preGeneratingClickGuideCompletions: [UUID: [() -> Void]] = [:]
     
     var sessionHydrationTask: Task<Void, Never>? = nil
     var sessionHydrationGeneration: Int = 0
+    var isSessionHydrationActive: Bool = false
     
     public init() {
         self.audioEngine = AVAudioEngine()
@@ -1177,6 +1205,7 @@ public final class MultitrackAudioEngine: ObservableObject {
         }
         memoryPressureSource?.cancel()
         masterVolumeCommitWorkItem?.cancel()
+        clickLiveDragRegenWorkItem?.cancel()
         crossfadeTimer?.invalidate()
         padPlayer.detach()
         audioEngine.stop()
@@ -1923,14 +1952,14 @@ public final class MultitrackAudioEngine: ObservableObject {
         let downbeatFlashWindow = min(0.095, beatSec * 0.42)
         
         func zeroAllClickMeters() {
-            clickAccentMeter.update(left: 0.0, right: 0.0, dt: dt)
-            clickQuarterMeter.update(left: 0.0, right: 0.0, dt: dt)
-            clickEighthMeter.update(left: 0.0, right: 0.0, dt: dt)
-            clickSixteenthMeter.update(left: 0.0, right: 0.0, dt: dt)
+            clickAccentMeter.setInstant(left: 0.0, right: 0.0)
+            clickQuarterMeter.setInstant(left: 0.0, right: 0.0)
+            clickEighthMeter.setInstant(left: 0.0, right: 0.0)
+            clickSixteenthMeter.setInstant(left: 0.0, right: 0.0)
             for track in tracks where track.isClickTrackCached {
                 track.peakLevelLeft = 0.0
                 track.peakLevelRight = 0.0
-                track.meter.update(left: 0.0, right: 0.0, dt: dt)
+                track.meter.setInstant(left: 0.0, right: 0.0)
             }
         }
         
@@ -1999,27 +2028,30 @@ public final class MultitrackAudioEngine: ObservableObject {
         func flashLevel(phase: Double, subPeriodSec: Double, volume: Float, enabled: Bool) -> Float {
             guard enabled && volume > 0.001 else { return 0.0 }
             let elapsed = phase * subPeriodSec
-            let flashWindow = min(0.095, subPeriodSec * 0.42)
+            let flashWindow = min(0.085, subPeriodSec * 0.38)
             guard elapsed < flashWindow else { return 0.0 }
-            let decay = Float(1.0 - (elapsed / flashWindow))
-            return min(1.0, max(0.0, volume * (0.45 + 0.55 * decay)))
+            return min(1.0, max(0.0, volume))
         }
         
         let isSoloActive = !clickSoloedSubdivisions.isEmpty
-        let accentOn = currentSong.clickAccentEnabled && (!isSoloActive || clickSoloedSubdivisions.contains(.accent))
-        let quarterOn = currentSong.clickQuarterEnabled && (!isSoloActive || clickSoloedSubdivisions.contains(.quarter))
-        let eighthOn = currentSong.clickEighthEnabled && (!isSoloActive || clickSoloedSubdivisions.contains(.eighth))
-        let sixteenthOn = currentSong.clickSixteenthEnabled && (!isSoloActive || clickSoloedSubdivisions.contains(.sixteenth))
+        let accentEff = effectiveClickSubdivisionLevel(.accent)
+        let quarterEff = effectiveClickSubdivisionLevel(.quarter)
+        let eighthEff = effectiveClickSubdivisionLevel(.eighth)
+        let sixteenthEff = effectiveClickSubdivisionLevel(.sixteenth)
+        let accentOn = accentEff.enabled && (!isSoloActive || clickSoloedSubdivisions.contains(.accent))
+        let quarterOn = quarterEff.enabled && (!isSoloActive || clickSoloedSubdivisions.contains(.quarter))
+        let eighthOn = eighthEff.enabled && (!isSoloActive || clickSoloedSubdivisions.contains(.eighth))
+        let sixteenthOn = sixteenthEff.enabled && (!isSoloActive || clickSoloedSubdivisions.contains(.sixteenth))
         
-        let accentLvl = isBeatOne ? flashLevel(phase: quarterPhase, subPeriodSec: beatSec, volume: currentSong.clickAccentVolume, enabled: accentOn) : 0.0
-        let quarterLvl = flashLevel(phase: quarterPhase, subPeriodSec: beatSec, volume: currentSong.clickQuarterVolume, enabled: quarterOn)
-        let eighthLvl = isOnEndingDownbeat ? 0.0 : flashLevel(phase: eighthPhase, subPeriodSec: beatSec * 0.5, volume: currentSong.clickEighthVolume, enabled: eighthOn)
-        let sixteenthLvl = isOnEndingDownbeat ? 0.0 : flashLevel(phase: sixteenthPhase, subPeriodSec: beatSec * 0.25, volume: currentSong.clickSixteenthVolume, enabled: sixteenthOn)
+        let accentLvl = isBeatOne ? flashLevel(phase: quarterPhase, subPeriodSec: beatSec, volume: accentEff.volume, enabled: accentOn) : 0.0
+        let quarterLvl = flashLevel(phase: quarterPhase, subPeriodSec: beatSec, volume: quarterEff.volume, enabled: quarterOn)
+        let eighthLvl = isOnEndingDownbeat ? 0.0 : flashLevel(phase: eighthPhase, subPeriodSec: beatSec * 0.5, volume: eighthEff.volume, enabled: eighthOn)
+        let sixteenthLvl = isOnEndingDownbeat ? 0.0 : flashLevel(phase: sixteenthPhase, subPeriodSec: beatSec * 0.25, volume: sixteenthEff.volume, enabled: sixteenthOn)
         
-        clickAccentMeter.update(left: accentLvl, right: accentLvl, dt: dt)
-        clickQuarterMeter.update(left: quarterLvl, right: quarterLvl, dt: dt)
-        clickEighthMeter.update(left: eighthLvl, right: eighthLvl, dt: dt)
-        clickSixteenthMeter.update(left: sixteenthLvl, right: sixteenthLvl, dt: dt)
+        clickAccentMeter.setInstant(left: accentLvl, right: accentLvl)
+        clickQuarterMeter.setInstant(left: quarterLvl, right: quarterLvl)
+        clickEighthMeter.setInstant(left: eighthLvl, right: eighthLvl)
+        clickSixteenthMeter.setInstant(left: sixteenthLvl, right: sixteenthLvl)
         
         // Main Click track VU flashes on active click beats
         for track in tracks where track.isClickTrackCached {
@@ -2027,20 +2059,20 @@ public final class MultitrackAudioEngine: ObservableObject {
             let mainLvl: Float = track.isMuted ? 0.0 : min(1.0, anySubFlash * track.volume)
             track.peakLevelLeft = mainLvl
             track.peakLevelRight = mainLvl
-            track.meter.update(left: mainLvl, right: mainLvl, dt: dt)
+            track.meter.setInstant(left: mainLvl, right: mainLvl)
         }
     }
 
     func updatePostSongClickMeters(dt: TimeInterval = 1.0 / 60.0) {
         func zeroClick() {
-            clickAccentMeter.update(left: 0.0, right: 0.0, dt: dt)
-            clickQuarterMeter.update(left: 0.0, right: 0.0, dt: dt)
-            clickEighthMeter.update(left: 0.0, right: 0.0, dt: dt)
-            clickSixteenthMeter.update(left: 0.0, right: 0.0, dt: dt)
+            clickAccentMeter.setInstant(left: 0.0, right: 0.0)
+            clickQuarterMeter.setInstant(left: 0.0, right: 0.0)
+            clickEighthMeter.setInstant(left: 0.0, right: 0.0)
+            clickSixteenthMeter.setInstant(left: 0.0, right: 0.0)
             for track in tracks where track.isClickTrackCached {
                 track.peakLevelLeft = 0.0
                 track.peakLevelRight = 0.0
-                track.meter.update(left: 0.0, right: 0.0, dt: dt)
+                track.meter.setInstant(left: 0.0, right: 0.0)
             }
         }
 
@@ -2081,34 +2113,37 @@ public final class MultitrackAudioEngine: ObservableObject {
         func flashLevel(phase: Double, subPeriodSec: Double, volume: Float, enabled: Bool) -> Float {
             guard enabled && volume > 0.001 else { return 0.0 }
             let elapsed = phase * subPeriodSec
-            let flashWindow = min(0.095, subPeriodSec * 0.42)
+            let flashWindow = min(0.085, subPeriodSec * 0.38)
             guard elapsed < flashWindow else { return 0.0 }
-            let decay = Float(1.0 - (elapsed / flashWindow))
-            return min(1.0, max(0.0, volume * (0.45 + 0.55 * decay)))
+            return min(1.0, max(0.0, volume))
         }
 
         let isSoloActive = !clickSoloedSubdivisions.isEmpty
-        let accentOn = currentSong.clickAccentEnabled && (!isSoloActive || clickSoloedSubdivisions.contains(.accent))
-        let quarterOn = currentSong.clickQuarterEnabled && (!isSoloActive || clickSoloedSubdivisions.contains(.quarter))
-        let eighthOn = currentSong.clickEighthEnabled && (!isSoloActive || clickSoloedSubdivisions.contains(.eighth))
-        let sixteenthOn = currentSong.clickSixteenthEnabled && (!isSoloActive || clickSoloedSubdivisions.contains(.sixteenth))
+        let accentEff = effectiveClickSubdivisionLevel(.accent)
+        let quarterEff = effectiveClickSubdivisionLevel(.quarter)
+        let eighthEff = effectiveClickSubdivisionLevel(.eighth)
+        let sixteenthEff = effectiveClickSubdivisionLevel(.sixteenth)
+        let accentOn = accentEff.enabled && (!isSoloActive || clickSoloedSubdivisions.contains(.accent))
+        let quarterOn = quarterEff.enabled && (!isSoloActive || clickSoloedSubdivisions.contains(.quarter))
+        let eighthOn = eighthEff.enabled && (!isSoloActive || clickSoloedSubdivisions.contains(.eighth))
+        let sixteenthOn = sixteenthEff.enabled && (!isSoloActive || clickSoloedSubdivisions.contains(.sixteenth))
 
-        let accentLvl = isBeatOne ? flashLevel(phase: quarterPhase, subPeriodSec: beatSec, volume: currentSong.clickAccentVolume, enabled: accentOn) : 0.0
-        let quarterLvl = flashLevel(phase: quarterPhase, subPeriodSec: beatSec, volume: currentSong.clickQuarterVolume, enabled: quarterOn)
-        let eighthLvl = flashLevel(phase: eighthPhase, subPeriodSec: beatSec * 0.5, volume: currentSong.clickEighthVolume, enabled: eighthOn)
-        let sixteenthLvl = flashLevel(phase: sixteenthPhase, subPeriodSec: beatSec * 0.25, volume: currentSong.clickSixteenthVolume, enabled: sixteenthOn)
+        let accentLvl = isBeatOne ? flashLevel(phase: quarterPhase, subPeriodSec: beatSec, volume: accentEff.volume, enabled: accentOn) : 0.0
+        let quarterLvl = flashLevel(phase: quarterPhase, subPeriodSec: beatSec, volume: quarterEff.volume, enabled: quarterOn)
+        let eighthLvl = flashLevel(phase: eighthPhase, subPeriodSec: beatSec * 0.5, volume: eighthEff.volume, enabled: eighthOn)
+        let sixteenthLvl = flashLevel(phase: sixteenthPhase, subPeriodSec: beatSec * 0.25, volume: sixteenthEff.volume, enabled: sixteenthOn)
 
-        clickAccentMeter.update(left: accentLvl, right: accentLvl, dt: dt)
-        clickQuarterMeter.update(left: quarterLvl, right: quarterLvl, dt: dt)
-        clickEighthMeter.update(left: eighthLvl, right: eighthLvl, dt: dt)
-        clickSixteenthMeter.update(left: sixteenthLvl, right: sixteenthLvl, dt: dt)
+        clickAccentMeter.setInstant(left: accentLvl, right: accentLvl)
+        clickQuarterMeter.setInstant(left: quarterLvl, right: quarterLvl)
+        clickEighthMeter.setInstant(left: eighthLvl, right: eighthLvl)
+        clickSixteenthMeter.setInstant(left: sixteenthLvl, right: sixteenthLvl)
 
         for track in tracks where track.isClickTrackCached {
             let anySubFlash = max(max(accentLvl, quarterLvl), max(eighthLvl * 0.85, sixteenthLvl * 0.70))
             let mainLvl: Float = track.isMuted ? 0.0 : min(1.0, anySubFlash * track.volume)
             track.peakLevelLeft = mainLvl
             track.peakLevelRight = mainLvl
-            track.meter.update(left: mainLvl, right: mainLvl, dt: dt)
+            track.meter.setInstant(left: mainLvl, right: mainLvl)
         }
     }
     

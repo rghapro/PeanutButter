@@ -75,6 +75,11 @@ extension MultitrackAudioEngine {
             }
             return
         }
+        if isWaitingForGeneratedClick {
+            pendingPlayAfterHydration = true
+            pendingPlaySectionAfterHydration = section
+            return
+        }
         guard !channels.isEmpty else { return }
         cancelSongAnnouncement(stopClockIfIdle: false)
         closeEditMode()
@@ -182,6 +187,11 @@ extension MultitrackAudioEngine {
             if activeSongHydrationTask == nil {
                 startAsyncHydrationForActiveSong(currentSong, generation: songSwitchGeneration)
             }
+            return
+        }
+        if isWaitingForGeneratedClick {
+            pendingPlayAfterHydration = true
+            pendingPlaySectionAfterHydration = section
             return
         }
         if isSongSectionPreRollEnabled && !isSectionCountOff(section) {
@@ -708,6 +718,12 @@ extension MultitrackAudioEngine {
             if activeSongHydrationTask == nil {
                 startAsyncHydrationForActiveSong(currentSong, generation: songSwitchGeneration)
             }
+            return
+        }
+        if isWaitingForGeneratedClick {
+            pendingPlayAfterHydration = true
+            pendingPlaySectionAfterHydration = nil
+            pendingPlaySkipAnnouncement = skipSongAnnouncement
             return
         }
         guard !channels.isEmpty else { return }

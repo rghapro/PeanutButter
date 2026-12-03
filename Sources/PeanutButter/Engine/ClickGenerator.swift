@@ -1,9 +1,17 @@
 import Foundation
 import AVFoundation
+import Accelerate
 
 /// Synthesizes sample-accurate musical click / metronome audio buffers
 public final class ClickGenerator: @unchecked Sendable {
-    
+
+    /// Applies a smooth perceptual/console taper to a linear 0...1 subdivision slider value.
+    public static func subdivisionGain(forSliderValue value: Float) -> Float {
+        let v = max(0.0, min(1.0, value))
+        guard v > 0.001 else { return 0.0 }
+        return v * v
+    }
+
     public init() {}
     
     /// Generates a metronome click audio buffer following either a dynamic beat grid or fixed tempo & meter.
@@ -117,12 +125,12 @@ public final class ClickGenerator: @unchecked Sendable {
             quarterDecay = 160.0
         }
         
-        // Calculate effective volume per subdivision, honoring solo states and studio click boost
+        // Calculate effective volume per subdivision, honoring solo states and console fader taper
         let isSoloActive = !soloedSubdivisions.isEmpty
-        let effAccentVol = (accentEnabled && (!isSoloActive || soloedSubdivisions.contains(.accent))) ? max(0.0, accentVolume) : 0.0
-        let effQuarterVol = (quarterEnabled && (!isSoloActive || soloedSubdivisions.contains(.quarter))) ? max(0.0, quarterVolume) : 0.0
-        let effEighthVol = (eighthEnabled && (!isSoloActive || soloedSubdivisions.contains(.eighth))) ? max(0.0, eighthVolume) : 0.0
-        let effSixteenthVol = (sixteenthEnabled && (!isSoloActive || soloedSubdivisions.contains(.sixteenth))) ? max(0.0, sixteenthVolume) : 0.0
+        let effAccentVol = (accentEnabled && (!isSoloActive || soloedSubdivisions.contains(.accent))) ? Self.subdivisionGain(forSliderValue: accentVolume) : 0.0
+        let effQuarterVol = (quarterEnabled && (!isSoloActive || soloedSubdivisions.contains(.quarter))) ? Self.subdivisionGain(forSliderValue: quarterVolume) : 0.0
+        let effEighthVol = (eighthEnabled && (!isSoloActive || soloedSubdivisions.contains(.eighth))) ? Self.subdivisionGain(forSliderValue: eighthVolume) : 0.0
+        let effSixteenthVol = (sixteenthEnabled && (!isSoloActive || soloedSubdivisions.contains(.sixteenth))) ? Self.subdivisionGain(forSliderValue: sixteenthVolume) : 0.0
         
         // Studio clicks gain boost (+3.2 dB) so pre-recorded clicks cut through clearly and prominently
         let studioGain: Float = soundType.isSampled ? 1.45 : 1.0
@@ -364,7 +372,15 @@ public final class ClickGenerator: @unchecked Sendable {
                     }
                 }
             }
-            return buffer
+            var lo: Float = -1.0
+        var hi: Float = 1.0
+        for ch in 0..<channelCount {
+            if let ptr = buffer.floatChannelData?[ch] {
+                vDSP_vclip(ptr, 1, &lo, &hi, ptr, 1, vDSP_Length(totalFrames))
+            }
+        }
+
+        return buffer
         }
         
         // Fixed BPM Grid path
@@ -590,6 +606,14 @@ public final class ClickGenerator: @unchecked Sendable {
             currentBeat += 1
         }
         
+        var lo: Float = -1.0
+        var hi: Float = 1.0
+        for ch in 0..<channelCount {
+            if let ptr = buffer.floatChannelData?[ch] {
+                vDSP_vclip(ptr, 1, &lo, &hi, ptr, 1, vDSP_Length(totalFrames))
+            }
+        }
+
         return buffer
     }
 
@@ -734,12 +758,10 @@ public final class ClickGenerator: @unchecked Sendable {
             guard let destPtr = buffer.floatChannelData?[ch] else { continue }
             let srcCh = min(ch, sampleChannels - 1)
             guard let srcPtr = sampleBuffer.floatChannelData?[srcCh] else { continue }
-            
-            for f in 0..<framesToCopy {
-                let destIdx = startFrame + f
-                let mixed = destPtr[destIdx] + srcPtr[f] * amplitude
-                destPtr[destIdx] = max(-1.0, min(1.0, mixed))
-            }
+
+            var gain = amplitude
+            let dst = destPtr.advanced(by: startFrame)
+            vDSP_vsma(srcPtr, 1, &gain, dst, 1, dst, 1, vDSP_Length(framesToCopy))
         }
     }
     

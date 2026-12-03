@@ -807,7 +807,7 @@ public final class AudioSampleBank: @unchecked Sendable {
         }
         
         // Format Conversion
-        guard let outBuffer = MasteringAudioResampler.convertBuffer(srcBuffer, to: targetFormat) else { return nil }
+        guard let outBuffer = MasteringAudioResampler.convertBuffer(srcBuffer, to: targetFormat, quality: .livePlayback) else { return nil }
         
         lock.lock()
         bufferCache[cacheKey] = outBuffer

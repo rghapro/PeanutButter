@@ -812,6 +812,15 @@ extension MultitrackAudioEngine {
         guard !rehydrated.isEmpty else { return }
         songBuffersCache[song.id] = rehydrated
         recordTrackMetadataBackup(for: song.id, tracks: rehydrated.map { $0.0 })
+        if isActiveSong {
+            let activeTransposed = cachedTransformedBuffers(for: song)
+            for (track, buf) in rehydrated {
+                pristineMasterBuffers[track.id] = buf
+                if activeTransposed?[track.id] == nil {
+                    channels[track.id]?.buffer = buf
+                }
+            }
+        }
         if hasAllRequiredAudioHydrated(in: rehydrated) {
             memoryEvictedSongIds.remove(song.id)
         }
@@ -984,6 +993,8 @@ extension MultitrackAudioEngine {
         let clickSource: ClickSource
         let guideSource: GuideSource
         let useCompactInt16: Bool
+        let maxTrackConcurrency: Int
+        let skipPristineForTransformedTracks: Bool
     }
 
     struct DecodedHydrationTrackItem: @unchecked Sendable {
@@ -1018,6 +1029,34 @@ extension MultitrackAudioEngine {
         return items.allSatisfy {
             $0.buffer.frameLength > 100 || !Self.hasLocalBackingAudioFile(for: $0.track)
         }
+    }
+
+    func hasPlayableAudioHydrated(for song: Song) -> Bool {
+        guard let items = songBuffersCache[song.id], !items.isEmpty else { return false }
+        if hasAllRequiredAudioHydrated(in: items) {
+            return true
+        }
+        guard song.needsAudioTransform,
+              let transposed = cachedTransformedBuffers(for: song),
+              !transposed.isEmpty else {
+            return false
+        }
+        let isTempoShifted = song.isTempoShifted
+        let nonUtility = items.filter { !Self.isClickOrGuideTrack($0.track) }
+        guard !nonUtility.isEmpty else { return false }
+        let hasPlayableStem = nonUtility.contains { item in
+            if shouldRenderTransformedTrack(item.track, for: song, tempoShifted: isTempoShifted) {
+                return (transposed[item.track.id]?.frameLength ?? 0) > 100
+            }
+            return item.buffer.frameLength > 100
+        }
+        let allSatisfied = items.allSatisfy { item in
+            if shouldRenderTransformedTrack(item.track, for: song, tempoShifted: isTempoShifted) {
+                return (transposed[item.track.id]?.frameLength ?? 0) > 100 || !Self.hasLocalBackingAudioFile(for: item.track)
+            }
+            return item.buffer.frameLength > 100 || !Self.hasLocalBackingAudioFile(for: item.track)
+        }
+        return hasPlayableStem && allSatisfied
     }
 
     func songNeedsBufferHydration(_ song: Song) -> (needsPristine: Bool, needsTransposedDisk: Bool) {
@@ -1075,7 +1114,9 @@ extension MultitrackAudioEngine {
     private func buildSongHydrationRequest(
         for song: Song,
         needsPristine: Bool,
-        needsTransposedDisk: Bool
+        needsTransposedDisk: Bool,
+        maxTrackConcurrency: Int,
+        skipPristineForTransformedTracks: Bool = false
     ) -> SongHydrationRequest {
         let canonicalFormat = getCanonicalProcessingFormat()
         let savedTracks: [StemTrack] = {
@@ -1129,7 +1170,9 @@ extension MultitrackAudioEngine {
             keyChangeSignature: song.pitchKeyChangeSignature,
             clickSource: song.clickSource,
             guideSource: song.guideSource,
-            useCompactInt16: shouldUseCompactInt16Buffers
+            useCompactInt16: shouldUseCompactInt16Buffers,
+            maxTrackConcurrency: maxTrackConcurrency,
+            skipPristineForTransformedTracks: skipPristineForTransformedTracks
         )
     }
 
@@ -1142,9 +1185,33 @@ extension MultitrackAudioEngine {
         var decodedItems: [DecodedHydrationTrackItem] = []
         var reconstructedFromStemURLs = false
         var transformTrackIds: [UUID] = []
+        var loadedTransposed: [UUID: AVAudioPCMBuffer]? = nil
+        var effectiveSkipTransformedPristine = false
 
         if !request.descriptors.isEmpty {
             transformTrackIds = request.descriptors.filter { $0.needsTransform }.map { $0.trackId }
+
+            if request.skipPristineForTransformedTracks && request.needsTransposedDisk && !transformTrackIds.isEmpty {
+                let preloaded = PlaybackFileManager.shared.loadTransposedBuffersFromDisk(
+                    songId: request.songId,
+                    semitones: request.transposeSemitones,
+                    preserveVocalFormants: request.preserveVocalFormants,
+                    bpm: request.bpm,
+                    originalBPM: request.originalBPM,
+                    keyChangeSignature: request.keyChangeSignature,
+                    trackIds: transformTrackIds,
+                    canonicalFormat: request.canonicalFormat,
+                    isCancelled: { flag.isCancelled },
+                    compactInt16: request.useCompactInt16
+                )
+                if let preloaded,
+                   transformTrackIds.allSatisfy({ (preloaded[$0]?.frameLength ?? 0) > 100 }) {
+                    loadedTransposed = preloaded
+                    effectiveSkipTransformedPristine = true
+                }
+            }
+
+            if flag.isCancelled || Task.isCancelled { return nil }
 
             if request.needsPristine {
                 let count = request.descriptors.count
@@ -1154,26 +1221,43 @@ extension MultitrackAudioEngine {
                     box.deinitialize()
                     box.deallocate()
                 }
-                DispatchQueue.concurrentPerform(iterations: count) { idx in
-                    if flag.isCancelled { return }
-                    let desc = request.descriptors[idx]
-                    guard let localURL = desc.localBackingURL,
-                          let raw = try? PlaybackFileManager.shared.readPCMBuffer(from: localURL) else {
-                        return
+                let workerCount = max(1, min(count, request.maxTrackConcurrency))
+                let nextIndexLock = NSLock()
+                var nextIndex = 0
+                DispatchQueue.concurrentPerform(iterations: workerCount) { _ in
+                    while true {
+                        if flag.isCancelled { return }
+                        nextIndexLock.lock()
+                        let idx = nextIndex
+                        if idx >= count {
+                            nextIndexLock.unlock()
+                            return
+                        }
+                        nextIndex += 1
+                        nextIndexLock.unlock()
+
+                        let desc = request.descriptors[idx]
+                        if effectiveSkipTransformedPristine && desc.needsTransform {
+                            continue
+                        }
+                        guard let localURL = desc.localBackingURL,
+                              let raw = try? PlaybackFileManager.shared.readPCMBuffer(from: localURL) else {
+                            continue
+                        }
+                        if flag.isCancelled { return }
+                        let norm = PlaybackFileManager.normalizeBuffer(raw, to: request.canonicalFormat, compactInt16: request.useCompactInt16)
+                        if flag.isCancelled { return }
+                        let peaks: [Float]? = (desc.needsPeaks && desc.includeInWaveform && norm.frameLength > 100 && !desc.isClick && !desc.isGuide)
+                            ? PlaybackFileManager.extractPeaks(from: norm, samplesCount: 4000)
+                            : nil
+                        box[idx] = DecodedHydrationTrackItem(
+                            trackId: desc.trackId,
+                            resolvedURL: localURL,
+                            buffer: norm,
+                            peaks: peaks,
+                            reconstructedTrack: nil
+                        )
                     }
-                    if flag.isCancelled { return }
-                    let norm = PlaybackFileManager.normalizeBuffer(raw, to: request.canonicalFormat, compactInt16: request.useCompactInt16)
-                    if flag.isCancelled { return }
-                    let peaks: [Float]? = (desc.needsPeaks && desc.includeInWaveform && norm.frameLength > 100 && !desc.isClick && !desc.isGuide)
-                        ? PlaybackFileManager.extractPeaks(from: norm, samplesCount: 4000)
-                        : nil
-                    box[idx] = DecodedHydrationTrackItem(
-                        trackId: desc.trackId,
-                        resolvedURL: localURL,
-                        buffer: norm,
-                        peaks: peaks,
-                        reconstructedTrack: nil
-                    )
                 }
                 if flag.isCancelled || Task.isCancelled { return nil }
                 decodedItems.reserveCapacity(count)
@@ -1204,10 +1288,23 @@ extension MultitrackAudioEngine {
                 box.deinitialize()
                 box.deallocate()
             }
-            DispatchQueue.concurrentPerform(iterations: count) { idx in
-                if flag.isCancelled { return }
-                let url = request.stemURLs[idx]
-                guard let raw = try? PlaybackFileManager.shared.readPCMBuffer(from: url) else { return }
+            let workerCount = max(1, min(count, request.maxTrackConcurrency))
+            let nextIndexLock = NSLock()
+            var nextIndex = 0
+            DispatchQueue.concurrentPerform(iterations: workerCount) { _ in
+                while true {
+                    if flag.isCancelled { return }
+                    nextIndexLock.lock()
+                    let idx = nextIndex
+                    if idx >= count {
+                        nextIndexLock.unlock()
+                        return
+                    }
+                    nextIndex += 1
+                    nextIndexLock.unlock()
+
+                    let url = request.stemURLs[idx]
+                    guard let raw = try? PlaybackFileManager.shared.readPCMBuffer(from: url) else { continue }
                 if flag.isCancelled { return }
                 let norm = PlaybackFileManager.normalizeBuffer(raw, to: request.canonicalFormat, compactInt16: request.useCompactInt16)
                 if flag.isCancelled { return }
@@ -1263,6 +1360,7 @@ extension MultitrackAudioEngine {
                     peaks: computedPeaks,
                     reconstructedTrack: track
                 )
+                }
             }
             if flag.isCancelled || Task.isCancelled { return nil }
             decodedItems.reserveCapacity(count)
@@ -1293,8 +1391,7 @@ extension MultitrackAudioEngine {
 
         if flag.isCancelled || Task.isCancelled { return nil }
 
-        var loadedTransposed: [UUID: AVAudioPCMBuffer]? = nil
-        if request.needsTransposedDisk && !transformTrackIds.isEmpty {
+        if !effectiveSkipTransformedPristine && request.needsTransposedDisk && !transformTrackIds.isEmpty {
             loadedTransposed = PlaybackFileManager.shared.loadTransposedBuffersFromDisk(
                 songId: request.songId,
                 semitones: request.transposeSemitones,
@@ -1334,10 +1431,39 @@ extension MultitrackAudioEngine {
         }
 
         hydratingSongIds.insert(song.id)
+        let tracksList: [StemTrack] = {
+            if song.id == currentSong.id && !tracks.isEmpty {
+                return tracks
+            }
+            if let existing = songBuffersCache[song.id], !existing.isEmpty {
+                return existing.map { $0.track }
+            }
+            return songTrackMetadataBackup[song.id] ?? []
+        }()
+        let canFastLoadFromTransposedDisk: Bool = {
+            guard song.needsAudioTransform, need.needsTransposedDisk, !tracksList.isEmpty else {
+                return false
+            }
+            let transformTrackIds = tracksList
+                .filter { shouldRenderTransformedTrack($0, for: song, tempoShifted: song.isTempoShifted) }
+                .map { $0.id }
+            guard !transformTrackIds.isEmpty else { return false }
+            return PlaybackFileManager.shared.hasTransposedBuffersOnDisk(
+                songId: song.id,
+                semitones: song.transposeSemitones,
+                preserveVocalFormants: song.preserveVocalFormants,
+                bpm: song.bpm,
+                originalBPM: song.originalBPM,
+                keyChangeSignature: song.pitchKeyChangeSignature,
+                trackIds: transformTrackIds
+            )
+        }()
         let request = buildSongHydrationRequest(
             for: song,
             needsPristine: need.needsPristine,
-            needsTransposedDisk: need.needsTransposedDisk
+            needsTransposedDisk: need.needsTransposedDisk,
+            maxTrackConcurrency: max(2, min(4, ProcessInfo.processInfo.activeProcessorCount / 3)),
+            skipPristineForTransformedTracks: canFastLoadFromTransposedDisk
         )
         let flag = HydrationCancellationFlag()
 
@@ -1363,6 +1489,7 @@ extension MultitrackAudioEngine {
 
     func prefetchSongInBackgroundIfNeeded(song: Song, highPriority: Bool = false) {
         guard song.id != currentSong.id else { return }
+        guard !isSessionHydrationActive else { return }
         guard downloadingSongProgress[song.id] == nil else { return }
         guard backgroundPrefetchTasksBySong[song.id] == nil else { return }
 
@@ -1372,7 +1499,8 @@ extension MultitrackAudioEngine {
         let request = buildSongHydrationRequest(
             for: song,
             needsPristine: need.needsPristine,
-            needsTransposedDisk: need.needsTransposedDisk
+            needsTransposedDisk: need.needsTransposedDisk,
+            maxTrackConcurrency: highPriority ? 3 : 2
         )
         let flag = HydrationCancellationFlag()
 
@@ -1604,6 +1732,8 @@ extension MultitrackAudioEngine {
             recordTrackMetadataBackup(for: song.id, tracks: rebuiltItems.map { $0.track })
             if hasAllRequiredAudioHydrated(in: rebuiltItems) {
                 memoryEvictedSongIds.remove(song.id)
+            } else {
+                memoryEvictedSongIds.insert(song.id)
             }
         }
         hydratingSongIds.remove(song.id)
@@ -1669,7 +1799,7 @@ extension MultitrackAudioEngine {
                 setKeyAndTempo(forSongIndex: currentSongIndex)
             }
 
-            if pendingPlayAfterHydration && !isCurrentSongTransposing && !isCurrentSongDownloading {
+            if pendingPlayAfterHydration && !isCurrentSongTransposing && !isCurrentSongDownloading && !isWaitingForGeneratedClick {
                 let queuedSection = pendingPlaySectionAfterHydration
                 let skipAnnounce = pendingPlaySkipAnnouncement
                 pendingPlayAfterHydration = false

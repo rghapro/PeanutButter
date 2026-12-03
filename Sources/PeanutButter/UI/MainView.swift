@@ -29,6 +29,7 @@ public struct MainView: View {
     @State private var previousSongIndexBeforeNewSong: Int? = nil
     @State private var pendingFolderImportForBuilder: SongFolderScanResult? = nil
     @State private var isBussesDrawerPresented: Bool = false
+    @State private var isSettingsSheetPresented: Bool = false
     @State private var isFileImporterPresented: Bool = false
     @State private var statusMessage: String?
     
@@ -59,6 +60,7 @@ public struct MainView: View {
         isOfflineBouncePresented ||
         isPlaybackImportWizardPresented ||
         isBussesDrawerPresented ||
+        isSettingsSheetPresented ||
         isFileImporterPresented ||
         activeTransitionSongIndex != nil ||
         isTopLeftMIDICuesMenuOpen ||
@@ -467,6 +469,22 @@ public struct MainView: View {
         }
         .sheet(isPresented: $isBussesDrawerPresented) {
             BussesDrawerView(engine: engine)
+        }
+        .sheet(isPresented: $isSettingsSheetPresented) {
+            SettingsSheetView(
+                engine: engine,
+                isPresented: $isSettingsSheetPresented,
+                onOpenBusses: {
+                    isBussesDrawerPresented = true
+                },
+                onStatus: { msg in
+                    showStatus(msg)
+                }
+            )
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("PeanutButter.OpenSettings"))) { _ in
+            isSettingsMenuOpen = false
+            isSettingsSheetPresented = true
         }
         .sheet(isPresented: $isOfflineBouncePresented) {
             OfflineBounceSheetView(engine: engine) {
@@ -1901,6 +1919,10 @@ public struct MainView: View {
                                 onOpenOfflineBounce: {
                                     isSettingsMenuOpen = false
                                     isOfflineBouncePresented = true
+                                },
+                                onOpenSettings: {
+                                    isSettingsMenuOpen = false
+                                    isSettingsSheetPresented = true
                                 },
                                 onStatus: { msg in
                                     showStatus(msg)

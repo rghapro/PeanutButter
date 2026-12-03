@@ -114,6 +114,19 @@ public final class StereoMeterModel: ObservableObject, @unchecked Sendable {
             right = finalR
         }
     }
+
+    @MainActor
+    public func setInstant(left newL: Float, right newR: Float) {
+        let finalL: Float = newL < 0.006 ? 0.0 : min(1.0, newL)
+        let finalR: Float = newR < 0.006 ? 0.0 : min(1.0, newR)
+        let changedL = abs(finalL - left) > 0.004 || (finalL == 0 && left != 0)
+        let changedR = abs(finalR - right) > 0.004 || (finalR == 0 && right != 0)
+        if changedL || changedR {
+            objectWillChange.send()
+            left = finalL
+            right = finalR
+        }
+    }
     
     @MainActor
     public func reset() {

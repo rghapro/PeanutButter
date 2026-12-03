@@ -9,6 +9,7 @@ public struct GuideSubChannelStripView: View {
     // Fader calibration: 0.0 = -inf, 0.80 = 0.0 dB (unity), 1.0 = +6.0 dB
     private let capHeight: CGFloat = 34
     private let capWidth: CGFloat = 42
+    @State private var draggingVolume: Float? = nil
 
     public init(channel: GuideSubChannel, engine: MultitrackAudioEngine) {
         self.channel = channel
@@ -20,6 +21,9 @@ public struct GuideSubChannelStripView: View {
     }
 
     private var volume: Float {
+        if let draggingVolume {
+            return draggingVolume
+        }
         switch channel {
         case .sections: return engine.currentSong.guideSectionsVolume
         case .directions: return engine.currentSong.guideDirectionsVolume
@@ -36,7 +40,10 @@ public struct GuideSubChannelStripView: View {
     }
 
     private var isEffectivelyMuted: Bool {
-        !isChannelEnabled || volume < 0.001
+        if let draggingVolume {
+            return draggingVolume < 0.001
+        }
+        return !isChannelEnabled || volume < 0.001
     }
 
     private var isSoloed: Bool {
@@ -143,6 +150,7 @@ public struct GuideSubChannelStripView: View {
                     .position(x: slotWidth / 2, y: currentY)
                     .onTapGesture(count: 2) {
                         let resetLevel: Float = (channel == .fallback) ? 0.80 : engine.defaultChannelFaderLevel
+                        draggingVolume = nil
                         engine.setGuideSubChannelVolume(channel: channel, volume: resetLevel, commit: true)
                     }
                 }
@@ -153,13 +161,15 @@ public struct GuideSubChannelStripView: View {
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
                             let clampedY = max(capHeight / 2, min(slotHeight - capHeight / 2, value.location.y))
-                            let norm = 1.0 - Float((clampedY - capHeight / 2) / travel)
-                            engine.setGuideSubChannelVolume(channel: channel, volume: max(0.0, min(1.0, norm)), commit: false)
+                            let norm = max(0.0, min(1.0, 1.0 - Float((clampedY - capHeight / 2) / travel)))
+                            draggingVolume = norm
+                            engine.setGuideSubChannelVolume(channel: channel, volume: norm, commit: false)
                         }
                         .onEnded { value in
                             let clampedY = max(capHeight / 2, min(slotHeight - capHeight / 2, value.location.y))
-                            let norm = 1.0 - Float((clampedY - capHeight / 2) / travel)
-                            engine.setGuideSubChannelVolume(channel: channel, volume: max(0.0, min(1.0, norm)), commit: true)
+                            let norm = max(0.0, min(1.0, 1.0 - Float((clampedY - capHeight / 2) / travel)))
+                            draggingVolume = nil
+                            engine.setGuideSubChannelVolume(channel: channel, volume: norm, commit: true)
                         }
                 )
             }

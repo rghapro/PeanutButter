@@ -2,14 +2,26 @@ import Foundation
 import AVFoundation
 
 public enum MasteringAudioResampler {
+    public enum ResamplingQuality: Sendable {
+        case livePlayback
+        case mastering
+    }
+
     public static func configureConverter(
         _ converter: AVAudioConverter,
         from sourceFormat: AVAudioFormat,
-        to targetFormat: AVAudioFormat
+        to targetFormat: AVAudioFormat,
+        quality: ResamplingQuality = .mastering
     ) {
         if abs(sourceFormat.sampleRate - targetFormat.sampleRate) > 0.5 {
-            converter.sampleRateConverterAlgorithm = AVSampleRateConverterAlgorithm_Mastering
-            converter.sampleRateConverterQuality = AVAudioQuality.max.rawValue
+            switch quality {
+            case .mastering:
+                converter.sampleRateConverterAlgorithm = AVSampleRateConverterAlgorithm_Mastering
+                converter.sampleRateConverterQuality = AVAudioQuality.max.rawValue
+            case .livePlayback:
+                converter.sampleRateConverterAlgorithm = AVSampleRateConverterAlgorithm_Normal
+                converter.sampleRateConverterQuality = AVAudioQuality.high.rawValue
+            }
         }
     }
 
@@ -27,7 +39,8 @@ public enum MasteringAudioResampler {
 
     public static func convertBuffer(
         _ inputBuffer: AVAudioPCMBuffer,
-        to targetFormat: AVAudioFormat
+        to targetFormat: AVAudioFormat,
+        quality: ResamplingQuality = .mastering
     ) -> AVAudioPCMBuffer? {
         let sourceBuffer = CompactPCMBuffer.expandToFloat32(inputBuffer)
         if sourceBuffer.format == targetFormat {
@@ -38,7 +51,7 @@ public enum MasteringAudioResampler {
             return nil
         }
 
-        configureConverter(converter, from: sourceBuffer.format, to: targetFormat)
+        configureConverter(converter, from: sourceBuffer.format, to: targetFormat, quality: quality)
 
         let outCapacity = outputCapacity(
             forSourceFrames: sourceBuffer.frameLength,

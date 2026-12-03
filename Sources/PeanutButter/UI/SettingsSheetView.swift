@@ -1,0 +1,1217 @@
+import SwiftUI
+import AppKit
+
+/// Full 5-tab Settings sheet opened from Quick Actions ("Settings...") or Cmd+,
+public struct SettingsSheetView: View {
+    public enum SettingsTab: String, CaseIterable, Identifiable {
+        case playback = "Playback"
+        case clickAndGuide = "Click & Guide"
+        case audioAndSync = "Audio & Sync"
+        case remoteAndJelly = "Remote & Jelly"
+        case cloudAndUpdates = "Cloud & Updates"
+
+        public var id: String { rawValue }
+
+        var icon: String {
+            switch self {
+            case .playback: return "play.circle"
+            case .clickAndGuide: return "metronome.fill"
+            case .audioAndSync: return "slider.vertical.3"
+            case .remoteAndJelly: return "antenna.radiowaves.left.and.right"
+            case .cloudAndUpdates: return "icloud"
+            }
+        }
+    }
+
+    @ObservedObject var engine: MultitrackAudioEngine
+    @ObservedObject private var remoteServer: RemoteControlServer
+    @ObservedObject private var library = LibraryBrowserManager.shared
+    @ObservedObject private var customSamples = CustomSampleLibraryManager.shared
+    @ObservedObject private var padLibrary = PadLibraryManager.shared
+    @ObservedObject private var updateManager = AppUpdateManager.shared
+
+    @Binding var isPresented: Bool
+    let onOpenBusses: () -> Void
+    let onStatus: (String) -> Void
+
+    @State private var selectedTab: SettingsTab = .playback
+    @State private var isCustomPreRoll: Bool = false
+    @State private var customPreRollText: String = ""
+    @State private var installedVoices: [InstalledVoiceInfo] = GuideAudioGenerator.shared.cachedInstalledVoiceList().filter { !$0.isNovelty }
+    @FocusState private var isRemotePasswordFocused: Bool
+    @FocusState private var isChartsPasscodeFocused: Bool
+
+    public init(
+        engine: MultitrackAudioEngine,
+        isPresented: Binding<Bool>,
+        onOpenBusses: @escaping () -> Void,
+        onStatus: @escaping (String) -> Void
+    ) {
+        self.engine = engine
+        self._remoteServer = ObservedObject(wrappedValue: engine.remoteServer)
+        self._isPresented = isPresented
+        self.onOpenBusses = onOpenBusses
+        self.onStatus = onStatus
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            // Header
+            HStack {
+                HStack(spacing: 8) {
+                    Image(systemName: "gearshape.fill")
+                        .font(.system(size: 13))
+                        .foregroundColor(.cyan)
+                    Text("Settings")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(.white)
+                }
+                Spacer()
+                Button("Done") {
+                    isPresented = false
+                }
+                .keyboardShortcut(.defaultAction)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(Color(red: 0.10, green: 0.11, blue: 0.13))
+
+            Divider().background(Color(white: 0.18))
+
+            // Sidebar + Detail Pane
+            HStack(spacing: 0) {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(SettingsTab.allCases) { tab in
+                        let isSelected = selectedTab == tab
+                        Button(action: { selectedTab = tab }) {
+                            HStack(spacing: 9) {
+                                Image(systemName: tab.icon)
+                                    .font(.system(size: 12.5))
+                                    .frame(width: 18)
+                                Text(tab.rawValue)
+                                    .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                                Spacer()
+                            }
+                            .foregroundColor(isSelected ? .black : Color(white: 0.85))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(isSelected ? Color.cyan : Color.clear)
+                            .cornerRadius(6)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Spacer()
+                }
+                .padding(10)
+                .frame(width: 175)
+                .background(Color(red: 0.09, green: 0.10, blue: 0.12))
+
+                Divider().background(Color(white: 0.18))
+
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        switch selectedTab {
+                        case .playback:
+                            playbackTab
+                        case .clickAndGuide:
+                            clickAndGuideTab
+                        case .audioAndSync:
+                            audioAndSyncTab
+                        case .remoteAndJelly:
+                            remoteAndJellyTab
+                        case .cloudAndUpdates:
+                            cloudAndUpdatesTab
+                        }
+                    }
+                    .padding(18)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .background(Color(red: 0.12, green: 0.13, blue: 0.15))
+            }
+        }
+        .frame(width: 660, height: 500)
+        .background(Color(red: 0.12, green: 0.13, blue: 0.15))
+        .onAppear {
+            isCustomPreRoll = ![1, 2, 4, 8].contains(engine.sectionPreRollLengthBars)
+            customPreRollText = "\(engine.sectionPreRollLengthBars)"
+            GuideAudioGenerator.shared.refreshInstalledVoiceListAsync { voices in
+                let filtered = voices.filter { !$0.isNovelty }
+                if filtered != installedVoices {
+                    installedVoices = filtered
+                }
+            }
+        }
+        .onDisappear {
+            remoteServer.commitPendingPassword()
+            remoteServer.commitPendingChartsPasscode()
+        }
+    }
+
+    // MARK: - 1. Playback
+
+    private var playbackTab: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            sectionTitle("Playback & Pads")
+
+            settingsCard {
+                HStack {
+                    Image(systemName: "forward.frame")
+                        .font(.system(size: 12))
+                        .foregroundColor(engine.isSongSectionPreRollEnabled ? Color(red: 0.20, green: 0.65, blue: 0.95) : Color(white: 0.65))
+                        .frame(width: 20)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Song Section Pre-Roll")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(.white)
+                        Text("Count in before jumping to a section")
+                            .font(.system(size: 11))
+                            .foregroundColor(Color(white: 0.58))
+                    }
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { engine.isSongSectionPreRollEnabled },
+                        set: { val in
+                            engine.isSongSectionPreRollEnabled = val
+                            engine.updatePreRollSettings()
+                            onStatus(val ? "Song Section Pre-Roll: Enabled" : "Song Section Pre-Roll: Disabled")
+                        }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(SwitchToggleStyle(tint: Color(red: 0.20, green: 0.65, blue: 0.95)))
+                }
+
+                Divider().background(Color(white: 0.20))
+
+                HStack {
+                    Text("Section Pre-Roll Length")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(engine.isSongSectionPreRollEnabled ? Color(white: 0.85) : Color(white: 0.45))
+                    Spacer()
+                    Picker("", selection: Binding(
+                        get: { isCustomPreRoll ? -1 : engine.sectionPreRollLengthBars },
+                        set: { val in
+                            if val == -1 {
+                                isCustomPreRoll = true
+                            } else {
+                                isCustomPreRoll = false
+                                engine.sectionPreRollLengthBars = val
+                                engine.updatePreRollSettings()
+                                customPreRollText = "\(val)"
+                                onStatus("Pre-Roll Length: \(val) \(val == 1 ? "Measure" : "Measures")")
+                            }
+                        }
+                    )) {
+                        Text("1 Measure").tag(1)
+                        Text("2 Measures").tag(2)
+                        Text("4 Measures").tag(4)
+                        Text("8 Measures").tag(8)
+                        Text("Custom").tag(-1)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 140)
+                    .disabled(!engine.isSongSectionPreRollEnabled)
+                }
+                .opacity(engine.isSongSectionPreRollEnabled ? 1.0 : 0.4)
+
+                if isCustomPreRoll && engine.isSongSectionPreRollEnabled {
+                    HStack {
+                        Text("Custom Measures")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(Color(white: 0.70))
+                        Spacer()
+                        TextField("Bars", text: $customPreRollText)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                            .foregroundColor(.white)
+                            .multilineTextAlignment(.trailing)
+                            .frame(width: 60, height: 22)
+                            .padding(.horizontal, 6)
+                            .background(Color(white: 0.18))
+                            .cornerRadius(4)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 4)
+                                    .stroke(Color(red: 0.20, green: 0.65, blue: 0.95).opacity(0.8), lineWidth: 1)
+                            )
+                            .onChange(of: customPreRollText) { val in
+                                let clean = val.filter { "0123456789".contains($0) }
+                                if let num = Int(clean), num > 0 {
+                                    engine.sectionPreRollLengthBars = num
+                                    engine.updatePreRollSettings()
+                                }
+                            }
+                        Text("measures")
+                            .font(.system(size: 11))
+                            .foregroundColor(Color(white: 0.55))
+                    }
+                }
+            }
+
+            settingsCard {
+                HStack {
+                    Image(systemName: "pianokeys")
+                        .font(.system(size: 12))
+                        .foregroundColor(engine.isGlobalStartPadWithSongEnabled ? Color(red: 0.25, green: 0.90, blue: 0.45) : Color(white: 0.65))
+                        .frame(width: 20)
+                    Text("Start Pad Player With Song")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(.white)
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { engine.isGlobalStartPadWithSongEnabled },
+                        set: { val in
+                            engine.setGlobalStartPadWithSong(val)
+                            onStatus(val ? "Start Pad With Song: Enabled" : "Start Pad With Song: Disabled")
+                        }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(SwitchToggleStyle(tint: Color(red: 0.25, green: 0.90, blue: 0.45)))
+                }
+
+                Divider().background(Color(white: 0.20))
+
+                HStack {
+                    Text("Default Ambient Pad")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(Color(white: 0.85))
+                    Spacer()
+                    Picker("", selection: Binding(
+                        get: { padLibrary.activePackId },
+                        set: { val in
+                            padLibrary.activePackId = val
+                            UserDefaults.standard.set(val, forKey: "Playback_DefaultAmbientPadId")
+                            onStatus("Default Pad: \(padLibrary.activePack.name)")
+                        }
+                    )) {
+                        ForEach(padLibrary.availablePacks) { pack in
+                            Text(pack.name).tag(pack.id)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 180)
+                }
+            }
+
+            settingsCard {
+                HStack {
+                    Image(systemName: "slider.vertical.3")
+                        .font(.system(size: 12))
+                        .foregroundColor(engine.isFadersDefault100Enabled ? Color(red: 0.20, green: 0.65, blue: 0.95) : Color(white: 0.65))
+                        .frame(width: 20)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Faders Default Level 100%")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(.white)
+                        Text("Mixer channel faders start at 100% instead of 80%")
+                            .font(.system(size: 11))
+                            .foregroundColor(Color(white: 0.58))
+                    }
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { engine.isFadersDefault100Enabled },
+                        set: { val in
+                            engine.setFadersDefault100(val)
+                            onStatus(val ? "Mixer Channel Faders: 100%" : "Mixer Channel Faders: Unity (0 dB)")
+                        }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(SwitchToggleStyle(tint: Color(red: 0.20, green: 0.65, blue: 0.95)))
+                }
+            }
+        }
+    }
+
+    // MARK: - 2. Click & Guide
+
+    private var clickAndGuideTab: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            sectionTitle("Click & Guide Defaults")
+
+            settingsCard {
+                HStack {
+                    Text("Default Click Source")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(Color(white: 0.88))
+                    Spacer()
+                    Picker("", selection: Binding(
+                        get: { engine.defaultClickSourcePreference },
+                        set: { src in
+                            engine.setDefaultClickSourcePreference(src)
+                            onStatus("Default Click Source: \(src.rawValue)")
+                        }
+                    )) {
+                        Text("Uploaded").tag(ClickSource.uploaded)
+                        Text("Generated").tag(ClickSource.generated)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 180)
+                }
+
+                HStack {
+                    Text("Default Click Sound")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(Color(white: 0.88))
+                    Spacer()
+                    Picker("", selection: Binding(
+                        get: { customSamples.defaultClickSound },
+                        set: { sound in
+                            engine.setDefaultClickSound(sound, syncDefaultSongs: true)
+                            onStatus("Default Click: \(sound.displayName)")
+                        }
+                    )) {
+                        if AudioSampleBank.shared.hasSampledClicks || (customSamples.defaultClickSound.isSampled && !customSamples.defaultClickSound.isCustom) {
+                            Section("Recorded Clicks") {
+                                ForEach(ClickSoundType.sampledClicks, id: \.self) { sound in
+                                    Text(sound.displayName).tag(sound)
+                                }
+                            }
+                        }
+                        if !customSamples.customClickPacks.isEmpty {
+                            Section("Custom Clicks") {
+                                ForEach(customSamples.customClickPacks) { pack in
+                                    Text(pack.name).tag(pack.clickSoundType)
+                                }
+                            }
+                        }
+                        Section("Included Clicks") {
+                            ForEach(ClickSoundType.synthClicks, id: \.self) { sound in
+                                Text(sound.displayName).tag(sound)
+                            }
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 180)
+                }
+
+                Divider().background(Color(white: 0.20))
+
+                sampleManagerButton(
+                    title: "Upload / Manage Click Samples...",
+                    count: customSamples.customClickPacks.count
+                ) {
+                    isPresented = false
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.88)) {
+                        engine.isShowingCustomGuideSampleManager = false
+                        engine.isShowingCustomClickSampleManager = true
+                    }
+                }
+            }
+
+            settingsCard {
+                HStack {
+                    Text("Default Guide Source")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(Color(white: 0.88))
+                    Spacer()
+                    Picker("", selection: Binding(
+                        get: { engine.defaultGuideSourcePreference },
+                        set: { src in
+                            engine.setDefaultGuideSourcePreference(src)
+                            onStatus("Default Guide Source: \(src.rawValue)")
+                        }
+                    )) {
+                        Text("Uploaded").tag(GuideSource.uploaded)
+                        Text("Generated").tag(GuideSource.generated)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 180)
+                }
+
+                HStack {
+                    Text("Default Guide Voice")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(Color(white: 0.88))
+                    Spacer()
+                    Picker("", selection: Binding<String>(
+                        get: { resolvedDefaultGuidePickerTag() },
+                        set: { tag in
+                            let chosen = GuideVoice(rawValue: tag)
+                            engine.setDefaultGuideVoice(chosen, syncDefaultSongs: true)
+                            onStatus("Default Guide: \(engine.guideAudioGenerator.displayName(for: chosen))")
+                        }
+                    )) {
+                        if !customSamples.includedGuidePacks.isEmpty {
+                            Section("Included Voices") {
+                                ForEach(customSamples.includedGuidePacks) { pack in
+                                    Text(pack.name).tag(pack.guideVoice.rawValue)
+                                }
+                            }
+                        }
+                        if !customSamples.userCustomGuidePacks.isEmpty {
+                            Section("Custom Voices") {
+                                ForEach(customSamples.userCustomGuidePacks) { pack in
+                                    Text(pack.name).tag(pack.guideVoice.rawValue)
+                                }
+                            }
+                        }
+                        if AudioSampleBank.shared.hasSampledGuides || customSamples.defaultGuideVoice == .rita {
+                            Section("Studio Voice") {
+                                Text("Rita").tag(GuideVoice.rita.rawValue)
+                            }
+                        }
+                        if !installedVoices.isEmpty {
+                            Section("Siri & System Voices") {
+                                ForEach(installedVoices) { voiceInfo in
+                                    Text(voiceInfo.displayName).tag(voiceInfo.id)
+                                }
+                            }
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 180)
+                }
+
+                HStack {
+                    Text("Include Numbers in Guide")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(.white)
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { engine.isGlobalIncludeGuideSectionNumbersEnabled },
+                        set: { val in
+                            engine.setGlobalIncludeGuideSectionNumbers(val)
+                            onStatus(val ? "Guide: Section numbers included (e.g. \"Verse 2\")" : "Guide: Section numbers omitted (e.g. \"Verse\")")
+                        }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(SwitchToggleStyle(tint: Color(red: 0.20, green: 0.65, blue: 0.95)))
+                }
+
+                Divider().background(Color(white: 0.20))
+
+                sampleManagerButton(
+                    title: "Upload / Manage Guide Samples...",
+                    count: customSamples.userCustomGuidePacks.count
+                ) {
+                    isPresented = false
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.88)) {
+                        engine.isShowingCustomClickSampleManager = false
+                        engine.isShowingCustomGuideSampleManager = true
+                    }
+                }
+            }
+
+            if VoiceCloneModelManager.isPlatformSupported {
+                let isDefaultClone = customSamples.defaultGuideFallbackVoice.isVoiceClone
+                let totalSongs = max(1, engine.currentSetlist.songs.count)
+                settingsCard {
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("AI Voice Clone by Default")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(.white)
+                            Text("Applies to default songs (\(engine.defaultFallbackSyncedSongCount) of \(totalSongs))")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(Color(white: 0.58))
+                        }
+                        Spacer()
+                        Toggle("", isOn: Binding(
+                            get: { customSamples.defaultGuideFallbackVoice.isVoiceClone },
+                            set: { enabled in
+                                if enabled {
+                                    let chosen = resolvedPreferredCloneVoice()
+                                    engine.setDefaultGuideFallbackVoice(chosen, syncDefaultSongs: true)
+                                    onStatus("AI Voice Clone enabled for default songs (\(engine.defaultFallbackSyncedSongCount) of \(totalSongs))")
+                                } else {
+                                    let sys = customSamples.defaultSystemFallbackVoice
+                                    engine.setDefaultGuideFallbackVoice(sys, syncDefaultSongs: true)
+                                    onStatus("Default Fallback: \(engine.guideAudioGenerator.displayName(for: sys))")
+                                }
+                            }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(SwitchToggleStyle(tint: Color.cyan))
+                    }
+
+                    if isDefaultClone {
+                        HStack {
+                            Text("Clone Source")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(Color(white: 0.78))
+                            Spacer()
+                            Picker("", selection: Binding<String>(
+                                get: { resolvedDefaultCloneSourceTag() },
+                                set: { tag in
+                                    let chosen = GuideVoice(rawValue: tag)
+                                    engine.setDefaultGuideFallbackVoice(chosen, syncDefaultSongs: true)
+                                    onStatus("Default Clone Source: \(engine.guideAudioGenerator.displayName(for: chosen))")
+                                }
+                            )) {
+                                Text("Match Guide Voice").tag(GuideVoice.cloneActive.rawValue)
+                                if AudioSampleBank.shared.hasSampledGuides {
+                                    Text("Studio Voice").tag(GuideVoice.clonePack("rita").rawValue)
+                                }
+                                ForEach(customSamples.includedGuidePacks) { pack in
+                                    Text(pack.name).tag(GuideVoice.clonePack(pack.id).rawValue)
+                                }
+                                ForEach(customSamples.userCustomGuidePacks) { pack in
+                                    Text(pack.name).tag(GuideVoice.clonePack(pack.id).rawValue)
+                                }
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.menu)
+                            .frame(width: 180)
+                        }
+                    }
+
+                    HStack {
+                        Text(isDefaultClone ? "System Backup" : "Default Fallback")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(Color(white: 0.78))
+                        Spacer()
+                        Picker("", selection: Binding<String>(
+                            get: { resolvedDefaultSystemFallbackTag() },
+                            set: { tag in
+                                let chosen = GuideVoice(rawValue: tag)
+                                engine.setDefaultSystemFallbackVoice(chosen)
+                                onStatus("\(isDefaultClone ? "System Backup" : "Default Fallback"): \(engine.guideAudioGenerator.displayName(for: chosen))")
+                            }
+                        )) {
+                            if !installedVoices.isEmpty {
+                                ForEach(installedVoices) { voiceInfo in
+                                    Text(voiceInfo.displayName).tag(voiceInfo.id)
+                                }
+                            } else {
+                                Text("Zoe (Premium)").tag(GuideVoice.zoe.rawValue)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .frame(width: 180)
+                    }
+
+                    if engine.overriddenFallbackSongCount > 0 {
+                        let overridden = engine.overriddenFallbackSongCount
+                        Divider().background(Color(white: 0.20))
+                        HStack {
+                            Text("\(overridden) \(overridden == 1 ? "song" : "songs") overridden")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(Color.orange.opacity(0.95))
+                            Spacer()
+                            Button("Apply to All") {
+                                engine.applyDefaultGuideFallbackToAllSongs()
+                                onStatus("Applied fallback settings to all \(totalSongs) songs")
+                            }
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(.cyan)
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    VoiceCloneModelStatusView(
+                        style: .settingsMenu,
+                        isFeatureActive: isDefaultClone || engine.currentSong.guideFallbackVoice.isVoiceClone
+                    ) {
+                        engine.handleVoiceCloneModelOrPhraseUpdated()
+                        onStatus("Cleared AI voice clone phrase cache")
+                    }
+                }
+            } else {
+                settingsCard {
+                    HStack {
+                        Text("Default Fallback")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(Color(white: 0.85))
+                        Spacer()
+                        Picker("", selection: Binding<String>(
+                            get: { resolvedDefaultSystemFallbackTag() },
+                            set: { tag in
+                                let chosen = GuideVoice(rawValue: tag)
+                                engine.setDefaultSystemFallbackVoice(chosen)
+                                onStatus("Default Fallback: \(engine.guideAudioGenerator.displayName(for: chosen))")
+                            }
+                        )) {
+                            if !installedVoices.isEmpty {
+                                ForEach(installedVoices) { voiceInfo in
+                                    Text(voiceInfo.displayName).tag(voiceInfo.id)
+                                }
+                            } else {
+                                Text("Zoe (Premium)").tag(GuideVoice.zoe.rawValue)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .frame(width: 180)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - 3. Audio & Sync
+
+    private var audioAndSyncTab: some View {
+        let canUseRedundancy = engine.canEnableRedundancy
+        let redundancyChannels = engine.availableMonoChannelsForRedundancy()
+        let canUseSMPTE = engine.canEnableSMPTE
+        let smpteChannels = engine.availableMonoChannelsForSMPTE()
+
+        return VStack(alignment: .leading, spacing: 12) {
+            sectionTitle("Audio Quality, Redundancy & SMPTE")
+
+            settingsCard {
+                HStack {
+                    Image(systemName: "slider.vertical.3")
+                        .font(.system(size: 12))
+                        .foregroundColor(.cyan)
+                        .frame(width: 20)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Buses, Routing, & MIDI")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(.white)
+                        Text("Configure hardware outputs, audio interface, and MIDI mappings")
+                            .font(.system(size: 11))
+                            .foregroundColor(Color(white: 0.58))
+                    }
+                    Spacer()
+                    Button("Open...") {
+                        isPresented = false
+                        onOpenBusses()
+                    }
+                    .controlSize(.small)
+                }
+
+                Divider().background(Color(white: 0.20))
+
+                HStack {
+                    Image(systemName: "memorychip")
+                        .font(.system(size: 12))
+                        .foregroundColor(Color(white: 0.70))
+                        .frame(width: 20)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Stems Quality")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(.white)
+                        Text(engine.audioBufferMemoryMode.resolvedSummary())
+                            .font(.system(size: 10.5))
+                            .foregroundColor(Color(white: 0.55))
+                    }
+                    Spacer()
+                    Picker("", selection: Binding(
+                        get: { engine.audioBufferMemoryMode },
+                        set: { val in
+                            engine.setAudioBufferMemoryMode(val)
+                            onStatus("Stems Quality: \(val.displayName)")
+                        }
+                    )) {
+                        ForEach(AudioBufferMemoryMode.menuOrder, id: \.self) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 150)
+                }
+            }
+
+            settingsCard {
+                HStack {
+                    Image(systemName: "waveform.path.ecg")
+                        .font(.system(size: 12))
+                        .foregroundColor(engine.isRedundancyEnabled ? Color(red: 0.20, green: 0.85, blue: 0.40) : Color(white: canUseRedundancy ? 0.70 : 0.35))
+                        .frame(width: 20)
+                    Text("Redundancy (1kHz Pilot Tone)")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(canUseRedundancy ? .white : Color(white: 0.45))
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { engine.isRedundancyEnabled },
+                        set: { val in
+                            let ok = engine.setRedundancyEnabled(val)
+                            if val && !ok {
+                                onStatus("All interface outputs are already assigned")
+                            } else {
+                                onStatus(val ? "Redundancy 1kHz Tone: Enabled (\(engine.redundancyOutputChannel))" : "Redundancy Tone: Disabled")
+                            }
+                        }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(SwitchToggleStyle(tint: Color(red: 0.20, green: 0.85, blue: 0.40)))
+                    .disabled(!canUseRedundancy)
+                }
+
+                if !canUseRedundancy {
+                    Text("No free output available (all outputs assigned)")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(Color(white: 0.50))
+                }
+
+                HStack {
+                    Text("Output Channel")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(engine.isRedundancyEnabled ? Color(white: 0.85) : Color(white: 0.45))
+                    Spacer()
+                    let channels = redundancyChannels.isEmpty ? [engine.redundancyOutputChannel] : redundancyChannels
+                    Picker("", selection: Binding(
+                        get: { engine.redundancyOutputChannel },
+                        set: { val in
+                            engine.redundancyOutputChannel = val
+                            engine.updateRedundancyState()
+                            onStatus("Redundancy Output: \(val)")
+                        }
+                    )) {
+                        ForEach(channels, id: \.self) { ch in
+                            Text(ch).tag(ch)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 140)
+                    .disabled(!engine.isRedundancyEnabled || redundancyChannels.isEmpty)
+                }
+                .opacity(engine.isRedundancyEnabled ? 1.0 : 0.4)
+            }
+
+            settingsCard {
+                HStack {
+                    Image(systemName: "clock.arrow.2.circlepath")
+                        .font(.system(size: 12))
+                        .foregroundColor(engine.isSMPTEEnabled ? Color(red: 0.25, green: 0.88, blue: 0.45) : Color(white: canUseSMPTE ? 0.70 : 0.35))
+                        .frame(width: 20)
+                    Text("SMPTE Timecode Output")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(canUseSMPTE ? .white : Color(white: 0.45))
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { engine.isSMPTEEnabled },
+                        set: { val in
+                            let ok = engine.setSMPTEEnabled(val)
+                            if val && !ok {
+                                onStatus("All interface outputs are already assigned")
+                            } else {
+                                onStatus(val ? "SMPTE Output: Enabled (\(engine.smpteOutputChannel))" : "SMPTE Output: Disabled")
+                            }
+                        }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(SwitchToggleStyle(tint: Color(red: 0.25, green: 0.88, blue: 0.45)))
+                    .disabled(!canUseSMPTE)
+                }
+
+                if !canUseSMPTE {
+                    Text("No free output available (all outputs assigned)")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(Color(white: 0.50))
+                }
+
+                HStack {
+                    Text("Frame Rate")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(engine.isSMPTEEnabled ? Color(white: 0.85) : Color(white: 0.45))
+                    Spacer()
+                    Picker("", selection: Binding(
+                        get: { engine.smpteFrameRate },
+                        set: { val in
+                            engine.smpteFrameRate = val
+                            engine.updateSMPTEState()
+                            onStatus("SMPTE Frame Rate: \(val.rawValue)")
+                        }
+                    )) {
+                        ForEach(SMPTEFrameRate.allCases) { rate in
+                            Text(rate.rawValue).tag(rate)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 160)
+                    .disabled(!engine.isSMPTEEnabled)
+                }
+                .opacity(engine.isSMPTEEnabled ? 1.0 : 0.4)
+
+                HStack {
+                    Text("Output Channel")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(engine.isSMPTEEnabled ? Color(white: 0.85) : Color(white: 0.45))
+                    Spacer()
+                    let channels = smpteChannels.isEmpty ? [engine.smpteOutputChannel] : smpteChannels
+                    Picker("", selection: Binding(
+                        get: { engine.smpteOutputChannel },
+                        set: { val in
+                            engine.smpteOutputChannel = val
+                            engine.updateSMPTEState()
+                            onStatus("SMPTE Output: \(val)")
+                        }
+                    )) {
+                        ForEach(channels, id: \.self) { ch in
+                            Text(ch).tag(ch)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 140)
+                    .disabled(!engine.isSMPTEEnabled || smpteChannels.isEmpty)
+                }
+                .opacity(engine.isSMPTEEnabled ? 1.0 : 0.4)
+            }
+        }
+    }
+
+    // MARK: - 4. Remote & Jelly
+
+    private var remoteAndJellyTab: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            sectionTitle("PeanutButter Remote & Jelly Charts")
+
+            settingsCard {
+                HStack {
+                    Image(systemName: "wifi")
+                        .font(.system(size: 12))
+                        .foregroundColor(engine.isRemoteControlEnabled ? Color(red: 0.25, green: 0.90, blue: 0.45) : Color(white: 0.70))
+                        .frame(width: 20)
+                    Text("PeanutButter Remote")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(.white)
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { engine.isRemoteControlEnabled },
+                        set: { val in
+                            engine.setRemoteControlEnabled(val)
+                            onStatus(val ? "Remote Server Enabled" : "Remote Server Stopped")
+                        }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(SwitchToggleStyle(tint: Color(red: 0.25, green: 0.90, blue: 0.45)))
+                }
+
+                if engine.isRemoteControlEnabled {
+                    Divider().background(Color(white: 0.20))
+
+                    if let err = remoteServer.lastError, !err.isEmpty {
+                        Text("Error: \(err)")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(Color(red: 0.98, green: 0.35, blue: 0.38))
+                    } else {
+                        HStack(spacing: 8) {
+                            Text(remoteServer.localURLString.isEmpty ? "Starting server..." : remoteServer.localURLString)
+                                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                .foregroundColor(Color(red: 0.28, green: 0.75, blue: 0.98))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer()
+                            if !remoteServer.localURLString.isEmpty {
+                                Button("Copy") {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(remoteServer.localURLString, forType: .string)
+                                    onStatus("Copied Remote URL")
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                        Text("\(remoteServer.connectedClientCount) Remote • \(remoteServer.connectedChartsClientCount) Jelly Charts • Bonjour _peanutbutter._tcp")
+                            .font(.system(size: 11))
+                            .foregroundColor(Color(white: 0.60))
+                    }
+
+                    Divider().background(Color(white: 0.20))
+
+                    Toggle("Require Charts Passcode (Jelly)", isOn: $remoteServer.isChartsPasscodeRequired)
+                        .toggleStyle(.checkbox)
+                        .font(.system(size: 12))
+                        .foregroundColor(Color(white: 0.88))
+
+                    if remoteServer.isChartsPasscodeRequired {
+                        HStack(spacing: 8) {
+                            SecureField(
+                                remoteServer.hasConfiguredChartsPasscode && remoteServer.chartsPasscode.isEmpty
+                                    ? "Passcode saved (type new to change)..."
+                                    : "Band / Charts Passcode...",
+                                text: $remoteServer.chartsPasscode
+                            )
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12))
+                            .focused($isChartsPasscodeFocused)
+                            .onSubmit {
+                                remoteServer.commitPendingChartsPasscode()
+                            }
+                            .onChange(of: isChartsPasscodeFocused) { focused in
+                                if !focused {
+                                    remoteServer.commitPendingChartsPasscode()
+                                }
+                            }
+
+                            if remoteServer.hasConfiguredChartsPasscode {
+                                Button("Clear") {
+                                    isChartsPasscodeFocused = false
+                                    remoteServer.clearChartsPasscode()
+                                    onStatus("Cleared Charts Passcode")
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+
+                    Toggle("Require Remote Password", isOn: $remoteServer.isPasswordRequired)
+                        .toggleStyle(.checkbox)
+                        .font(.system(size: 12))
+                        .foregroundColor(Color(white: 0.88))
+
+                    if remoteServer.isPasswordRequired {
+                        HStack(spacing: 8) {
+                            SecureField(
+                                remoteServer.hasConfiguredPassword && remoteServer.remotePassword.isEmpty
+                                    ? "Password saved (type new to change)..."
+                                    : "Remote Password...",
+                                text: $remoteServer.remotePassword
+                            )
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12))
+                            .focused($isRemotePasswordFocused)
+                            .onSubmit {
+                                remoteServer.commitPendingPassword()
+                            }
+                            .onChange(of: isRemotePasswordFocused) { focused in
+                                if !focused {
+                                    remoteServer.commitPendingPassword()
+                                }
+                            }
+
+                            if remoteServer.hasConfiguredPassword {
+                                Button("Clear") {
+                                    isRemotePasswordFocused = false
+                                    remoteServer.clearPassword()
+                                    onStatus("Cleared Remote Password")
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+
+                        if !remoteServer.hasConfiguredPassword {
+                            Text("Enter a password to allow remote connections")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundColor(Color(red: 0.98, green: 0.72, blue: 0.30))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - 5. Cloud & Updates
+
+    private var cloudAndUpdatesTab: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            sectionTitle("Cloud Library Sync & Software Updates")
+
+            settingsCard {
+                HStack(spacing: 8) {
+                    Image(systemName: library.isCloudConnected ? "icloud.fill" : "icloud")
+                        .font(.system(size: 13))
+                        .foregroundColor(library.isCloudConnected ? Color(red: 0.35, green: 0.72, blue: 1.0) : Color(white: 0.55))
+                    Text("Cloud Library Sync")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(.white)
+                    Spacer()
+                    Text(library.isCloudConnected ? "Connected" : "Local Only")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundColor(library.isCloudConnected ? Color(red: 0.35, green: 0.78, blue: 1.0) : Color(white: 0.55))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(library.isCloudConnected ? Color(red: 0.12, green: 0.24, blue: 0.34) : Color(white: 0.20))
+                        .cornerRadius(4)
+                }
+
+                if let cloudURL = library.cloudRootURL {
+                    Text(cloudURL.path)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(Color(white: 0.65))
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                } else {
+                    Text("Pick an iCloud Drive, Dropbox, Google Drive, or OneDrive folder to sync Songs, Setlists, Stems & Pads.")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(Color(white: 0.58))
+                }
+
+                HStack(spacing: 8) {
+                    Button(library.isCloudConnected ? "Change Folder..." : "Choose Cloud Folder...") {
+                        let panel = NSOpenPanel()
+                        panel.title = "Choose Cloud Library Folder"
+                        panel.message = "Select a folder in iCloud Drive, Dropbox, Google Drive, or OneDrive."
+                        panel.prompt = "Use Folder"
+                        panel.canChooseFiles = false
+                        panel.canChooseDirectories = true
+                        panel.canCreateDirectories = true
+                        panel.allowsMultipleSelection = false
+                        if panel.runModal() == .OK, let url = panel.url {
+                            library.setCloudLibraryFolder(url)
+                            PadLibraryManager.shared.reloadPacks()
+                        }
+                    }
+                    .controlSize(.small)
+
+                    if library.isCloudConnected {
+                        Button("Refresh") {
+                            library.refreshSongs()
+                            library.refreshSetlists()
+                            PadLibraryManager.shared.reloadPacks()
+                        }
+                        .controlSize(.small)
+
+                        Button("Sync Charts to Jelly Folder") {
+                            library.syncChartsToJellyFolder()
+                        }
+                        .controlSize(.small)
+                        .disabled(library.isSyncingJellyFolder)
+
+                        Spacer()
+
+                        Button("Disconnect") {
+                            library.disconnectCloudLibrary()
+                            PadLibraryManager.shared.reloadPacks()
+                        }
+                        .controlSize(.small)
+                        .foregroundColor(Color(red: 0.95, green: 0.45, blue: 0.45))
+                    }
+                }
+
+                if library.isCloudConnected, let statusMsg = library.jellySyncStatusMessage {
+                    Text(statusMsg)
+                        .font(.system(size: 11))
+                        .foregroundColor(Color(white: 0.65))
+                }
+            }
+
+            settingsCard {
+                HStack(spacing: 10) {
+                    Image(systemName: updateManager.isReadyToInstall ? "checkmark.circle.fill" : "arrow.down.app")
+                        .font(.system(size: 15))
+                        .foregroundColor(updateManager.isReadyToInstall ? Color(red: 0.25, green: 0.88, blue: 0.45) : (updateManager.availableRelease != nil ? .cyan : Color(white: 0.70)))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Software Updates")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(.white)
+                        Text("Installed: PeanutButter v\(updateManager.currentVersion)")
+                            .font(.system(size: 11))
+                            .foregroundColor(Color(white: 0.58))
+                    }
+                    Spacer()
+                    if updateManager.isReadyToInstall {
+                        Text("Ready")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundColor(.black)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color(red: 0.25, green: 0.88, blue: 0.45))
+                            .cornerRadius(4)
+                    } else if let rel = updateManager.availableRelease {
+                        Text("v\(rel.displayVersion)")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundColor(.black)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.cyan)
+                            .cornerRadius(4)
+                    }
+                    Button("Check for Updates...") {
+                        isPresented = false
+                        updateManager.checkForUpdates(manual: true)
+                    }
+                    .controlSize(.small)
+                }
+            }
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 13.5, weight: .bold))
+            .foregroundColor(.white)
+    }
+
+    private func settingsCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            content()
+        }
+        .padding(12)
+        .background(Color(white: 0.16))
+        .cornerRadius(8)
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color(white: 0.22), lineWidth: 1)
+        )
+    }
+
+    private func sampleManagerButton(title: String, count: Int, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: "folder.badge.plus")
+                    .font(.system(size: 12))
+                    .foregroundColor(.cyan)
+                Text(title)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(.cyan)
+                Spacer()
+                if count > 0 {
+                    Text("\(count)")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.cyan)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.cyan.opacity(0.16))
+                        .cornerRadius(4)
+                }
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(Color(white: 0.5))
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func resolvedDefaultGuidePickerTag() -> String {
+        let current = customSamples.defaultGuideVoice
+        if current == .rita || current.rawValue.caseInsensitiveCompare("rita") == .orderedSame {
+            if AudioSampleBank.shared.hasSampledGuides {
+                return GuideVoice.rita.rawValue
+            }
+            return customSamples.includedGuidePacks.first?.guideVoice.rawValue ?? installedVoices.first?.id ?? GuideVoice.rita.rawValue
+        }
+        if current.isCustom {
+            return current.rawValue
+        }
+        return engine.guideAudioGenerator.cachedSystemVoiceIdentifier(for: current, in: installedVoices) ?? GuideVoice.rita.rawValue
+    }
+
+    private func resolvedPreferredCloneVoice() -> GuideVoice {
+        let preferred = customSamples.preferredDefaultVoiceCloneVoice
+        if preferred.isCloneActive {
+            return .cloneActive
+        }
+        if let clonedId = preferred.clonedPackId,
+           customSamples.guidePack(forId: clonedId) != nil ||
+           (clonedId.caseInsensitiveCompare("rita") == .orderedSame && AudioSampleBank.shared.hasSampledGuides) {
+            return preferred
+        }
+        return .cloneActive
+    }
+
+    private func resolvedDefaultCloneSourceTag() -> String {
+        let current = customSamples.defaultGuideFallbackVoice
+        if current.isCloneActive {
+            return current.rawValue
+        }
+        if let clonedId = current.clonedPackId {
+            if customSamples.guidePack(forId: clonedId) != nil ||
+               (clonedId.caseInsensitiveCompare("rita") == .orderedSame && AudioSampleBank.shared.hasSampledGuides) {
+                return current.rawValue
+            }
+        }
+        return GuideVoice.cloneActive.rawValue
+    }
+
+    private func resolvedDefaultSystemFallbackTag() -> String {
+        let sysVoice = customSamples.defaultSystemFallbackVoice
+        return engine.guideAudioGenerator.cachedSystemVoiceIdentifier(for: sysVoice, in: installedVoices) ?? GuideVoice.zoe.rawValue
+    }
+}

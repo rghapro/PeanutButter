@@ -643,8 +643,13 @@ extension MultitrackAudioEngine {
         if idx == currentSongIndex && !channels.isEmpty {
             let candidates = channels.values.filter { shouldRenderTransformedTrack($0.track, for: song, tempoShifted: isTempoShifted) }
             guard !candidates.isEmpty else { return false }
+            if memoryEvictedSongIds.contains(song.id) {
+                return candidates.allSatisfy { ch in
+                    (pristineMasterBuffers[ch.track.id]?.frameLength ?? 0) > 100 || Self.hasLocalBackingAudioFile(for: ch.track)
+                }
+            }
             return candidates.allSatisfy { ch in
-                let buf = pristineMasterBuffers[ch.track.id] ?? ch.buffer
+                let buf = pristineMasterBuffers[ch.track.id] ?? (songTransposedBuffersCache[song.id]?.buffers[ch.track.id] == nil ? ch.buffer : nil)
                 return (buf?.frameLength ?? 0) > 100
             }
         }
@@ -729,6 +734,7 @@ extension MultitrackAudioEngine {
             cancelTransposeTask(for: targetSongId)
             transposeGeneration &+= 1
             songTransposedBuffersCache.removeValue(forKey: targetSongId)
+            rehydrateEvictedSongBuffersIfNeeded(for: song)
             applyTransformedBuffers([:], forSongId: targetSongId, atIndex: idx, bpmChanged: bpmChanged)
             return
         }
@@ -799,7 +805,9 @@ extension MultitrackAudioEngine {
                 return channels.values.compactMap { ch in
                     let track = ch.track
                     guard shouldRenderTransformedTrack(track, for: song, tempoShifted: isTempoShifted) else { return nil }
-                    guard let pristine = self.pristineMasterBuffers[track.id] ?? ch.buffer else { return nil }
+                    let fallbackChBuf = (self.songTransposedBuffersCache[targetSongId]?.buffers[track.id] == nil) ? ch.buffer : nil
+                    guard let pristine = self.pristineMasterBuffers[track.id] ?? fallbackChBuf,
+                          pristine.frameLength > 100 else { return nil }
                     return (track.id, Self.isVocalTrack(track), Self.isClickOrGuideTrack(track), pristine, Self.resolveLosslessSourceURL(for: track))
                 }
             } else if let cached = songBuffersCache[targetSongId], !cached.isEmpty {
@@ -1300,6 +1308,11 @@ extension MultitrackAudioEngine {
         }
     }
 
+    private static let backgroundClickGuidePreGenQueue = DispatchQueue(
+        label: "com.peanutbutter.bg-click-guide-pregen",
+        qos: .utility
+    )
+
     /// Pre-renders generated Click and Guide buffers in the background for a non-active setlist song
     /// (such as `nextSong` queued for an overlap/crossfade/auto-link transition).
     public func preGenerateClickAndGuide(forSongId songId: UUID, force: Bool = false, completion: (() -> Void)? = nil) {
@@ -1386,7 +1399,11 @@ extension MultitrackAudioEngine {
         let clickGen = self.clickGenerator
         let guideGen = self.guideAudioGenerator
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        let isImmediateNextSong = (songIdx == currentSongIndex + 1)
+        let targetQueue = (isImmediateNextSong || force)
+            ? DispatchQueue.global(qos: .userInitiated)
+            : Self.backgroundClickGuidePreGenQueue
+        targetQueue.async { [weak self] in
             let newClickBuf: AVAudioPCMBuffer? = needsClick ? clickGen.generateClickBuffer(
                 bpm: bpm,
                 timeSignatureNumerator: numerator,
@@ -1529,8 +1546,13 @@ extension MultitrackAudioEngine {
     
     @discardableResult
     func cancelAllSessionBackgroundTasks() -> Int {
+        clickLiveDragRegenWorkItem?.cancel()
+        clickLiveDragRegenWorkItem = nil
+        interactiveClickSubdivisionVolumes.removeAll()
+        interactiveGuideSubChannelVolumes.removeAll()
         sessionHydrationTask?.cancel()
         sessionHydrationTask = nil
+        isSessionHydrationActive = false
         sessionHydrationGeneration &+= 1
 
         activeSongHydrationTask?.cancel()
@@ -2267,6 +2289,10 @@ extension MultitrackAudioEngine {
                     }
                 }
             }
+            if LibraryBrowserManager.shared.isURLInCloudLibrary(url),
+               let cloudRoot = LibraryBrowserManager.shared.cloudRootURL {
+                JellyCloudMirror.shared.mirrorSetlistAsync(currentSetlist, cloudRoot: cloudRoot)
+            }
         }
     }
     
@@ -2396,6 +2422,10 @@ extension MultitrackAudioEngine {
                         PeanutButterLog.storage.error("Failed syncing AutoSave mirror session: \(error.localizedDescription, privacy: .public)")
                     }
                 }
+            }
+            if LibraryBrowserManager.shared.isURLInCloudLibrary(url),
+               let cloudRoot = LibraryBrowserManager.shared.cloudRootURL {
+                JellyCloudMirror.shared.mirrorSetlistAsync(payload.setlist, cloudRoot: cloudRoot)
             }
         }
     }
@@ -2527,10 +2557,15 @@ extension MultitrackAudioEngine {
             return
         }
         
+        isSessionHydrationActive = true
         sessionHydrationTask = Task.detached(priority: .userInitiated) { [weak self, hydrated, canonicalFormat, generation] in
             defer {
                 if let cleanup = hydrated.cleanupFolder {
                     try? FileManager.default.removeItem(at: cleanup)
+                }
+                Task { @MainActor [weak self] in
+                    guard let self = self, self.sessionHydrationGeneration == generation else { return }
+                    self.isSessionHydrationActive = false
                 }
             }
             
@@ -2596,139 +2631,138 @@ extension MultitrackAudioEngine {
                 localLibraryIndex: localLibraryIndex
             )
 
-            let maxConcurrent = 3
-            await withTaskGroup(of: Void.self) { group in
-                var index = 0
-                var inFlight = 0
+            func hydrateEntry(_ entry: SongPackageMetadata, maxTrackConcurrency: Int) async {
+                if Task.isCancelled || self?.isSongDownloadCancelled(entry.id) == true { return }
+                let needsDownload = downloadIdSet.contains(entry.id)
+                let plan: (skipDecode: Bool, keepInRAM: Bool) = await MainActor.run { [weak self] in
+                    guard let self = self, self.sessionHydrationGeneration == generation else {
+                        return (true, false)
+                    }
+                    let cached = self.songBuffersCache[entry.id] ?? []
+                    let songModel = self.currentSetlist.songs.first(where: { $0.id == entry.id })
+                    let alreadyReady = self.hydratingSongIds.contains(entry.id) ||
+                        self.backgroundPrefetchTasksBySong[entry.id] != nil ||
+                        (!self.memoryEvictedSongIds.contains(entry.id) && self.hasAllRequiredAudioHydrated(in: cached)) ||
+                        (songModel.map { self.hasPlayableAudioHydrated(for: $0) } ?? false)
+                    let keepRAM = self.isSongInProtectedRAMWindow(entry.id)
+                    return (!needsDownload && alreadyReady, keepRAM)
+                }
+                if plan.skipDecode || Task.isCancelled || self?.isSongDownloadCancelled(entry.id) == true {
+                    return
+                }
+                let keepInRAM = plan.keepInRAM
+                let expectedAudioTrackCount = entry.tracks.filter { !$0.relativeAudioPath.isEmpty }.count
+                let expectedAudioTrackIds = Set(entry.tracks.filter { !$0.relativeAudioPath.isEmpty }.map { $0.id })
+                var decodedTracks: [(StemTrack, AVAudioPCMBuffer)] = []
+                var decodedTransposed: [UUID: AVAudioPCMBuffer] = [:]
 
-                func enqueueNext() {
-                    while index < orderedEntries.count && inFlight < maxConcurrent {
-                        if Task.isCancelled {
-                            group.cancelAll()
-                            return
-                        }
-                        let entry = orderedEntries[index]
-                        index += 1
-                        if self?.isSongDownloadCancelled(entry.id) == true {
-                            continue
-                        }
-                        inFlight += 1
-                        let needsDownload = downloadIdSet.contains(entry.id)
-                        group.addTask { [weak self] in
-                            if Task.isCancelled || self?.isSongDownloadCancelled(entry.id) == true { return }
-                            let plan: (skipDecode: Bool, keepInRAM: Bool) = await MainActor.run { [weak self] in
-                                guard let self = self, self.sessionHydrationGeneration == generation else {
-                                    return (true, false)
-                                }
-                                let cached = self.songBuffersCache[entry.id] ?? []
-                                let alreadyReady = self.hydratingSongIds.contains(entry.id) ||
-                                    (!self.memoryEvictedSongIds.contains(entry.id) && self.hasAllRequiredAudioHydrated(in: cached))
-                                let keepRAM = self.isSongInProtectedRAMWindow(entry.id)
-                                return (!needsDownload && alreadyReady, keepRAM)
-                            }
-                            if plan.skipDecode || Task.isCancelled || self?.isSongDownloadCancelled(entry.id) == true {
-                                return
-                            }
-                            let keepInRAM = plan.keepInRAM
-                            let expectedAudioTrackCount = entry.tracks.filter { !$0.relativeAudioPath.isEmpty }.count
-                            let expectedAudioTrackIds = Set(entry.tracks.filter { !$0.relativeAudioPath.isEmpty }.map { $0.id })
-                            var decodedTracks: [(StemTrack, AVAudioPCMBuffer)] = []
-                            var decodedTransposed: [UUID: AVAudioPCMBuffer] = [:]
-
-                            for attempt in 0..<5 {
-                                if Task.isCancelled || self?.isSongDownloadCancelled(entry.id) == true { return }
-                                let songIdx = hydrated.songEntries.firstIndex(where: { $0.id == entry.id }) ?? 0
-                                let res = PlaybackFileManager.shared.decodeSongEntryAudio(
-                                    songEntry: entry,
-                                    songIndex: songIdx,
-                                    rootFolder: hydrated.metadataRootFolder,
-                                    canonicalFormat: canonicalFormat,
-                                    localLibraryIndex: localLibraryIndex,
-                                    keepPCMInMemory: keepInRAM,
-                                    isCancelled: { [weak self] in
-                                        Task.isCancelled || (self?.isSongDownloadCancelled(entry.id) ?? true)
-                                    },
-                                    progressHandler: needsDownload ? { [weak self] done, total in
-                                        let frac = total > 0 ? Double(done) / Double(total) : 1.0
-                                        Task { @MainActor [weak self] in
-                                            guard let self = self,
-                                                  self.sessionHydrationGeneration == generation,
-                                                  !self.cancelledDownloadSongIds.contains(entry.id) else { return }
-                                            self.downloadingSongProgress[entry.id] = frac
-                                        }
-                                    } : nil
-                                )
-                                decodedTracks = res.tracks
-                                decodedTransposed = res.transposedBuffers
-                                let hydratedAudioCount: Int
-                                if keepInRAM {
-                                    hydratedAudioCount = decodedTracks.filter { $0.1.frameLength > 100 }.count
-                                } else {
-                                    hydratedAudioCount = decodedTracks.filter { track, _ in
-                                        expectedAudioTrackIds.contains(track.id) &&
-                                        track.fileURL != nil &&
-                                        FileManager.default.fileExists(atPath: track.fileURL!.path)
-                                    }.count
-                                }
-                                if hydratedAudioCount >= expectedAudioTrackCount || attempt == 4 {
-                                    break
-                                }
-                                // Wait briefly for Google Drive / iCloud FileProvider to finish syncing any remaining stems
-                                try? await Task.sleep(nanoseconds: 2_500_000_000)
-                                PlaybackFileManager.shared.prefetchCloudStems(for: [entry], rootFolder: hydrated.metadataRootFolder)
-                            }
-
-                            if Task.isCancelled || self?.isSongDownloadCancelled(entry.id) == true { return }
-
-                            var finalTransposed = decodedTransposed
-                            let entryTempoShifted = abs(entry.bpm - entry.originalBPM) > 0.005
-                            if keepInRAM && (entry.transposeSemitones != 0 || entryTempoShifted) && finalTransposed.isEmpty {
-                                let targetTrackIds = decodedTracks.filter { (track, _) in
-                                    if !Self.isClickOrGuideTrack(track) { return true }
-                                    guard entryTempoShifted else { return false }
-                                    let isGenClick = Self.isClickTrack(track) && entry.clickSource == .generated
-                                    let isGenGuide = Self.isGuideTrack(track) && entry.guideSource == .generated
-                                    return !isGenClick && !isGenGuide
-                                }.map { $0.0.id }
-                                if !targetTrackIds.isEmpty,
-                                   let diskShifted = PlaybackFileManager.shared.loadTransposedBuffersFromDisk(
-                                       songId: entry.id,
-                                       semitones: entry.transposeSemitones,
-                                       preserveVocalFormants: entry.preserveVocalFormants,
-                                       bpm: entry.bpm,
-                                       originalBPM: entry.originalBPM,
-                                       trackIds: targetTrackIds,
-                                       canonicalFormat: canonicalFormat
-                                   ) {
-                                    finalTransposed = diskShifted
-                                }
-                            }
-
-                            let finalTracks = decodedTracks
-                            let resolvedTransposed = finalTransposed
-                            await MainActor.run { [weak self] in
+                for attempt in 0..<5 {
+                    if Task.isCancelled || self?.isSongDownloadCancelled(entry.id) == true { return }
+                    let songIdx = hydrated.songEntries.firstIndex(where: { $0.id == entry.id }) ?? 0
+                    let res = PlaybackFileManager.shared.decodeSongEntryAudio(
+                        songEntry: entry,
+                        songIndex: songIdx,
+                        rootFolder: hydrated.metadataRootFolder,
+                        canonicalFormat: canonicalFormat,
+                        localLibraryIndex: localLibraryIndex,
+                        keepPCMInMemory: keepInRAM,
+                        maxTrackConcurrency: maxTrackConcurrency,
+                        isCancelled: { [weak self] in
+                            Task.isCancelled || (self?.isSongDownloadCancelled(entry.id) ?? true)
+                        },
+                        progressHandler: needsDownload ? { [weak self] done, total in
+                            let frac = total > 0 ? Double(done) / Double(total) : 1.0
+                            Task { @MainActor [weak self] in
                                 guard let self = self,
                                       self.sessionHydrationGeneration == generation,
-                                      !Task.isCancelled,
                                       !self.cancelledDownloadSongIds.contains(entry.id) else { return }
-                                self.downloadingSongProgress.removeValue(forKey: entry.id)
-                                self.applyHydratedSongAudioBuffers(
-                                    songId: entry.id,
-                                    decodedTracks: finalTracks,
-                                    decodedTransposed: resolvedTransposed,
-                                    canonicalFormat: canonicalFormat,
-                                    keptPCMInMemory: keepInRAM
-                                )
+                                self.downloadingSongProgress[entry.id] = frac
                             }
-                        }
+                        } : nil
+                    )
+                    decodedTracks = res.tracks
+                    decodedTransposed = res.transposedBuffers
+                    let hydratedAudioCount: Int
+                    if keepInRAM {
+                        hydratedAudioCount = decodedTracks.filter { $0.1.frameLength > 100 }.count
+                    } else {
+                        hydratedAudioCount = decodedTracks.filter { track, _ in
+                            expectedAudioTrackIds.contains(track.id) &&
+                            track.fileURL != nil &&
+                            FileManager.default.fileExists(atPath: track.fileURL!.path)
+                        }.count
+                    }
+                    if hydratedAudioCount >= expectedAudioTrackCount || attempt == 4 {
+                        break
+                    }
+                    // Wait briefly for Google Drive / iCloud FileProvider to finish syncing any remaining stems
+                    try? await Task.sleep(nanoseconds: 2_500_000_000)
+                    PlaybackFileManager.shared.prefetchCloudStems(for: [entry], rootFolder: hydrated.metadataRootFolder)
+                }
+
+                if Task.isCancelled || self?.isSongDownloadCancelled(entry.id) == true { return }
+
+                var finalTransposed = decodedTransposed
+                let entryTempoShifted = abs(entry.bpm - entry.originalBPM) > 0.005
+                if keepInRAM && (entry.transposeSemitones != 0 || entryTempoShifted) && finalTransposed.isEmpty {
+                    let targetTrackIds = decodedTracks.filter { (track, _) in
+                        if !Self.isClickOrGuideTrack(track) { return true }
+                        guard entryTempoShifted else { return false }
+                        let isGenClick = Self.isClickTrack(track) && entry.clickSource == .generated
+                        let isGenGuide = Self.isGuideTrack(track) && entry.guideSource == .generated
+                        return !isGenClick && !isGenGuide
+                    }.map { $0.0.id }
+                    if !targetTrackIds.isEmpty,
+                       let diskShifted = PlaybackFileManager.shared.loadTransposedBuffersFromDisk(
+                           songId: entry.id,
+                           semitones: entry.transposeSemitones,
+                           preserveVocalFormants: entry.preserveVocalFormants,
+                           bpm: entry.bpm,
+                           originalBPM: entry.originalBPM,
+                           trackIds: targetTrackIds,
+                           canonicalFormat: canonicalFormat
+                       ) {
+                        finalTransposed = diskShifted
                     }
                 }
 
-                enqueueNext()
-                while inFlight > 0 {
-                    guard await group.next() != nil else { break }
-                    inFlight -= 1
-                    enqueueNext()
+                let finalTracks = decodedTracks
+                let resolvedTransposed = finalTransposed
+                await MainActor.run { [weak self] in
+                    guard let self = self,
+                          self.sessionHydrationGeneration == generation,
+                          !Task.isCancelled,
+                          !self.cancelledDownloadSongIds.contains(entry.id) else { return }
+                    self.downloadingSongProgress.removeValue(forKey: entry.id)
+                    self.applyHydratedSongAudioBuffers(
+                        songId: entry.id,
+                        decodedTracks: finalTracks,
+                        decodedTransposed: resolvedTransposed,
+                        canonicalFormat: canonicalFormat,
+                        keptPCMInMemory: keepInRAM
+                    )
+                }
+            }
+
+            let cpuCount = ProcessInfo.processInfo.activeProcessorCount
+            if let firstEntry = orderedEntries.first {
+                await hydrateEntry(firstEntry, maxTrackConcurrency: max(2, min(6, cpuCount / 2)))
+            }
+            if orderedEntries.count > 1 {
+                await hydrateEntry(orderedEntries[1], maxTrackConcurrency: max(2, min(4, cpuCount / 3)))
+            }
+            if orderedEntries.count > 2 {
+                let remainingEntries = Array(orderedEntries.dropFirst(2))
+                let bgTask = Task.detached(priority: .utility) {
+                    for entry in remainingEntries {
+                        if Task.isCancelled { break }
+                        await hydrateEntry(entry, maxTrackConcurrency: 2)
+                    }
+                }
+                await withTaskCancellationHandler {
+                    await bgTask.value
+                } onCancel: {
+                    bgTask.cancel()
                 }
             }
         }
@@ -2946,7 +2980,7 @@ extension MultitrackAudioEngine {
             if !isApplyingUndoRedo && undoStack.isEmpty {
                 baselineUndoSnapshot = captureCurrentUndoSnapshot()
             }
-            if pendingPlayAfterHydration && !isCurrentSongTransposing && !isCurrentSongDownloading {
+            if pendingPlayAfterHydration && !isCurrentSongTransposing && !isCurrentSongDownloading && !isWaitingForGeneratedClick {
                 let queuedSection = pendingPlaySectionAfterHydration
                 pendingPlayAfterHydration = false
                 pendingPlaySectionAfterHydration = nil
