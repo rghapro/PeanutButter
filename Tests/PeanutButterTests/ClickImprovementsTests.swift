@@ -43,12 +43,48 @@ struct ClickImprovementsTests {
         let gen = ClickGenerator()
 
         // 120 BPM => 0.5s per beat = 24,000 frames; 1/8th off-beat at 0.25s = 12,000 frames
+        // Use `.synthClassic` at non-clipping volumes (0.4 vs 0.2) so quadratic taper (0.25x)
+        // is deterministic both locally and on CI without bundled studio `.m4a` click samples.
+        let highAccent = try #require(gen.generateClickBuffer(
+            bpm: 120.0,
+            timeSignatureNumerator: 4,
+            timeSignatureDenominator: 4,
+            duration: 2.0,
+            soundType: .synthClassic,
+            accentEnabled: true,
+            quarterEnabled: false,
+            eighthEnabled: false,
+            sixteenthEnabled: false,
+            accentVolume: 0.4,
+            format: format
+        ))
+        let lowAccent = try #require(gen.generateClickBuffer(
+            bpm: 120.0,
+            timeSignatureNumerator: 4,
+            timeSignatureDenominator: 4,
+            duration: 2.0,
+            soundType: .synthClassic,
+            accentEnabled: true,
+            quarterEnabled: false,
+            eighthEnabled: false,
+            sixteenthEnabled: false,
+            accentVolume: 0.2,
+            format: format
+        ))
+
+        let highPeak = peakAmplitude(in: highAccent, startFrame: 0, endFrame: 2_000)
+        let lowPeak = peakAmplitude(in: lowAccent, startFrame: 0, endFrame: 2_000)
+        #expect(highPeak > 0.2)
+        #expect(lowPeak > 0.03)
+        #expect(lowPeak < highPeak * 0.4)
+
+        // Check clamping across full buffer at max volume
         let fullAccent = try #require(gen.generateClickBuffer(
             bpm: 120.0,
             timeSignatureNumerator: 4,
             timeSignatureDenominator: 4,
             duration: 2.0,
-            soundType: .classic,
+            soundType: .synthClassic,
             accentEnabled: true,
             quarterEnabled: false,
             eighthEnabled: false,
@@ -56,27 +92,6 @@ struct ClickImprovementsTests {
             accentVolume: 1.0,
             format: format
         ))
-        let halfAccent = try #require(gen.generateClickBuffer(
-            bpm: 120.0,
-            timeSignatureNumerator: 4,
-            timeSignatureDenominator: 4,
-            duration: 2.0,
-            soundType: .classic,
-            accentEnabled: true,
-            quarterEnabled: false,
-            eighthEnabled: false,
-            sixteenthEnabled: false,
-            accentVolume: 0.5,
-            format: format
-        ))
-
-        let fullPeak = peakAmplitude(in: fullAccent, startFrame: 0, endFrame: 2_000)
-        let halfPeak = peakAmplitude(in: halfAccent, startFrame: 0, endFrame: 2_000)
-        #expect(fullPeak > 0.5)
-        #expect(halfPeak > 0.05)
-        #expect(halfPeak < fullPeak * 0.4)
-
-        // Check clamping across full buffer
         let maxFull = peakAmplitude(in: fullAccent, startFrame: 0, endFrame: Int(fullAccent.frameLength))
         #expect(maxFull <= 1.0001)
 

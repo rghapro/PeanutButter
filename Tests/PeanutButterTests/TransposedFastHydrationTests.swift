@@ -38,10 +38,17 @@ struct TransposedFastHydrationTests {
     }
 
     private func peakAmplitude(of buffer: AVAudioPCMBuffer) -> Float {
-        guard buffer.frameLength > 0, let ch0 = buffer.floatChannelData?[0] else { return 0 }
+        guard buffer.frameLength > 0 else { return 0 }
         var peak: Float = 0
-        for i in 0..<Int(buffer.frameLength) {
-            peak = max(peak, abs(ch0[i]))
+        if let ch0 = buffer.floatChannelData?[0] {
+            for i in 0..<Int(buffer.frameLength) {
+                peak = max(peak, abs(ch0[i]))
+            }
+        } else if let ch0 = buffer.int16ChannelData?[0] {
+            let scale = CompactPCMBuffer.peakScale(for: buffer) / 32767.0
+            for i in 0..<Int(buffer.frameLength) {
+                peak = max(peak, abs(Float(ch0[i])) * scale)
+            }
         }
         return peak
     }
