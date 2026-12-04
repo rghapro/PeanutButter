@@ -7,7 +7,7 @@
 ![Offline Ready](https://img.shields.io/badge/Stage%20Mode-100%25%20Offline%20Ready-10b981?style=for-the-badge)
 ![License GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-f59e0b?style=for-the-badge)
 
-PeanutButter is a native macOS multitrack playback app licensed under `GPL-3.0`. It includes multi-channel audio routing, 16 sub-mix buses, 8 MIDI automation buses, ProPresenter triggers, SMPTE LTC timecode, formant-preserving key and tempo shifting, a wireless browser remote, optional team cloud sync, and offline rehearsal mix bouncing.
+PeanutButter is a native macOS multitrack playback app licensed under `GPL-3.0`. It includes multi-channel audio routing, 16 sub-mix buses, 8 MIDI automation buses, ProPresenter triggers, SMPTE LTC timecode, formant-preserving key and tempo shifting, a wireless browser remote, live **Jelly Charts** sync, optional team cloud sync, and offline rehearsal mix bouncing.
 
 While PeanutButter was designed with churches and worship teams in mind, it works just as well for touring acts, cover bands, theater pits, and solo artists who want reliable backing tracks, clicks, spoken cues, and MIDI/timecode automation without DAW complexity or monthly fees. There are no account logins, per-seat cloud fees, or paid tiers.
 
@@ -44,16 +44,22 @@ Skip recording real-time reference tracks in an external DAW.
 
 ### Wireless Stage Remote (`PeanutButter Remote`)
 Turn on the built-in local Wi-Fi server (`_peanutbutter._tcp` via Bonjour, with an optional passcode lock) so MDs, worship leaders, or FOH can open a web controller in any phone, iPad, or laptop browser:
-- Play/Pause, Return to Zero, Fade Out, and Tap Tempo
+- Play/Pause, Return to Zero, Fade Out, **1x Loop**, and **∞ Loop**
 - Click sections to cue quantized amber jumps while playing
 - Switch setlist songs, toggle or link the Ambient Pad Player, and adjust mixer faders, mutes, and solos live
+
+### Jelly Charts Sync (iPad & Android)
+Sync live chord charts, sheet music, and section progress to band tablets running **[Jelly (iPadOS)](https://github.com/rghapro/Jelly)** or **[JellyAndroid (Android Tablets)](https://github.com/rghapro/JellyAndroid)**:
+- Edit charts right inside PeanutButter with the built-in **Song Chart Editor**, supporting **ChordPro** and **MusicXML** (`.musicxml` / `.mxl`) import, multiple instrument-role chart variants per song, custom section-to-chart line bindings, and per-song **Skip in Jelly Charts**.
+- Broadcast live section, bar-count (`Bar X/Y`), per-bar meter, key/transposition, and trimmed/split section-slice updates over the built-in Bonjour/WebSocket server (`Settings → Remote & Jelly`, with an optional separate **Charts Passcode**).
+- Keep your team's offline tablets up to date via **Jelly Cloud Mirror** (`Sync Charts to Jelly Folder`) or standalone `.jellyset` bundle exports.
 
 ### MultiTracks Playback Migration
 Use the built-in 4-step **Import from Playback...** wizard to read your local MultiTracks Playback database and migrate setlists, saved arrangements, section trims, keys, tempos, mixes, MIDI cues, ProPresenter triggers, and automation. The importer matches your unprotected `.wav` or `.m4a` stem folders on disk. Encrypted `.pmt` store stems are never decrypted or imported.
 
 ### Performance and Reliability
 - On-device Rubber Band R3 processing pre-renders key and BPM changes to a disk cache, and mastering-quality offline sample rate conversion (`44.1` through `192 kHz`) keeps mixed-rate stems, guides, pads, and exports phase-clean and beat-locked.
-- Your active setlist loads into RAM for zero-latency song switching, with automatic macOS memory-pressure safeguards on lower-RAM Macs.
+- Your active setlist loads into RAM for zero-latency song switching, with automatic **Compact Int16 RAM** storage on lower-RAM Macs (halving stem RAM footprint) and memory-pressure safeguards.
 - `CADisplayLink` metering and GPU-cached waveforms keep scrolling and live fader drags smooth.
 
 ---
@@ -117,6 +123,7 @@ swift build -c release
 - **Rubber Band Library (`Sources/CRubberBand`):** Used for pitch shifting and time stretching under GPLv2+ (`Sources/CRubberBand/vendor/COPYING`).
 - **LAME (`Sources/CLame`, [LAME-COPYING](ThirdPartyLicenses/LAME-COPYING)):** Embedded LGPL-2.0+ MP3 encoder for native zero-dependency 256 kbps MP3 export.
 - **LuxTTS CoreML & English G2P (`Sources/PeanutButter/Engine/VoiceClone`, [LuxTTS-LICENSE.md](ThirdPartyLicenses/LuxTTS-LICENSE.md)):** Optional on-device Apple Silicon voice cloning downloads the compiled CoreML model bundle on demand without bundling large weights inside the app.
+- **[JellyChartKit](https://github.com/rghapro/JellyChartKit):** MIT-licensed shared SwiftPM package powering ChordPro/MusicXML chart parsing, transposition, section mapping, and the Jelly Charts live sync protocol.
 
 ---
 

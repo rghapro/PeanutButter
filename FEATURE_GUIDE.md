@@ -28,6 +28,7 @@ A plain-English walkthrough of every feature in **[PeanutButter](https://github.
 18. [SMPTE LTC Timecode & 1 kHz Redundancy Pilot Tone](#18-smpte-ltc-timecode--1-khz-redundancy-pilot-tone)
 19. [Offline Bounce Engine (Reference & Practice Tracks)](#19-offline-bounce-engine-reference--practice-tracks)
 20. [PeanutButter Remote, MIDI/Keyboard Mapping, Hotkeys & Updates](#20-peanutbutter-remote-midikeyboard-mapping-hotkeys--updates)
+21. [Jelly Charts Sync, Multi-Chart / MusicXML Editor & Cloud Mirror](#21-jelly-charts-sync-multi-chart--musicxml-editor--cloud-mirror)
 
 ---
 
@@ -35,7 +36,7 @@ A plain-English walkthrough of every feature in **[PeanutButter](https://github.
 
 Everything in PeanutButter lives on one single-screen stage console:
 
-- The **Top Transport Bar** shows live **BPM / Time Signature** (updating dynamically in amber during mid-song tempo changes), elapsed `MM:SS` + Bar/Beat counter, a quick **PAD** button, center **Return to Zero / Play-Pause / Fade** controls, and top-right **Edit / Done**, **Setlists**, and **Settings (`≡`)** buttons.
+- The **Top Transport Bar** shows live **BPM / Time Signature** (updating dynamically in amber during mid-song tempo changes), elapsed `MM:SS` + Bar/Beat counter, a quick **PAD** button, center **Return to Zero / Play-Pause / Fade** controls, and top-right **Edit / Done**, **Setlists**, and **Quick Settings (`≡`)** buttons (opening **Settings...** / `Cmd + ,` for the 5-tab Settings sheet).
 - The **Setlist Carousel** is a horizontal row of song cards with artwork, title, active transposed `(Key)` badge, interactive transition connectors between songs, and `+ Add a Song` at the end.
 - The **Waveform & Cue Timeline** has a fixed center playhead with fast **tiled on-demand GPU waveforms** (supporting solo-mix preview), color-coded section headers, Time Signature and Tempo Change badges/ribbons, and a unified cue roadway for MIDI, Directional, Automation, and SMPTE cues.
 - The **Bottom Mixer & Right Action Bar** holds scrollable track faders (including expandable **Click** and **Guide** sub-channel trays), 16 Sub-Mix Buses, or the Pad Player, a pinned Master strip, and right-hand quick switches (when tracks/buses are soloed, **`CLEAR SOLOS`** appears at the top of the action bar alongside Mix View, Buses, Pad Player, Mute MIDI, 1x Loop, and ∞ Loop).
@@ -67,7 +68,7 @@ A red dot on the Setlists icon means there are unsaved local changes. A cyan dot
 Sync across laptops using iCloud Drive, Google Drive, Dropbox, or OneDrive without proprietary cloud subscriptions.
 
 ### How to Set It Up
-1. Open **Settings (`≡`) → Cloud Library Sync → Choose Cloud Folder...** and select a synced folder.
+1. Open **Settings (`Cmd + ,`) → Cloud & Updates → Choose Cloud Folder...** and select a synced folder.
 2. PeanutButter creates `Songs/`, `Setlists/`, `Stems/`, `Pads/`, `Clicks/`, and `Guides/` folders inside it.
 
 ### How It Works
@@ -99,7 +100,7 @@ Turn any folder of audio stems into a playable `.pbsong`:
 - Open **`+ Add a Song → Build Song From Stems`** and drag stems onto the builder window or choose files. You can also choose **Import Song From Folder...** (in `+ Add a Song`, the Song Library Browser `+` menu, Song Builder, or by dragging and dropping a folder onto the main window) to scan nested stems, default cover artwork to a valid image in the folder, and infer the song title, musical key, and tempo (`BPM`) from the folder name. Stems decode asynchronously with non-blocking progress feedback, resample at mastering quality (`44.1` through `192 kHz`) when needed, detect file BPM (`ClickTempoDetector`), assign track categories (`Drum`, `Bass`, `EG`, `AG`, `Keys`, `Vocals`, etc.) to matching buses, and build your song package.
 - Click **Confirm** (or press `Return` in the BPM field) inside **Build Song / Edit Song** to apply tempo and time signature changes immediately, update the beat grid, recalculate bar counts (while keeping existing stem section timestamps pinned to the audio stems), and regenerate Click and Guide without closing the dialog.
 - After saving a new song, PeanutButter opens **Edit → Song Sections** so you can label your chart right away.
-- Open **Settings (`≡`) → Auto-Label Song Sections (From Guide)** to transcribe spoken vocal cues in your guide stem (`Intro`, `Verse 1`, `Chorus`, `Bridge`, etc.) and place section markers on the following downbeats (filtering out dynamic cues like *"build"* or *"all in"*).
+- Open **Quick Settings (`≡`) → Auto-Label Song Sections (From Guide)** to transcribe spoken vocal cues in your guide stem (`Intro`, `Verse 1`, `Chorus`, `Bridge`, etc.) and place section markers on the following downbeats (filtering out dynamic cues like *"build"* or *"all in"*).
 - Open **Song Card `...` → Edit Song** anytime to update title, artist, album art, stems, routing, or tempo.
 
 ---
@@ -119,7 +120,7 @@ For open vamps, Scripture underscores, or bumpers between songs with no backing 
 
 - Single-click any section header (or scrub the timeline) while stopped to snap the playhead.
 - Double-click any section header while playing to queue it in amber. Playback stays locked to the grid, switches on the next measure/beat boundary, and updates the live spoken Guide cue ahead of the jump.
-- Enable **Settings (`≡`) → Song Section Pre-Roll** (`1`, `2`, `4`, `8`, or `Custom` measures) to automatically roll in before a jumped section so players hear the count-in.
+- Enable **Settings (`Cmd + ,`) → Playback → Song Section Pre-Roll** (`1`, `2`, `4`, `8`, or `Custom` measures) to automatically roll in before a jumped section so players hear the count-in.
 - Toggle **1x Loop** to repeat the current section once (amber loop indicator), or **∞ Loop** to hold it indefinitely until toggled off or another section is queued.
 - Click **Fade** (or press `F`) to fade music stems out over a configurable `1s–10s` duration (right-click the Fade button to adjust Fade Out and Fade In times) while keeping Click and Guide clean.
 
@@ -198,12 +199,12 @@ Program instant tempo jumps or smooth musical ritardandos and accelerandos (driv
 
 Click tracks are generated at sample accuracy (or swapped for an uploaded click stem):
 
-- Click the `>` arrow on the **Click** channel strip to expand dedicated **Accent**, **1/4**, **1/8**, and **1/16** faders, Solo (`S`) buttons, track-name Mute toggles, and V-synced VU meters. Subdivision toggles sync bidirectionally between the tray and Click Options.
+- Click the `>` arrow on the **Click** channel strip to expand dedicated **Accent**, **1/4**, **1/8**, and **1/16** faders, Solo (`S`) buttons, track-name Mute toggles, and display-synced VU meters. Subdivision toggles sync bidirectionally between the tray and Click Options, and new or imported songs automatically configure tempo- and meter-aware default subdivision levels.
 - Built-in Playback-style subdivisions automatically adapt to song meter (including mid-song meter changes):
   - **`3/4`:** Beat 1 plays Accent (when enabled) + `1/4`, Beats 2 & 3 play `1/8`, and `"&"` midpoints play `1/16`.
   - **`6/8`:** Beat 1 plays Accent + `1/4`, Beat 4 plays `1/4`, Beats `2, 3, 5, 6` play `1/8`, and `"&"` midpoints play `1/16`.
 - Choose from 7 built-in engines (*Classic (Synth)*, *Woodblock (Synth)*, *Beep / Synth*, *Sticks / Rimshot*, *Cowbell (Synth)*, *Shaker*, *Tambourine*), plus optional *Uploaded Click* stem support.
-- Open **Click Options** or **Settings (`≡`) → Upload / Manage Click Samples...** to import custom `.wav`/`.m4a`/`.aiff`/`.mp3`/`.flac` files per subdivision (automatically normalized for stage headroom).
+- Open **Click Options** or **Settings (`Cmd + ,`) → Click & Guide → Upload / Manage Click Samples...** to import custom `.wav`/`.m4a`/`.aiff`/`.mp3`/`.flac` files per subdivision (automatically normalized for stage headroom).
 
 ---
 
@@ -215,10 +216,10 @@ Guide cues are aligned by perceptual vowel onset with consonant-safe tails so nu
   - In **App Generated** guide mode: **Sections** (including count-ins), **Directions**, and **Fallback** faders.
   - In **Uploaded Guide** mode: **Guide** and **Fallback** faders.
 - **7 Bundled Human Voices + Siri/System Fallback:** Includes **Sam (Male)** (default), **Caleb (Male)**, **Claire (Female)**, **Daniel (Male)**, **Hannah (Female)**, **Marcus (Male)**, and **Maya (Female)**, plus macOS Siri/system voices if a phrase isn't pre-recorded.
-- **Local AI Voice Cloning (Apple Silicon):** Optional on-device CoreML LuxTTS model download (~348 MB) managed in Settings and Guide Options. Supports **Match Guide Voice** or selecting a specific pack to clone, **AI Voice Clone by Default** with per-song overrides (**Apply to All** / **Reset**), system backup voice fallback, and live **Test** auditioning.
+- **Local AI Voice Cloning (Apple Silicon):** Optional on-device CoreML LuxTTS model download (~348 MB) managed in **Settings (`Cmd + ,`) → Click & Guide** and Guide Options. Supports **Match Guide Voice** or selecting a specific pack to clone, **AI Voice Clone by Default** with per-song overrides (**Apply to All** / **Reset**), system backup voice fallback, and live **Test** auditioning.
 - **Announce Song (`Song Menu → Announce Song`):** Speaks the song title (automatically omitting standalone `(Live)` / `[Live]` tags) and current transposed key right before count-in (showing an `ANNOUNCING` badge on the timeline) or inside the outgoing song's end section on automatic transitions, with a **Preview** button right in the Song Menu.
-- **Upload Custom Guide Voice Packs & Cue Kind Labeling:** In **Settings (`≡`) → Upload / Manage Guide Samples...**, import a folder of recordings (auto-mapped across standard cues and labeled as **Section** or **Direction**) or record/upload one phrase at a time, and switch any custom sample between **Section** and **Direction** per cue so the Guide tray routes levels accurately.
-- **Toggle Numbers in Section Names:** Turn **Include Numbers in Guide** on/off globally in Settings or per section (`"Verse 2"` vs. `"Verse"`).
+- **Upload Custom Guide Voice Packs & Cue Kind Labeling:** In **Settings (`Cmd + ,`) → Click & Guide → Upload / Manage Guide Samples...**, import a folder of recordings (auto-mapped across standard cues and labeled as **Section** or **Direction**) or record/upload one phrase at a time, and switch any custom sample between **Section** and **Direction** per cue so the Guide tray routes levels accurately.
+- **Toggle Numbers in Section Names:** Turn **Include Numbers in Guide** on/off globally in **Settings (`Cmd + ,`) → Click & Guide** or per section (`"Verse 2"` vs. `"Verse"`).
 - **Custom Spoken Directional Cues (`Edit → Directional Cues`):** Click `+` at the playhead to drop preset cues (*Build, Breakdown, All In, Band Out, Drums In, Softly, Hits, Hold, A Cappella*, etc.) or type any custom phrase (`"Pastor Speaks"`, `"Modulate to G"`). Drag directional cues on the timeline to snap to beats, click to edit text, or nudge in `1/16`-note increments. Directional cues can also speak over an Uploaded Guide track (toggleable per song).
 
 ---
@@ -239,7 +240,7 @@ Keep ambient drones running between songs or beneath prayers:
 - Reorder stems by dragging strips, double-click faders or adjust Pan dials, and toggle Solo (`S`), Mute (`M`), and **Solo Safe** (so Click and Guide never mute when you solo an instrument).
 - **Solo-Aware Waveform Preview & `CLEAR SOLOS`:** Soloing one or more stems or buses immediately updates the timeline waveform to preview only the soloed mix (always excluding Click and Guide) while preserving the full-mix waveform cache so un-soloing snaps right back. Whenever any track or bus is soloed, a **`CLEAR SOLOS`** button appears at the top of the master action bar.
 - Switch the bottom view between **Faders** and **Buses** (`Click, Guide, Drums, Percussion, Loops, Bass, Piano, Keys, Electric Guitars, Acoustic Guitars, Strings, Horns, Pad, Vocals, FX, Aux`).
-- Open **Settings → Configure Buses, Routing, & MIDI...** to pick your CoreAudio interface, inspect detected hardware output channels, route each of the 16 buses to any Stereo Pair (`Out 1/2`, `Out 3/4`, etc.) or Mono output (`Out 1`, `Out 2`, etc.), and reassign any stem's bus. Preferred interface selections, bus routing, and SMPTE/Redundancy channel assignments persist reliably across app updates and CoreAudio UID changes via both UID and device-name matching.
+- Open **Quick Settings (`≡`) → Configure Buses, Routing, & MIDI...** (or **Settings (`Cmd + ,`) → Audio & Sync**) to pick your CoreAudio interface, inspect detected hardware output channels, route each of the 16 buses to any Stereo Pair (`Out 1/2`, `Out 3/4`, etc.) or Mono output (`Out 1`, `Out 2`, etc.), and reassign any stem's bus. Preferred interface selections, bus routing, and SMPTE/Redundancy channel assignments persist reliably across app updates and CoreAudio UID changes via both UID and device-name matching.
 
 ---
 
@@ -251,7 +252,7 @@ Automate lighting, lyric slides, patch changes, and external gear across **8 col
 - Click a section's cue menu to **Copy MIDI Cues**, then jump to another section (e.g., `Chorus 2`) and choose **Paste & Auto-Adjust Velocity** (increments Note velocities `N+1, N+2...` continuing from the previous cue on the same bus for ProPresenter slide triggers) or **Paste Original Velocities**.
 - Push updated MIDI cues and ProPresenter settings back to the master `.pbsong` (Local or Cloud) or pull updates from the library via **Song Menu**.
 - Configure **Playlist** (`F-1`, Note `17`) and **Playlist Item** (`F#-1`, Note `18`) in **Song Menu** to trigger ProPresenter slides when a song starts.
-- In **Configure Buses, Routing, & MIDI... → MIDI Buses**, output **24 PPQN MIDI Beat Clock** (Start / Clock / Stop) synchronized continuously with song tempo, mid-song meter/tempo changes, and post-song Continue Click.
+- In **Configure Buses, Routing, & MIDI... → MIDI Buses**, enable **MIDI Clock Out** and check your **Clock Target Devices** to output **24 PPQN MIDI Beat Clock** (`Start` `0xFA` / `Continue` `0xFB` / `Clock` `0xF8` / `Stop` `0xFC`) synchronized continuously with song tempo, mid-song meter/tempo changes, and post-song Continue Click.
 - Use **Mute MIDI** in the right sidebar to silence all outgoing MIDI cues.
 
 ---
@@ -268,8 +269,8 @@ Open **Edit → Automation** to record dynamic mix moves:
 
 ## 18. SMPTE LTC Timecode & 1 kHz Redundancy Pilot Tone
 
-- **SMPTE LTC Timecode:** Enable in **Settings (`≡`) → SMPTE**, select your frame rate and any free mono output channel, then drop, drag, or edit **SMPTE Cues** (`Edit → SMPTE`) with configurable hours/minutes/seconds offsets (`01h 00m`, `02h 00m`, etc.) and exact timeline/frame coordinates.
-- **1 kHz Redundancy Tone:** Enable **Settings (`≡`) → Redundancy** and pick a free mono output channel to broadcast a continuous `1 kHz` reference sine wave for automated A/B failover hardware switchers.
+- **SMPTE LTC Timecode:** Enable in **Settings (`Cmd + ,`) → Audio & Sync → SMPTE**, select your frame rate and any free mono output channel, then drop, drag, or edit **SMPTE Cues** (`Edit → SMPTE`) with configurable hours/minutes/seconds offsets (`01h 00m`, `02h 00m`, etc.) and exact timeline/frame coordinates.
+- **1 kHz Redundancy Tone:** Enable **Settings (`Cmd + ,`) → Audio & Sync → Redundancy** and pick a free mono output channel to broadcast a continuous `1 kHz` reference sine wave for automated A/B failover hardware switchers.
 
 ---
 
@@ -285,7 +286,7 @@ Render full mixes offline faster than real time:
 ## 20. PeanutButter Remote, MIDI/Keyboard Mapping, Hotkeys & Updates
 
 ### PeanutButter Remote (Browser Web Controller)
-1. Enable **Settings (`≡`) → PeanutButter Remote**.
+1. Enable **Settings (`Cmd + ,`) → Remote & Jelly → PeanutButter Remote**.
 2. Toggle **Require Password** if you want a passcode.
 3. Open the shown local URL (or Bonjour `_peanutbutter._tcp`) from any phone, tablet, or laptop on the same Wi-Fi to run Transport, **1x Loop**, **∞ Loop**, Quantized Section Jumps, Setlist Switching (showing active transposed keys and live mid-song BPM), Pad Player (`LINK` & Key Lock), and **Tracks / Buses** mixer strips with short names, pan controls, live VU meters, and stage-safe cap-only faders.
 4. Switch the Remote **Timeline Display** dropdown (saved per device) between **Waveform** (live color-banded canvas with tap-to-seek when stopped and tap-to-queue while playing), **Progress Bar**, or **None** for compact screens.
@@ -294,8 +295,8 @@ Render full mixes offline faster than real time:
 Click any highlighted control on screen (Transport buttons, Song cards `1–10`, Next/Prev Section, Pad toggle, Mute MIDI, Track/Bus Faders, Mutes, Solos), then press a keyboard key or send a MIDI Note/CC to bind it. Mapping a key or MIDI input already used elsewhere prompts you with **Keep Current** or **Reassign**. Use **Reset to Defaults** or **Delete All** anytime from the Keyboard Mapping panel.
 
 ### Software Updates & Builds
-- Open **Settings (`≡`) → Check for Updates...** (or let the automatic startup check notify you) to download, verify (`Developer ID` + notarization), and install new GitHub Releases in place. If launched from `Downloads`, PeanutButter also offers to move itself into `/Applications`.
-- Developer builds run with `./build.sh --dev` automatically stamp `-dev.N` build numbers (`1.3.0-dev.1`), while GitHub Releases ship as universal notarized `.dmg` and `.zip` packages.
+- Open **Settings (`Cmd + ,`) → Cloud & Updates → Check for Updates...** (or let the automatic startup check notify you) to download, verify (`Developer ID` + notarization), and install new GitHub Releases in place. If launched from `Downloads`, PeanutButter also offers to move itself into `/Applications`.
+- Developer builds run with `./build.sh --dev` automatically stamp `-dev.N` build numbers (`1.4.5-dev.1`), while GitHub Releases ship as universal notarized `.dmg` and `.zip` packages.
 
 ### Default Keyboard Shortcuts Reference
 
@@ -323,3 +324,15 @@ Click any highlighted control on screen (Transport buttons, Song cards `1–10`,
 | **`Cmd + E`** | Export Song Package (`.pbsong`)... |
 | **`Cmd + I`** | Import Song Package (`.pbsong`)... |
 | **`Shift + Cmd + E`** | Add / Remove Song Sections |
+| **`Cmd + ,`** | Open Settings Sheet |
+
+---
+
+## 21. Jelly Charts Sync, Multi-Chart / MusicXML Editor & Cloud Mirror
+
+Pair PeanutButter with **[Jelly (iPadOS)](https://github.com/rghapro/Jelly)** or **[JellyAndroid (Android Tablets)](https://github.com/rghapro/JellyAndroid)** (powered by **[JellyChartKit](https://github.com/rghapro/JellyChartKit)**) so musicians see live, transposition-aware charts on stage:
+
+- **Live Wireless Chart Sync (`Settings (Cmd + ,) → Remote & Jelly`):** Shares the built-in Bonjour (`_peanutbutter._tcp`) WebSocket server with an optional separate **Require Charts Passcode (Jelly)** lock and live connected client count.
+- **Real-Time Follow & Bar-Accurate Sync:** Broadcasts active song, transposed key, section index, exact `Bar X/Y` pill progress (`startBar` and `barCount`), and per-bar odd-meter updates (such as `2/4`, `5/4`, or `6/8` bars from the beat grid), as well as trimmed and split section slices (`1ST HALF`, `2ND HALF`, or custom line ranges).
+- **Song Chart Editor (`Song Card ... → Edit Chart`):** Author or paste **ChordPro** charts, or import **MusicXML** (`.musicxml` / `.mxl`) scores, create multiple **Chart Variants** per song tagged by instrument role (e.g., Piano, Acoustic, Electric, Vocals), configure **Section Bindings** with custom `Lines` ranges, or toggle **Skip in Jelly Charts** for bumpers and Click & Pad items.
+- **Jelly Cloud Mirror & `.jellyset` Export:** Click **Sync Charts to Jelly Folder** in **Settings (`Cmd + ,`) → Remote & Jelly** (or **Cloud & Updates**) to mirror your setlist and charts into a shared folder for offline tablets, or export standalone `.jellyset` packages directly.
