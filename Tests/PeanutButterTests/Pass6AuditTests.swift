@@ -249,6 +249,7 @@ struct Pass6AuditTests {
         #expect(abs(afterArrSnap.nextCueStartSeconds - 7200.0) < 1e-6)
 
         // 4. Inside Overlap transition window ([6.0s ..< 8.0s)), renderLTC immediately outputs Song B's 02:00:00:00 LTC on Out 4
+        engine.audioEngine.stop()
         engine.mixState.setPlayhead(seconds: 6.0, resumePlaying: true)
         let frameCount = 512
         let chCount = 4

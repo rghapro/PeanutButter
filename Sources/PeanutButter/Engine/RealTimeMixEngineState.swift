@@ -2333,6 +2333,7 @@ public final class RealTimeMixEngineState: @unchecked Sendable {
                             transitionAnnouncementDeadlineFrame = 0
                             transitionAnnouncementArmed = true
                             transitionAnnouncementGeneration &+= 1
+                            configGeneration &+= 1
                             didTransitionToNextSong = true
                         }
                     }

@@ -364,6 +364,7 @@ struct Pass5AuditTests {
         #expect(abs(engine.mixState.currentSMPTESnapshot().cueStartSeconds - 3600.0) < 1e-6)
 
         // 5. Sample-accurate mid-buffer Song 1 -> Song 2 promotion inside RealTimeMixEngineState.render
+        engine.audioEngine.stop()
         engine.currentSetlist.songs[0].transitionType = .autoLink
         engine.currentSong = engine.currentSetlist.songs[0]
         engine.syncMixState()
