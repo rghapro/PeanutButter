@@ -859,8 +859,8 @@ public final class RemoteControlServer: ObservableObject {
             let tcpOptions = NWProtocolTCP.Options()
             tcpOptions.noDelay = true
             tcpOptions.enableKeepalive = true
-            tcpOptions.keepaliveIdle = 5
-            tcpOptions.keepaliveInterval = 2
+            tcpOptions.keepaliveIdle = 15
+            tcpOptions.keepaliveInterval = 5
             tcpOptions.keepaliveCount = 3
             let params = NWParameters(tls: nil, tcp: tcpOptions)
             params.allowLocalEndpointReuse = true
@@ -2346,7 +2346,7 @@ public final class RemoteControlServer: ObservableObject {
     private func currentSetlistChartsSignature(for engine: MultitrackAudioEngine) -> String {
         let items = engine.currentSetlist.songs.map { song in
             let secSig = song.sections.map {
-                "\($0.id.uuidString):\($0.name):\(Int(($0.leadingTrimDuration * 100).rounded())):\(Int(($0.trailingTrimDuration * 100).rounded())):\(Int(($0.duration * 100).rounded())):\(Int(($0.sourceAudioStartTime * 100).rounded()))"
+                "\($0.id.uuidString):\($0.name):\(Int(($0.leadingTrimDuration * 100).rounded())):\(Int(($0.trailingTrimDuration * 100).rounded())):\(Int(($0.duration * 100).rounded())):\(Int(($0.sourceAudioStartTime * 100).rounded())):\($0.startMeasure):\($0.measureCount)"
             }.joined(separator: ",")
             let varSig = song.resolvedChartVariants.map {
                 "\($0.id.uuidString):\($0.isDefault):\($0.name):\($0.instrumentRole.rawValue):\($0.chart.revisionHash)"
@@ -2644,7 +2644,8 @@ private final class WebSocketClient: @unchecked Sendable {
                 self.parseFrames()
             }
             if isComplete || error != nil {
-                self.closeOnQueue()
+                let reason = error.map { "receive error: \($0.localizedDescription)" } ?? "receive EOF (isComplete)"
+                self.closeOnQueue(reason: reason)
                 return
             }
             self.receiveLoop()
@@ -2679,7 +2680,7 @@ private final class WebSocketClient: @unchecked Sendable {
             }
 
             guard length <= 1_048_576 else {
-                closeOnQueue()
+                closeOnQueue(reason: "frame > 1MB (\(length) bytes)")
                 return
             }
 
@@ -2697,7 +2698,7 @@ private final class WebSocketClient: @unchecked Sendable {
             buffer = Data(buffer.dropFirst(totalNeeded))
 
             if opcode == 0x8 {
-                closeOnQueue()
+                closeOnQueue(reason: "received close opcode (0x8)")
                 return
             } else if opcode == 0x9 {
                 sendFrameOnQueue(opcode: 0xA, payload: payload) // Pong
@@ -2732,21 +2733,23 @@ private final class WebSocketClient: @unchecked Sendable {
         }
         frame.append(payload)
         connection.send(content: frame, completion: .contentProcessed { [weak self] error in
-            if error != nil {
-                self?.closeOnQueue()
+            if let error = error {
+                self?.closeOnQueue(reason: "send error: \(error.localizedDescription)")
             }
         })
     }
 
-    func close() {
+    func close(reason: String = "explicit close()") {
         queue.async { [weak self] in
-            self?.closeOnQueue()
+            self?.closeOnQueue(reason: reason)
         }
     }
 
-    private func closeOnQueue() {
+    private func closeOnQueue(reason: String) {
         guard !isClosed else { return }
         isClosed = true
+        let roleName = (role == .charts) ? "charts" : "remote"
+        PeanutButterLog.remote.info("WebSocketClient closing (ip=\(self.ipAddress, privacy: .public), role=\(roleName, privacy: .public), device=\(self.deviceName, privacy: .public)): \(reason, privacy: .public)")
         connection.cancel()
         onClose?()
     }

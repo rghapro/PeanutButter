@@ -3072,14 +3072,14 @@ public final class MultitrackAudioEngine: ObservableObject {
         let liveBPM: Double
         
         let sourceSec = audioTime(forArrangementTime: seconds)
-        let (tsNum, tsDen) = currentSong.timeSignature(atSourceTime: sourceSec)
+        var (tsNum, tsDen) = currentSong.timeSignature(atSourceTime: sourceSec)
         let activeGrid = cachedEffectiveBeatGrid
         var matchedMarker: BeatGridMarker? = nil
+        var bestIdx = -1
         if !activeGrid.isEmpty {
             let target = seconds + 0.0005
             var low = 0
             var high = activeGrid.count - 1
-            var bestIdx = -1
             while low <= high {
                 let mid = (low + high) / 2
                 if activeGrid[mid].time <= target {
@@ -3099,6 +3099,27 @@ public final class MultitrackAudioEngine: ObservableObject {
             liveBPM = !currentSong.tempoEvents.isEmpty
                 ? currentSong.evaluateBPM(atSourceTime: sourceSec)
                 : (currentSong.activeMarker(at: sourceSec)?.instantaneousBPM ?? timelineMarker.instantaneousBPM)
+            if let markerNum = timelineMarker.timeSignatureNumerator, markerNum > 0 {
+                tsNum = markerNum
+                if let markerDen = timelineMarker.timeSignatureDenominator, markerDen > 0 {
+                    tsDen = markerDen
+                }
+            } else if currentSong.timeSignatureChanges.isEmpty, bestIdx >= 0 {
+                var maxBeatInBar = timelineMarker.beat
+                var i = bestIdx + 1
+                while i < activeGrid.count && activeGrid[i].bar == timelineMarker.bar {
+                    maxBeatInBar = max(maxBeatInBar, activeGrid[i].beat)
+                    i += 1
+                }
+                var j = bestIdx - 1
+                while j >= 0 && activeGrid[j].bar == timelineMarker.bar {
+                    maxBeatInBar = max(maxBeatInBar, activeGrid[j].beat)
+                    j -= 1
+                }
+                if maxBeatInBar > 0 {
+                    tsNum = maxBeatInBar
+                }
+            }
         } else if let timelineMarker = currentSong.activeMarker(at: seconds) {
             bar = timelineMarker.bar
             beat = timelineMarker.beat

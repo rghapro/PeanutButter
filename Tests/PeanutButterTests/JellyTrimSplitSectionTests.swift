@@ -138,4 +138,103 @@ struct JellyTrimSplitSectionTests {
         // First half stays unaffected
         #expect(manualResolved[0].chartSection?.lines.map(\.plainLyrics) == ["Line 1", "Line 2"])
     }
+
+    @Test
+    func arrangementRefsPopulateStartBarAndBarCount() {
+        // 120 BPM, 4/4 => 2.0s per bar
+        let intro = SongSection(name: "Intro", startTime: 0.0, duration: 4.0, startMeasure: 1, measureCount: 2)
+        let verse = SongSection(name: "Verse 1", startTime: 4.0, duration: 8.0, startMeasure: 3, measureCount: 4)
+        let beatGrid = [
+            BeatGridMarker(time: 0.0, bar: 1, beat: 1, instantaneousBPM: 120.0),
+            BeatGridMarker(time: 2.0, bar: 2, beat: 1, instantaneousBPM: 120.0),
+            BeatGridMarker(time: 4.0, bar: 3, beat: 1, instantaneousBPM: 120.0),
+            BeatGridMarker(time: 6.0, bar: 4, beat: 1, instantaneousBPM: 120.0),
+            BeatGridMarker(time: 8.0, bar: 5, beat: 1, instantaneousBPM: 120.0),
+            BeatGridMarker(time: 10.0, bar: 6, beat: 1, instantaneousBPM: 120.0)
+        ]
+
+        let song = Song(
+            title: "Bar Pill Test",
+            bpm: 120.0,
+            timeSignatureNumerator: 4,
+            timeSignatureDenominator: 4,
+            sections: [intro, verse],
+            beatGrid: beatGrid
+        )
+
+        let refs = song.jellyArrangementSectionRefs()
+        #expect(refs.count == 2)
+        #expect(refs[0].startBar == 1)
+        #expect(refs[0].barCount == 2)
+        #expect(refs[1].startBar == 3)
+        #expect(refs[1].barCount == 4)
+
+        // Fallback when beatGrid is empty
+        let fallbackSong = Song(
+            title: "Fallback Bar Pill Test",
+            bpm: 120.0,
+            timeSignatureNumerator: 4,
+            timeSignatureDenominator: 4,
+            sections: [intro, verse],
+            beatGrid: []
+        )
+        let fallbackRefs = fallbackSong.jellyArrangementSectionRefs()
+        #expect(fallbackRefs[0].startBar == 1)
+        #expect(fallbackRefs[0].barCount == 2)
+        #expect(fallbackRefs[1].startBar == 3)
+        #expect(fallbackRefs[1].barCount == 4)
+    }
+
+    @Test
+    @MainActor
+    func updateTransportPositionReflectsPerBarBeatGridTimeSignatures() {
+        let engine = MultitrackAudioEngine()
+        engine.cancelAllSessionBackgroundTasks()
+        defer { engine.cancelAllSessionBackgroundTasks() }
+
+        // Bar 1: 4/4 inferred from beat count (4 beats)
+        // Bar 2: 2/4 inferred from beat count (2 beats)
+        // Bar 3: explicit 6/8 on marker
+        let beatGrid = [
+            BeatGridMarker(time: 0.0, bar: 1, beat: 1, instantaneousBPM: 120.0),
+            BeatGridMarker(time: 0.5, bar: 1, beat: 2, instantaneousBPM: 120.0),
+            BeatGridMarker(time: 1.0, bar: 1, beat: 3, instantaneousBPM: 120.0),
+            BeatGridMarker(time: 1.5, bar: 1, beat: 4, instantaneousBPM: 120.0),
+            BeatGridMarker(time: 2.0, bar: 2, beat: 1, instantaneousBPM: 120.0),
+            BeatGridMarker(time: 2.5, bar: 2, beat: 2, instantaneousBPM: 120.0),
+            BeatGridMarker(time: 3.0, bar: 3, beat: 1, instantaneousBPM: 120.0, timeSignatureNumerator: 6, timeSignatureDenominator: 8),
+            BeatGridMarker(time: 3.25, bar: 3, beat: 2, instantaneousBPM: 120.0, timeSignatureNumerator: 6, timeSignatureDenominator: 8)
+        ]
+
+        let song = Song(
+            title: "Odd Meter Grid Test",
+            bpm: 120.0,
+            timeSignatureNumerator: 4,
+            timeSignatureDenominator: 4,
+            sections: [SongSection(name: "Intro", startTime: 0.0, duration: 4.0, startMeasure: 1, measureCount: 3)],
+            beatGrid: beatGrid
+        )
+        engine.currentSetlist = Setlist(name: "Meter Set", songs: [song])
+        engine.currentSongIndex = 0
+        engine.currentSong = song
+        engine.rebuildPrecomputedBeatGrid()
+
+        engine.updateTransportPosition(to: 0.6)
+        #expect(engine.transportPosition.bar == 1)
+        #expect(engine.transportPosition.beat == 2)
+        #expect(engine.transportPosition.currentTimeSignatureNumerator == 4)
+        #expect(engine.transportPosition.currentTimeSignatureDenominator == 4)
+
+        engine.updateTransportPosition(to: 2.1)
+        #expect(engine.transportPosition.bar == 2)
+        #expect(engine.transportPosition.beat == 1)
+        #expect(engine.transportPosition.currentTimeSignatureNumerator == 2)
+        #expect(engine.transportPosition.currentTimeSignatureDenominator == 4)
+
+        engine.updateTransportPosition(to: 3.05)
+        #expect(engine.transportPosition.bar == 3)
+        #expect(engine.transportPosition.beat == 1)
+        #expect(engine.transportPosition.currentTimeSignatureNumerator == 6)
+        #expect(engine.transportPosition.currentTimeSignatureDenominator == 8)
+    }
 }

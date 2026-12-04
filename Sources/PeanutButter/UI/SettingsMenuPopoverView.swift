@@ -1,7 +1,7 @@
 import SwiftUI
 import AppKit
 
-/// Compact Quick Actions popover for per-song actions and opening the full Settings sheet.
+/// Compact Quick Settings popover for per-song actions and opening the full Settings sheet.
 public struct SettingsMenuPopoverView: View {
     @ObservedObject var engine: MultitrackAudioEngine
     @ObservedObject private var updateManager = AppUpdateManager.shared
@@ -36,7 +36,7 @@ public struct SettingsMenuPopoverView: View {
         VStack(alignment: .leading, spacing: 0) {
             // Header
             HStack {
-                Text("QUICK ACTIONS")
+                Text("QUICK SETTINGS")
                     .font(.system(size: 11, weight: .black))
                     .foregroundColor(Color(white: 0.60))
                 Spacer()

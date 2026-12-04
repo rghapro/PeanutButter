@@ -2240,6 +2240,16 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
                 }
             }
 
+            let startBar = activeMarker(at: sec.startTime)?.bar ?? sec.startMeasure
+            let barCount = Song.measureCount(
+                inSourceGrid: beatGrid,
+                audioStart: sec.startTime,
+                duration: sec.duration,
+                fallbackBPM: bpm,
+                timeSignatureNumerator: timeSignatureNumerator,
+                timeSignatureDenominator: timeSignatureDenominator
+            )
+
             return ArrangementSectionRef(
                 id: sec.id,
                 name: sec.name,
@@ -2248,7 +2258,9 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
                 startTime: sec.startTime,
                 endTime: sec.endTime,
                 trimStartFraction: trimStart,
-                trimEndFraction: trimEnd
+                trimEndFraction: trimEnd,
+                startBar: startBar,
+                barCount: barCount
             )
         }
     }
