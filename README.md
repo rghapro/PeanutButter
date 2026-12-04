@@ -50,9 +50,9 @@ Turn on the built-in local Wi-Fi server (`_peanutbutter._tcp` via Bonjour, with 
 
 ### Jelly Charts Sync (iPad & Android)
 Sync live chord charts, sheet music, and section progress to band tablets running **[Jelly (iPadOS)](https://github.com/rghapro/Jelly)** or **[JellyAndroid (Android Tablets)](https://github.com/rghapro/JellyAndroid)**:
-- Edit charts right inside PeanutButter with the built-in **Song Chart Editor**, supporting **ChordPro** and **MusicXML** (`.musicxml` / `.mxl`) import, multiple instrument-role chart variants per song, custom section-to-chart line bindings, and per-song **Skip in Jelly Charts**.
-- Broadcast live section, bar-count (`Bar X/Y`), per-bar meter, key/transposition, and trimmed/split section-slice updates over the built-in Bonjour/WebSocket server (`Settings → Remote & Jelly`, with an optional separate **Charts Passcode**).
-- Keep your team's offline tablets up to date via **Jelly Cloud Mirror** (`Sync Charts to Jelly Folder`) or standalone `.jellyset` bundle exports.
+- Edit charts right inside PeanutButter via **`Chord Chart (Jelly)...`**, supporting **ChordPro** and **MusicXML** (`.musicxml` / `.mxl`) import, multiple instrument-role chart variants per song, custom section-to-chart line bindings, **`Export .jellychart...`**, and per-song **Skip in Jelly Charts**.
+- Broadcast live section, bar-count (`Bar X/Y`), per-bar meter, key/transposition, and trimmed/split section-slice updates over the built-in Bonjour/WebSocket server (`Settings → Remote & Jelly`, with an optional separate **Require Charts Passcode (Jelly)**).
+- Keep your team's offline tablets up to date via **Jelly Cloud Mirror** (`Settings → Cloud & Updates → Sync Charts to Jelly Folder`), which mirrors `.jellyset` and `.jellychart` files to your connected cloud folder.
 
 ### MultiTracks Playback Migration
 Use the built-in 4-step **Import from Playback...** wizard to read your local MultiTracks Playback database and migrate setlists, saved arrangements, section trims, keys, tempos, mixes, MIDI cues, ProPresenter triggers, and automation. The importer matches your unprotected `.wav` or `.m4a` stem folders on disk. Encrypted `.pmt` store stems are never decrypted or imported.

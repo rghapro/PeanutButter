@@ -136,7 +136,7 @@ Click the transition icon between any two setlist cards (or on the last card) to
 - **Continue Click (Toggle):** For manual-stop transitions (**Cue Next Song**, **Stay In Song**, **Cue First Song**, or the final song), keeps a sample-accurate 1-bar looping Click and **24 PPQN MIDI Beat Clock** running on `Out 3/4` after the song finishes, matching either the outgoing song's ending BPM/meter (`Stay In Song` / final song) or the newly cued song's BPM/meter (`Cue Next Song` / `Cue First Song`), with live flashing Click meters and mute/solo control.
 - **AutoLink:** Starts the next song automatically the instant the current song ends, cleanly restoring any outgoing Fade End volumes and resetting previous-song VU meters to zero on handover.
 - **Overlap & Crossfade:** Starts the next song over the outgoing tail (`End` / `Outro`). On the downbeat where an Overlap begins, PeanutButter mutes the outgoing song's Click and Guide tracks while letting music stems ring out so two clicks or guide voices never collide.
-- **Cue Next Song Section (Toggle):** Available on automatic transitions (**AutoLink**, **Overlap**, and **Crossfade**) so the Guide speaks and counts into the next song's opening section across seamless song medleys (including overlaying cues onto an Uploaded Guide track).
+- **Cue Next Section (Toggle):** Available on automatic transitions (**AutoLink**, **Overlap**, and **Crossfade**) so the Guide speaks and counts into the next song's opening section across seamless song medleys (including overlaying cues onto an Uploaded Guide track).
 - **Transition Song Announcements:** When **Announce Song** is enabled on the incoming song, PeanutButter speaks the incoming song title and key inside the outgoing song's end section before **AutoLink**, **Overlap**, or **Crossfade** begins.
 
 ---
@@ -229,7 +229,7 @@ Guide cues are aligned by perceptual vowel onset with consonant-safe tails so nu
 Keep ambient drones running between songs or beneath prayers:
 
 - **Full-Screen Pad Grid (`PAD PLAYER`):** Displays all 12 chromatic keys (`Db, Eb, Gb, Ab, Bb, B` / `C, D, E, F, G, A`), dedicated **Pad VU meter**, Solo (`S`), and click-title **Mute** toggle.
-- **LINK ON:** Locks pad key and pack automatically to the active song (starts on playback if **Start Pad Player With Song** is enabled, and crossfades across key changes and transitions).
+- **LINK ON:** Locks pad key and pack automatically to the active song (starts on playback if **Settings (`Cmd + ,`) → Playback → Start Pad Player With Song** or per-song **Song Menu → Start Pad With Song** is enabled, and crossfades across key changes and transitions).
 - **LINK OFF (Pad Key Lock):** Detaches the pad from the setlist so you can tap any key manually and lock that key across playback, scrubbing, song switches, or stopping — synced cleanly with PeanutButter Remote. Tapping `LINK` back on crossfades into the active song's key.
 - **Bundled & Custom Pads:** Ships with royalty-free **Simple** and **Soft** pads across all 12 keys, plus **Custom Fade Times** (`1s–10s`, defaulting to `2.5s` in / `3.0s` out), right-click delete, and 12-key folder upload with automatic RMS loudness normalization.
 
@@ -240,7 +240,7 @@ Keep ambient drones running between songs or beneath prayers:
 - Reorder stems by dragging strips, double-click faders or adjust Pan dials, and toggle Solo (`S`), Mute (`M`), and **Solo Safe** (so Click and Guide never mute when you solo an instrument).
 - **Solo-Aware Waveform Preview & `CLEAR SOLOS`:** Soloing one or more stems or buses immediately updates the timeline waveform to preview only the soloed mix (always excluding Click and Guide) while preserving the full-mix waveform cache so un-soloing snaps right back. Whenever any track or bus is soloed, a **`CLEAR SOLOS`** button appears at the top of the master action bar.
 - Switch the bottom view between **Faders** and **Buses** (`Click, Guide, Drums, Percussion, Loops, Bass, Piano, Keys, Electric Guitars, Acoustic Guitars, Strings, Horns, Pad, Vocals, FX, Aux`).
-- Open **Quick Settings (`≡`) → Configure Buses, Routing, & MIDI...** (or **Settings (`Cmd + ,`) → Audio & Sync**) to pick your CoreAudio interface, inspect detected hardware output channels, route each of the 16 buses to any Stereo Pair (`Out 1/2`, `Out 3/4`, etc.) or Mono output (`Out 1`, `Out 2`, etc.), and reassign any stem's bus. Preferred interface selections, bus routing, and SMPTE/Redundancy channel assignments persist reliably across app updates and CoreAudio UID changes via both UID and device-name matching.
+- Open **Quick Settings (`≡`) → Configure Buses, Routing, & MIDI...** (or **Settings (`Cmd + ,`) → Audio & Sync → Buses, Routing, & MIDI → Open...**) to pick your CoreAudio interface, inspect detected hardware output channels, route each of the 16 buses to any Stereo Pair (`Out 1/2`, `Out 3/4`, etc.) or Mono output (`Out 1`, `Out 2`, etc.), and reassign any stem's bus. Preferred interface selections, bus routing, and SMPTE/Redundancy channel assignments persist reliably across app updates and CoreAudio UID changes via both UID and device-name matching.
 
 ---
 
@@ -269,8 +269,8 @@ Open **Edit → Automation** to record dynamic mix moves:
 
 ## 18. SMPTE LTC Timecode & 1 kHz Redundancy Pilot Tone
 
-- **SMPTE LTC Timecode:** Enable in **Settings (`Cmd + ,`) → Audio & Sync → SMPTE**, select your frame rate and any free mono output channel, then drop, drag, or edit **SMPTE Cues** (`Edit → SMPTE`) with configurable hours/minutes/seconds offsets (`01h 00m`, `02h 00m`, etc.) and exact timeline/frame coordinates.
-- **1 kHz Redundancy Tone:** Enable **Settings (`Cmd + ,`) → Audio & Sync → Redundancy** and pick a free mono output channel to broadcast a continuous `1 kHz` reference sine wave for automated A/B failover hardware switchers.
+- **SMPTE LTC Timecode:** Enable in **Settings (`Cmd + ,`) → Audio & Sync → SMPTE Timecode Output**, select your frame rate and any free mono output channel, then drop, drag, or edit **SMPTE Cues** (`Edit → SMPTE`) with configurable hours/minutes/seconds offsets (`01h 00m`, `02h 00m`, etc.) and exact timeline/frame coordinates.
+- **1 kHz Redundancy Tone:** Enable **Settings (`Cmd + ,`) → Audio & Sync → Redundancy (1kHz Pilot Tone)** and pick a free mono output channel to broadcast a continuous `1 kHz` reference sine wave for automated A/B failover hardware switchers.
 
 ---
 
@@ -287,7 +287,7 @@ Render full mixes offline faster than real time:
 
 ### PeanutButter Remote (Browser Web Controller)
 1. Enable **Settings (`Cmd + ,`) → Remote & Jelly → PeanutButter Remote**.
-2. Toggle **Require Password** if you want a passcode.
+2. Toggle **Require Remote Password** if you want a passcode.
 3. Open the shown local URL (or Bonjour `_peanutbutter._tcp`) from any phone, tablet, or laptop on the same Wi-Fi to run Transport, **1x Loop**, **∞ Loop**, Quantized Section Jumps, Setlist Switching (showing active transposed keys and live mid-song BPM), Pad Player (`LINK` & Key Lock), and **Tracks / Buses** mixer strips with short names, pan controls, live VU meters, and stage-safe cap-only faders.
 4. Switch the Remote **Timeline Display** dropdown (saved per device) between **Waveform** (live color-banded canvas with tap-to-seek when stopped and tap-to-queue while playing), **Progress Bar**, or **None** for compact screens.
 
@@ -295,7 +295,7 @@ Render full mixes offline faster than real time:
 Click any highlighted control on screen (Transport buttons, Song cards `1–10`, Next/Prev Section, Pad toggle, Mute MIDI, Track/Bus Faders, Mutes, Solos), then press a keyboard key or send a MIDI Note/CC to bind it. Mapping a key or MIDI input already used elsewhere prompts you with **Keep Current** or **Reassign**. Use **Reset to Defaults** or **Delete All** anytime from the Keyboard Mapping panel.
 
 ### Software Updates & Builds
-- Open **Settings (`Cmd + ,`) → Cloud & Updates → Check for Updates...** (or let the automatic startup check notify you) to download, verify (`Developer ID` + notarization), and install new GitHub Releases in place. If launched from `Downloads`, PeanutButter also offers to move itself into `/Applications`.
+- Open **Quick Settings (`≡`) → Check for Updates...** or **Settings (`Cmd + ,`) → Cloud & Updates → Check for Updates...** (or let the automatic startup check notify you) to download, verify (`Developer ID` + notarization), and install new GitHub Releases in place. If launched from `Downloads`, PeanutButter also offers to move itself into `/Applications`.
 - Developer builds run with `./build.sh --dev` automatically stamp `-dev.N` build numbers (`1.4.5-dev.1`), while GitHub Releases ship as universal notarized `.dmg` and `.zip` packages.
 
 ### Default Keyboard Shortcuts Reference
@@ -334,5 +334,5 @@ Pair PeanutButter with **[Jelly (iPadOS)](https://github.com/rghapro/Jelly)** or
 
 - **Live Wireless Chart Sync (`Settings (Cmd + ,) → Remote & Jelly`):** Shares the built-in Bonjour (`_peanutbutter._tcp`) WebSocket server with an optional separate **Require Charts Passcode (Jelly)** lock and live connected client count.
 - **Real-Time Follow & Bar-Accurate Sync:** Broadcasts active song, transposed key, section index, exact `Bar X/Y` pill progress (`startBar` and `barCount`), and per-bar odd-meter updates (such as `2/4`, `5/4`, or `6/8` bars from the beat grid), as well as trimmed and split section slices (`1ST HALF`, `2ND HALF`, or custom line ranges).
-- **Song Chart Editor (`Song Card ... → Edit Chart`):** Author or paste **ChordPro** charts, or import **MusicXML** (`.musicxml` / `.mxl`) scores, create multiple **Chart Variants** per song tagged by instrument role (e.g., Piano, Acoustic, Electric, Vocals), configure **Section Bindings** with custom `Lines` ranges, or toggle **Skip in Jelly Charts** for bumpers and Click & Pad items.
-- **Jelly Cloud Mirror & `.jellyset` Export:** Click **Sync Charts to Jelly Folder** in **Settings (`Cmd + ,`) → Remote & Jelly** (or **Cloud & Updates**) to mirror your setlist and charts into a shared folder for offline tablets, or export standalone `.jellyset` packages directly.
+- **Song Chart Editor (`Song Card ... → Chord Chart (Jelly)...`):** Author or paste **ChordPro** charts, or import **MusicXML** (`.musicxml` / `.mxl`) scores, create multiple **Chart Variants** per song tagged by instrument role (e.g., Piano, Acoustic, Electric, Vocals), configure **Section Bindings** with custom `Lines` ranges, export a standalone chart via **`Export .jellychart...`**, or toggle **Skip in Jelly Charts** in the Song Menu for bumpers and Click & Pad items.
+- **Jelly Cloud Mirror & `.jellyset` Sync:** Click **Sync Charts to Jelly Folder** in **Settings (`Cmd + ,`) → Cloud & Updates** to automatically mirror your setlist (`.jellyset`) and chart (`.jellychart` / `.pdf`) files into your connected cloud folder for offline tablets.
