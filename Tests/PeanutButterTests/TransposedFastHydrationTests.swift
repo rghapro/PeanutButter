@@ -288,4 +288,90 @@ struct TransposedFastHydrationTests {
             #expect(FileManager.default.fileExists(atPath: savedStemFile.path) == true)
         }
     }
+
+    @Test
+    func decodeSongEntryAudioBoundedConcurrencyDoesNotDropTracksAfterGeneratedOrCachedTracks() async throws {
+        let pfm = PlaybackFileManager.shared
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("pb_bounded_decode_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        let stemIds = (0..<4).map { _ in UUID() }
+        var cleanupURLs: [URL] = [tempDir]
+        defer {
+            for url in cleanupURLs {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+
+        let buf = try makeTestBuffer(amplitude: 0.4, frameCount: 4_800, sampleRate: 48_000.0)
+        for sid in stemIds {
+            let cachedURL = pfm.cachedStemURL(for: sid)
+            cleanupURLs.append(cachedURL)
+            try FileManager.default.createDirectory(at: cachedURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try pfm.writeCompressedStem(buf, to: cachedURL)
+        }
+
+        let clickMeta = TrackFileMetadata(
+            id: UUID(),
+            name: "Click",
+            role: .click,
+            relativeAudioPath: "",
+            routing: .clickOut,
+            assignedBusName: "Click",
+            includeInWaveform: false
+        )
+        let guideMeta = TrackFileMetadata(
+            id: UUID(),
+            name: "Guide",
+            role: .guide,
+            relativeAudioPath: "",
+            routing: .guideOut,
+            assignedBusName: "Guide",
+            includeInWaveform: false
+        )
+        let stemMetas = stemIds.enumerated().map { idx, sid in
+            TrackFileMetadata(
+                id: sid,
+                name: "Stem \(idx + 1)",
+                role: .stem,
+                relativeAudioPath: "cloudstems/test/\(sid.uuidString).m4a",
+                duration: 0.1
+            )
+        }
+
+        let songMeta = SongPackageMetadata(
+            id: UUID(),
+            title: "Bounded Decode Regression",
+            artist: "Test",
+            bpm: 120.0,
+            tracks: [clickMeta, guideMeta] + stemMetas
+        )
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: 48_000.0, channels: 2)!
+
+        // 1. keepPCMInMemory: true with workerCount = 2 (previously both workers exited on clickMeta & guideMeta)
+        let resInMem = pfm.decodeSongEntryAudio(
+            songEntry: songMeta,
+            songIndex: 0,
+            rootFolder: tempDir,
+            canonicalFormat: fmt,
+            keepPCMInMemory: true,
+            maxTrackConcurrency: 2
+        )
+        #expect(resInMem.tracks.count == 6)
+        for sid in stemIds {
+            let pair = try #require(resInMem.tracks.first(where: { $0.0.id == sid }))
+            #expect(pair.1.frameLength > 100)
+        }
+
+        // 2. keepPCMInMemory: false with workerCount = 2 (previously exited on cacheReady return)
+        let resMetadataOnly = pfm.decodeSongEntryAudio(
+            songEntry: songMeta,
+            songIndex: 0,
+            rootFolder: tempDir,
+            canonicalFormat: fmt,
+            keepPCMInMemory: false,
+            maxTrackConcurrency: 2
+        )
+        #expect(resMetadataOnly.tracks.count == 6)
+    }
 }

@@ -3589,34 +3589,24 @@ public final class PlaybackFileManager: @unchecked Sendable {
             let workerCount = max(1, min(trackCount, maxTrackConcurrency ?? defaultConcurrency))
             let nextIndexLock = NSLock()
             var nextIndex = 0
-            DispatchQueue.concurrentPerform(iterations: workerCount) { _ in
-                while true {
-                    if isCancelled?() == true { return }
-                    nextIndexLock.lock()
-                    let idx = nextIndex
-                    if idx >= trackCount {
-                        nextIndexLock.unlock()
-                        return
-                    }
-                    nextIndex += 1
-                    nextIndexLock.unlock()
 
-                    defer {
-                        if let progressHandler = progressHandler {
-                            progressLock.lock()
-                            completedTracks += 1
-                            let done = completedTracks
-                            progressLock.unlock()
-                            if packReportedProgress {
-                                let scaled = 800 + (done * 200) / trackCount
-                                progressHandler(scaled, 1000)
-                            } else {
-                                progressHandler(done, trackCount)
-                            }
+            func processTrack(at idx: Int) {
+                defer {
+                    if let progressHandler = progressHandler {
+                        progressLock.lock()
+                        completedTracks += 1
+                        let done = completedTracks
+                        progressLock.unlock()
+                        if packReportedProgress {
+                            let scaled = 800 + (done * 200) / trackCount
+                            progressHandler(scaled, 1000)
+                        } else {
+                            progressHandler(done, trackCount)
                         }
                     }
-                    if isCancelled?() == true { return }
-                    let tm = songEntry.tracks[idx]
+                }
+                if isCancelled?() == true { return }
+                let tm = songEntry.tracks[idx]
                 let cachedURL = self.cachedStemURL(for: tm.id)
                 
                 // Case 1: Generated Click / Guide track with no audio file on disk
@@ -3865,6 +3855,20 @@ public final class PlaybackFileManager: @unchecked Sendable {
                     bufferToReturn = finalBuffer
                 }
                 decodedBox[idx] = DecodedTrackItem(track: stemTrack, buffer: bufferToReturn, persistentURL: persistentURL, transposedBuffer: transposedBuffer)
+            }
+
+            DispatchQueue.concurrentPerform(iterations: workerCount) { _ in
+                while true {
+                    if isCancelled?() == true { return }
+                    nextIndexLock.lock()
+                    let idx = nextIndex
+                    if idx >= trackCount {
+                        nextIndexLock.unlock()
+                        return
+                    }
+                    nextIndex += 1
+                    nextIndexLock.unlock()
+                    processTrack(at: idx)
                 }
             }
         }
