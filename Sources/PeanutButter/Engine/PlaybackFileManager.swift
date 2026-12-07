@@ -190,6 +190,53 @@ public struct SongPackageMetadata: Codable, Sendable {
     public var padPresetId: String? = nil
     public var padIntroOutroOnly: Bool = false
     public var artworkData: Data? = nil
+    public var compositeWaveformPreviewData: Data? = nil
+
+    public static func encodeCompositePreview(_ peaks: [Float]) -> Data? {
+        guard !peaks.isEmpty else { return nil }
+        let targetCount = min(4000, peaks.count)
+        var bytes = [UInt8](repeating: 0, count: targetCount)
+        let denom = max(1, targetCount - 1)
+        for i in 0..<targetCount {
+            let srcIdx = (peaks.count == targetCount) ? i : (i * (peaks.count - 1)) / denom
+            let v = max(0.0, min(1.0, peaks[srcIdx]))
+            bytes[i] = UInt8((v * 255.0).rounded())
+        }
+        return Data(bytes)
+    }
+
+    public static func encodeCompositePreview(from tracks: [StemTrack], peaksByTrackId: [UUID: [Float]]) -> Data? {
+        let arrays: [[Float]] = tracks.compactMap { track in
+            guard track.includeInWaveform && !track.isMuted else { return nil }
+            let p = peaksByTrackId[track.id] ?? track.waveformPeaks
+            return p.isEmpty ? nil : p
+        }
+        guard !arrays.isEmpty else { return nil }
+        let targetCount = 4000
+        var sum = [Float](repeating: 0.0, count: targetCount)
+        for arr in arrays {
+            let n = arr.count
+            let denom = max(1, targetCount - 1)
+            for i in 0..<targetCount {
+                let idx = (n == targetCount) ? i : (i * (n - 1)) / denom
+                sum[i] += max(0.0, arr[idx])
+            }
+        }
+        let maxPeak = sum.max() ?? 0.0
+        guard maxPeak > 0.0001 else { return nil }
+        let scale: Float = maxPeak > 1.0 ? (1.0 / maxPeak) : 1.0
+        var bytes = [UInt8](repeating: 0, count: targetCount)
+        for i in 0..<targetCount {
+            let v = max(0.0, min(1.0, sum[i] * scale))
+            bytes[i] = UInt8((v * 255.0).rounded())
+        }
+        return Data(bytes)
+    }
+
+    public static func decodeCompositePreview(_ data: Data?) -> [Float] {
+        guard let data, !data.isEmpty else { return [] }
+        return data.map { Float($0) / 255.0 }
+    }
     
     // Click & Guide settings
     public var clickSource: ClickSource? = nil
@@ -222,6 +269,7 @@ public struct SongPackageMetadata: Codable, Sendable {
     public var chartPdfData: Data? = nil
     public var chartVariants: [SongChartVariantMetadata]? = nil
     public var skipInJellyCharts: Bool? = nil
+    public var playbackContentKey: String? = nil
     
     public init(
         version: Int = 3,
@@ -265,6 +313,7 @@ public struct SongPackageMetadata: Codable, Sendable {
         padPresetId: String? = nil,
         padIntroOutroOnly: Bool = false,
         artworkData: Data? = nil,
+        compositeWaveformPreviewData: Data? = nil,
         clickSource: ClickSource? = nil,
         guideSource: GuideSource? = nil,
         guideVoice: GuideVoice? = nil,
@@ -294,7 +343,8 @@ public struct SongPackageMetadata: Codable, Sendable {
         chart: SongChart? = nil,
         chartPdfData: Data? = nil,
         chartVariants: [SongChartVariantMetadata]? = nil,
-        skipInJellyCharts: Bool? = nil
+        skipInJellyCharts: Bool? = nil,
+        playbackContentKey: String? = nil
     ) {
         self.version = version
         self.id = id
@@ -337,6 +387,7 @@ public struct SongPackageMetadata: Codable, Sendable {
         self.padPresetId = padPresetId
         self.padIntroOutroOnly = padIntroOutroOnly
         self.artworkData = artworkData
+        self.compositeWaveformPreviewData = compositeWaveformPreviewData
         self.clickSource = clickSource
         self.guideSource = guideSource
         self.guideVoice = guideVoice
@@ -367,6 +418,7 @@ public struct SongPackageMetadata: Codable, Sendable {
         self.chartPdfData = chartPdfData
         self.chartVariants = chartVariants
         self.skipInJellyCharts = skipInJellyCharts
+        self.playbackContentKey = playbackContentKey
     }
     
     enum CodingKeys: String, CodingKey {
@@ -374,11 +426,11 @@ public struct SongPackageMetadata: Codable, Sendable {
         case musicalKey, transposeSemitones, preserveVocalFormants, sections, defaultSections, savedArrangements, activeArrangementId, tracks
         case beatGrid, timeSignatureChanges, tempoEvents, keyChanges, midiCues, directionalCues, automationPoints, smpteCue
         case defaultMidiCues, defaultDirectionalCues, defaultAutomationPoints, defaultSmpteCue
-        case proPresenterPlaylist, proPresenterPlaylistItem, transitionType, continuePad, continueClick, cueNextSongSection, announceSongEnabled, endFadeOutEnabled, fadeEndSectionEnabled, startPadWithSong, padPresetId, padIntroOutroOnly, artworkData
+        case proPresenterPlaylist, proPresenterPlaylistItem, transitionType, continuePad, continueClick, cueNextSongSection, announceSongEnabled, endFadeOutEnabled, fadeEndSectionEnabled, startPadWithSong, padPresetId, padIntroOutroOnly, artworkData, compositeWaveformPreviewData
         case clickSource, guideSource, guideVoice, guideFallbackVoice, clickSound, usesDefaultClickSound, usesDefaultGuideVoice, usesDefaultGuideFallback
         case clickAccentEnabled, clickQuarterEnabled, clickEighthEnabled, clickSixteenthEnabled
         case clickAccentVolume, clickQuarterVolume, clickEighthVolume, clickSixteenthVolume
-        case guideCountInEnabled, speakDirectionalCuesOnUploadedGuide, guideSectionsVolume, guideSectionsEnabled, guideDirectionsVolume, guideDirectionsEnabled, guideFallbackVolume, guideFallbackEnabled, autoInfiniteLoop, excludesClickAndGuide, chart, chartPdfData, chartVariants, skipInJellyCharts
+        case guideCountInEnabled, speakDirectionalCuesOnUploadedGuide, guideSectionsVolume, guideSectionsEnabled, guideDirectionsVolume, guideDirectionsEnabled, guideFallbackVolume, guideFallbackEnabled, autoInfiniteLoop, excludesClickAndGuide, chart, chartPdfData, chartVariants, skipInJellyCharts, playbackContentKey
     }
     
     public init(from decoder: Decoder) throws {
@@ -426,6 +478,7 @@ public struct SongPackageMetadata: Codable, Sendable {
         self.padPresetId = try container.decodeIfPresent(String.self, forKey: .padPresetId)
         self.padIntroOutroOnly = try container.decodeIfPresent(Bool.self, forKey: .padIntroOutroOnly) ?? false
         self.artworkData = try container.decodeIfPresent(Data.self, forKey: .artworkData)
+        self.compositeWaveformPreviewData = try container.decodeIfPresent(Data.self, forKey: .compositeWaveformPreviewData)
         self.clickSource = try container.decodeIfPresent(ClickSource.self, forKey: .clickSource)
         self.guideSource = try container.decodeIfPresent(GuideSource.self, forKey: .guideSource)
         self.guideVoice = try container.decodeIfPresent(GuideVoice.self, forKey: .guideVoice)
@@ -456,6 +509,7 @@ public struct SongPackageMetadata: Codable, Sendable {
         self.chartPdfData = try container.decodeIfPresent(Data.self, forKey: .chartPdfData)
         self.chartVariants = try container.decodeIfPresent([SongChartVariantMetadata].self, forKey: .chartVariants)
         self.skipInJellyCharts = try container.decodeIfPresent(Bool.self, forKey: .skipInJellyCharts)
+        self.playbackContentKey = try container.decodeIfPresent(String.self, forKey: .playbackContentKey)
     }
 }
 
@@ -967,7 +1021,12 @@ public final class PlaybackFileManager: @unchecked Sendable {
         }
     }
 
-    public func loadPeaksSidecarMap(from directoryURL: URL, triggerDownload: Bool = false) -> [UUID: [Float]] {
+    public func loadPeaksSidecarMap(
+        from directoryURL: URL,
+        triggerDownload: Bool = false,
+        timeout: TimeInterval = 10.0,
+        isCancelled: (() -> Bool)? = nil
+    ) -> [UUID: [Float]] {
         let fm = FileManager.default
         let peaksURL = directoryURL.appendingPathComponent("peaks.bin")
         let placeholderURL = directoryURL.appendingPathComponent(".peaks.bin.icloud")
@@ -976,7 +1035,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
         }
         if !LibraryBrowserManager.checkIsDownloaded(at: peaksURL) {
             if triggerDownload {
-                LibraryBrowserManager.ensureCloudItemDownloaded(at: peaksURL, timeout: 10.0)
+                LibraryBrowserManager.ensureCloudItemDownloaded(at: peaksURL, timeout: timeout, isCancelled: isCancelled)
             } else {
                 LibraryBrowserManager.triggerCloudDownload(at: peaksURL)
                 return [:]
@@ -1688,7 +1747,12 @@ public final class PlaybackFileManager: @unchecked Sendable {
         return songEntry.tracks.allSatisfy { $0.relativeAudioPath.isEmpty || hasValidCachedStem(for: $0.id) }
     }
 
-    private func resolvePackageStemURL(relativePath: String, rootFolder: URL, triggerDownload: Bool = false) -> URL? {
+    private func resolvePackageStemURL(
+        relativePath: String,
+        rootFolder: URL,
+        triggerDownload: Bool = false,
+        skipCloudExistenceCheck: Bool = false
+    ) -> URL? {
         guard !relativePath.isEmpty else { return nil }
         let fm = FileManager.default
         if relativePath.hasPrefix("cloudstems/") {
@@ -1709,8 +1773,11 @@ public final class PlaybackFileManager: @unchecked Sendable {
             }
             guard !candidates.isEmpty else { return nil }
 
-            // Fast non-blocking path for Stage 1 metadata loading on @MainActor
+            // Fast non-blocking path for Stage 1 metadata loading (avoids 200+ FileProvider stat() IPC calls)
             if !triggerDownload {
+                if skipCloudExistenceCheck {
+                    return candidates.first
+                }
                 return candidates.first(where: { fm.fileExists(atPath: $0.path) }) ?? candidates.first
             }
 
@@ -2880,7 +2947,12 @@ public final class PlaybackFileManager: @unchecked Sendable {
             cursor += count
             writePeaksSidecarIfNeeded(songPeaksByTrackId, to: songSubDirs[songIndex].appendingPathComponent("peaks.bin"))
             try writeChartVariantSidecars(for: songData.song, into: songSubDirs[songIndex])
-            let songMeta = makeSongPackageMetadata(song: songData.song, tracks: trackEntries, embedArtworkInJSON: false)
+            let songMeta = makeSongPackageMetadata(
+                song: songData.song,
+                tracks: trackEntries,
+                embedArtworkInJSON: false,
+                compositeWaveformPreviewData: SongPackageMetadata.encodeCompositePreview(from: songData.tracks, peaksByTrackId: songPeaksByTrackId)
+            )
             songPackageEntries.append(songMeta)
             if cloudStemsDir != nil {
                 let stemSongId = songData.song.sourceSongId ?? songData.song.id
@@ -3074,6 +3146,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
         public let cleanupFolder: URL?
         public let lastSavedRevisionId: UUID?
         public let lastSavedByDeviceId: String?
+        public let previewWaveformsBySongId: [UUID: [Float]]
     }
     
     /// Stage 1: Reads `session.json` and artwork in a few milliseconds without decoding audio stems,
@@ -3087,8 +3160,12 @@ public final class PlaybackFileManager: @unchecked Sendable {
         var isDir: ObjCBool = false
         var exists = fileManager.fileExists(atPath: sourceURL.path, isDirectory: &isDir)
         if !exists {
-            LibraryBrowserManager.ensureCloudItemDownloaded(at: sourceURL, timeout: 15.0)
-            exists = fileManager.fileExists(atPath: sourceURL.path, isDirectory: &isDir)
+            LibraryBrowserManager.triggerCloudDownload(at: sourceURL)
+            let deadline = Date().addingTimeInterval(15.0)
+            while Date() < deadline && !exists {
+                Thread.sleep(forTimeInterval: 0.1)
+                exists = fileManager.fileExists(atPath: sourceURL.path, isDirectory: &isDir)
+            }
         }
         let isDirectorySource = exists && isDir.boolValue
         
@@ -3098,10 +3175,6 @@ public final class PlaybackFileManager: @unchecked Sendable {
         if isDirectorySource {
             rootFolder = sourceURL
             cleanupFolder = nil
-            let jsonURL = sourceURL.appendingPathComponent("session.json")
-            if !LibraryBrowserManager.checkIsDownloaded(at: jsonURL) {
-                LibraryBrowserManager.ensureCloudItemDownloaded(at: jsonURL, timeout: 15.0)
-            }
         } else {
             if !LibraryBrowserManager.checkIsDownloaded(at: sourceURL) {
                 LibraryBrowserManager.ensureCloudItemDownloaded(at: sourceURL, timeout: 30.0)
@@ -3114,14 +3187,28 @@ public final class PlaybackFileManager: @unchecked Sendable {
         }
         
         let sessionJSONURL = rootFolder.appendingPathComponent("session.json")
-        guard fileManager.fileExists(atPath: sessionJSONURL.path) else {
-            if let cleanup = cleanupFolder {
-                try? fileManager.removeItem(at: cleanup)
+        let data: Data
+        if isDirectorySource {
+            if let coordData = LibraryBrowserManager.coordinateReadSmallCloudFile(at: sessionJSONURL, timeout: 15.0) {
+                data = coordData
+            } else {
+                if !LibraryBrowserManager.checkIsDownloaded(at: sessionJSONURL) {
+                    LibraryBrowserManager.ensureCloudItemDownloaded(at: sessionJSONURL, timeout: 15.0)
+                }
+                guard fileManager.fileExists(atPath: sessionJSONURL.path) else {
+                    throw NSError(domain: "PlaybackFileManager", code: -3, userInfo: [NSLocalizedDescriptionKey: "Invalid session file: missing session.json"])
+                }
+                data = try Data(contentsOf: sessionJSONURL)
             }
-            throw NSError(domain: "PlaybackFileManager", code: -3, userInfo: [NSLocalizedDescriptionKey: "Invalid session file: missing session.json"])
+        } else {
+            guard fileManager.fileExists(atPath: sessionJSONURL.path) else {
+                if let cleanup = cleanupFolder {
+                    try? fileManager.removeItem(at: cleanup)
+                }
+                throw NSError(domain: "PlaybackFileManager", code: -3, userInfo: [NSLocalizedDescriptionKey: "Invalid session file: missing session.json"])
+            }
+            data = try Data(contentsOf: sessionJSONURL)
         }
-        
-        let data = try Data(contentsOf: sessionJSONURL)
         let sessionMeta = try JSONDecoder().decode(SessionPackageMetadata.self, from: data)
         
         let fallbackFormat = canonicalFormat ?? AVAudioFormat(standardFormatWithSampleRate: 44100.0, channels: 2)!
@@ -3130,6 +3217,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
         
         var restoredSongs: [Song] = []
         var songsPlaceholderData: [(song: Song, tracks: [(StemTrack, AVAudioPCMBuffer)])] = []
+        var previewWaveformsBySongId: [UUID: [Float]] = [:]
         var anyMissingFromStemCache = false
         
         for (songIndex, songEntry) in sessionMeta.songEntries.enumerated() {
@@ -3145,7 +3233,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
                     }
                 }
             }
-            let songSidecarPeaks = loadPeaksSidecarMap(from: songDir, triggerDownload: true)
+            let songSidecarPeaks = loadPeaksSidecarMap(from: songDir, triggerDownload: false)
             
             let fallbackSongDur = songEntry.sections.map { $0.endTime }.max() ?? 240.0
             var placeholderTracks: [(StemTrack, AVAudioPCMBuffer)] = []
@@ -3168,7 +3256,12 @@ public final class PlaybackFileManager: @unchecked Sendable {
                     if !isDirectorySource && !tm.relativeAudioPath.hasPrefix("cloudstems/") {
                         anyMissingFromStemCache = true
                     }
-                    resolvedURL = self.resolvePackageStemURL(relativePath: tm.relativeAudioPath, rootFolder: rootFolder, triggerDownload: false)
+                    resolvedURL = self.resolvePackageStemURL(
+                        relativePath: tm.relativeAudioPath,
+                        rootFolder: rootFolder,
+                        triggerDownload: false,
+                        skipCloudExistenceCheck: true
+                    )
                 }
                 
                 if cat == .click && resolvedURL != nil {
@@ -3283,7 +3376,8 @@ public final class PlaybackFileManager: @unchecked Sendable {
                 chart: songEntry.chart,
                 chartPdfData: songEntry.chartPdfData,
                 chartVariants: readChartVariantSidecars(meta: songEntry, from: songDir),
-                skipInJellyCharts: songEntry.skipInJellyCharts ?? false
+                skipInJellyCharts: songEntry.skipInJellyCharts ?? false,
+                playbackContentKey: songEntry.playbackContentKey
             )
             song.timeSignatureChanges = songEntry.timeSignatureChanges
             song.tempoEvents = songEntry.tempoEvents
@@ -3291,6 +3385,10 @@ public final class PlaybackFileManager: @unchecked Sendable {
             
             restoredSongs.append(song)
             songsPlaceholderData.append((song: song, tracks: placeholderTracks))
+            let previewPeaks = SongPackageMetadata.decodeCompositePreview(songEntry.compositeWaveformPreviewData)
+            if !previewPeaks.isEmpty {
+                previewWaveformsBySongId[song.id] = previewPeaks
+            }
         }
         
         let setlist = Setlist(
@@ -3314,7 +3412,8 @@ public final class PlaybackFileManager: @unchecked Sendable {
             metadataRootFolder: rootFolder,
             cleanupFolder: cleanupFolder,
             lastSavedRevisionId: sessionMeta.lastSavedRevisionId,
-            lastSavedByDeviceId: sessionMeta.lastSavedByDeviceId
+            lastSavedByDeviceId: sessionMeta.lastSavedByDeviceId,
+            previewWaveformsBySongId: previewWaveformsBySongId
         )
     }
 
@@ -3458,7 +3557,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
         progressHandler: ((Int, Int) -> Void)? = nil
     ) -> (tracks: [(StemTrack, AVAudioPCMBuffer)], transposedBuffers: [UUID: AVAudioPCMBuffer]) {
         let songDir = Self.resolveSessionSongDirectory(rootFolder: rootFolder, songId: songEntry.id, fallbackIndex: songIndex)
-        let preloadedPeaks = loadPeaksSidecarMap(from: songDir, triggerDownload: false)
+        let preloadedPeaks = loadPeaksSidecarMap(from: songDir, triggerDownload: true, timeout: 6.0, isCancelled: isCancelled)
         let (_, loadedTracks, loadedTransposed) = decodeSongEntry(
             songEntry: songEntry,
             rootFolder: rootFolder,
@@ -3713,7 +3812,13 @@ public final class PlaybackFileManager: @unchecked Sendable {
                             includeInWaveform: tm.includeInWaveform
                         )
                         stemTrack.duration = (tm.duration ?? 0.0) > 0 ? (tm.duration ?? fallbackSongDur) : fallbackSongDur
-                        stemTrack.waveformPeaks = preloadedPeaksByTrackId[tm.id] ?? TrackFileMetadata.decodePeaks(tm.waveformPeaksData)
+                        var resolvedPeaks = preloadedPeaksByTrackId[tm.id] ?? TrackFileMetadata.decodePeaks(tm.waveformPeaksData)
+                        if resolvedPeaks.isEmpty && tm.includeInWaveform,
+                           let rawBuf = try? self.readPCMBuffer(from: cachedURL),
+                           rawBuf.frameLength > 100 {
+                            resolvedPeaks = Self.extractPeaks(from: rawBuf, samplesCount: 4000)
+                        }
+                        stemTrack.waveformPeaks = resolvedPeaks
                         decodedBox[idx] = DecodedTrackItem(track: stemTrack, buffer: tinyBuf, persistentURL: cachedURL, transposedBuffer: nil)
                         return
                     }
@@ -4025,14 +4130,16 @@ public final class PlaybackFileManager: @unchecked Sendable {
             chart: songEntry.chart,
             chartPdfData: songEntry.chartPdfData,
             chartVariants: chartVariantsOverride,
-            skipInJellyCharts: songEntry.skipInJellyCharts ?? false
+            skipInJellyCharts: songEntry.skipInJellyCharts ?? false,
+            playbackContentKey: songEntry.playbackContentKey
         )
     }
     
     private func makeSongPackageMetadata(
         song: Song,
         tracks: [TrackFileMetadata],
-        embedArtworkInJSON: Bool
+        embedArtworkInJSON: Bool,
+        compositeWaveformPreviewData: Data? = nil
     ) -> SongPackageMetadata {
         SongPackageMetadata(
             version: 3,
@@ -4076,6 +4183,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
             padPresetId: song.padPresetId,
             padIntroOutroOnly: song.padIntroOutroOnly,
             artworkData: embedArtworkInJSON ? song.artworkData : nil,
+            compositeWaveformPreviewData: compositeWaveformPreviewData,
             clickSource: song.clickSource,
             guideSource: song.guideSource,
             guideVoice: song.guideVoice,
@@ -4120,7 +4228,8 @@ public final class PlaybackFileManager: @unchecked Sendable {
                     hasMusicXml: variant.musicXmlData != nil && chartCopy.sourceFormat == .musicXml
                 )
             },
-            skipInJellyCharts: song.skipInJellyCharts ? true : nil
+            skipInJellyCharts: song.skipInJellyCharts ? true : nil,
+            playbackContentKey: song.playbackContentKey
         )
     }
 

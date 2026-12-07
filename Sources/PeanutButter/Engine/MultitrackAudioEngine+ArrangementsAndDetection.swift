@@ -125,6 +125,20 @@ extension MultitrackAudioEngine {
         return clamped
     }
 
+    /// Inverse of `displayTimeForSongPosition`: maps a `displaySections` timestamp back to the nearest valid
+    /// `currentSong.sections` playback timestamp (clamping offsets inside a section's leading/trailing trim).
+    public func songTimeForDisplayPosition(_ displayTime: TimeInterval) -> TimeInterval {
+        guard isEditingArrangement, !currentSong.sections.isEmpty else { return max(0.0, displayTime) }
+        let clamped = max(0.0, displayTime)
+        if let dispSec = displaySections.first(where: { clamped >= $0.startTime && clamped <= $0.endTime }) ?? displaySections.last,
+           let sec = currentSong.sections.first(where: { $0.id == dispSec.id }) {
+            let untrimmedOffset = clamped - dispSec.startTime
+            let trimmedOffset = max(0.0, min(sec.duration, untrimmedOffset - sec.leadingTrimDuration))
+            return sec.startTime + trimmedOffset
+        }
+        return clamped
+    }
+
     /// Maps a source audio timestamp (such as a time signature change, key change, or tempo event `audioTime`)
     /// into the currently visible timeline coordinates (`displaySections` when `isEditingArrangement` is true,
     /// otherwise `currentSong.sections`).

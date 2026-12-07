@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import Accelerate
 import CRubberBand
 
 /// Offline High-Speed Audio Pitch Renderer powered by Rubber Band R3 ("Finer" multi-resolution engine).
@@ -98,28 +99,95 @@ public enum AudioPitchRenderer {
             )
         }
         outputBuffer.frameLength = AVAudioFrameCount(outputFrameCount)
-        
-        var inputPtrs = [UnsafePointer<Float>?](repeating: nil, count: channels)
-        var outputPtrs = [UnsafeMutablePointer<Float>?](repeating: nil, count: channels)
         for ch in 0..<channels {
-            inputPtrs[ch] = UnsafePointer(srcChannelData[ch])
-            outputPtrs[ch] = dstChannelData[ch]
+            memset(dstChannelData[ch], 0, outputFrameCount * MemoryLayout<Float>.size)
+        }
+
+        // Lossless silence trimming (-100 dB threshold + 0.25s lead / 0.50s trail safety padding)
+        let silenceThreshold: Float = 1e-5
+        let blockSize = 512
+        let blockCount = (frameCount + blockSize - 1) / blockSize
+
+        func blockExceedsThreshold(_ blockIdx: Int) -> Bool {
+            let start = blockIdx * blockSize
+            let count = min(blockSize, frameCount - start)
+            guard count > 0 else { return false }
+            for ch in 0..<channels {
+                var peak: Float = 0.0
+                vDSP_maxmgv(srcChannelData[ch].advanced(by: start), 1, &peak, vDSP_Length(count))
+                if peak > silenceThreshold {
+                    return true
+                }
+            }
+            return false
+        }
+
+        var firstActiveBlock: Int? = nil
+        for b in 0..<blockCount {
+            if blockExceedsThreshold(b) {
+                firstActiveBlock = b
+                break
+            }
+        }
+        guard let firstB = firstActiveBlock else {
+            return outputBuffer
+        }
+
+        var lastActiveBlock = firstB
+        for b in stride(from: blockCount - 1, through: firstB, by: -1) {
+            if blockExceedsThreshold(b) {
+                lastActiveBlock = b
+                break
+            }
+        }
+
+        let leadPad = Int(0.25 * format.sampleRate)
+        let trailPad = Int(0.50 * format.sampleRate)
+        let activeStart = max(0, firstB * blockSize - leadPad)
+        let activeEnd = min(frameCount, (lastActiveBlock + 1) * blockSize + trailPad)
+        let activeInFrames = max(1, activeEnd - activeStart)
+
+        let outStart = min(outputFrameCount - 1, max(0, Int((Double(activeStart) / safeTempoScale).rounded())))
+        let outEnd = min(outputFrameCount, max(outStart + 1, Int((Double(activeEnd) / safeTempoScale).rounded())))
+        let activeOutFrames = outEnd - outStart
+
+        // Mono stem fast path: when L == R, process 1 channel in Rubber Band R3 and mirror to R
+        let isMono = (channels == 2) && memcmp(
+            srcChannelData[0].advanced(by: activeStart),
+            srcChannelData[1].advanced(by: activeStart),
+            activeInFrames * MemoryLayout<Float>.size
+        ) == 0
+        let processChannels = isMono ? 1 : channels
+
+        var inputPtrs = [UnsafePointer<Float>?](repeating: nil, count: processChannels)
+        var outputPtrs = [UnsafeMutablePointer<Float>?](repeating: nil, count: processChannels)
+        for ch in 0..<processChannels {
+            inputPtrs[ch] = UnsafePointer(srcChannelData[ch].advanced(by: activeStart))
+            outputPtrs[ch] = dstChannelData[ch].advanced(by: outStart)
         }
         
         let success = inputPtrs.withUnsafeBufferPointer { inBuf in
             outputPtrs.withUnsafeMutableBufferPointer { outBuf in
                 return rubberband_r3_process_exact(
                     inBuf.baseAddress,
-                    frameCount,
+                    activeInFrames,
                     outBuf.baseAddress,
-                    outputFrameCount,
-                    Int32(channels),
+                    activeOutFrames,
+                    Int32(processChannels),
                     format.sampleRate,
                     semitones,
                     formantSemitones,
                     compensateFormants
                 )
             }
+        }
+
+        if success && isMono {
+            memcpy(
+                dstChannelData[1].advanced(by: outStart),
+                dstChannelData[0].advanced(by: outStart),
+                activeOutFrames * MemoryLayout<Float>.size
+            )
         }
         
         guard success else {

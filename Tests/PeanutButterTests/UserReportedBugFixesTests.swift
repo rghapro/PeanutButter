@@ -146,6 +146,10 @@ struct UserReportedBugFixesTests {
         }
 
         let engine = MultitrackAudioEngine()
+        engine.cancelAllSessionBackgroundTasks()
+        engine.clearAllTracks()
+        engine.currentSetlist = Setlist(name: "", songs: [])
+        engine.currentSongIndex = 0
         defer { engine.cancelAllSessionBackgroundTasks() }
 
         let s1 = SongSection(name: "Intro", startTime: 0.0, duration: 16.0, startMeasure: 1, measureCount: 8)
@@ -242,6 +246,10 @@ struct UserReportedBugFixesTests {
         }
 
         let engine = MultitrackAudioEngine()
+        engine.cancelAllSessionBackgroundTasks()
+        engine.clearAllTracks()
+        engine.currentSetlist = Setlist(name: "", songs: [])
+        engine.currentSongIndex = 0
         defer { engine.cancelAllSessionBackgroundTasks() }
 
         // Build a 10.0s stem (< 240s) whose tail (7.5s..10.0s) has strong peaks and first 7.5s is quieter.
@@ -295,6 +303,10 @@ struct UserReportedBugFixesTests {
         }
 
         let engineAsync = MultitrackAudioEngine()
+        engineAsync.cancelAllSessionBackgroundTasks()
+        engineAsync.clearAllTracks()
+        engineAsync.currentSetlist = Setlist(name: "", songs: [])
+        engineAsync.currentSongIndex = 0
         defer { engineAsync.cancelAllSessionBackgroundTasks() }
         var progressCalls = 0
         await engineAsync.addTracksConcurrentlyAsync(from: [wavURL]) { _, total in
@@ -326,6 +338,10 @@ struct UserReportedBugFixesTests {
         }
 
         let engine = MultitrackAudioEngine()
+        engine.cancelAllSessionBackgroundTasks()
+        engine.clearAllTracks()
+        engine.currentSetlist = Setlist(name: "", songs: [])
+        engine.currentSongIndex = 0
         defer { engine.cancelAllSessionBackgroundTasks() }
 
         let staleGrid = [
@@ -401,6 +417,10 @@ struct UserReportedBugFixesTests {
         }
 
         let engine = MultitrackAudioEngine()
+        engine.cancelAllSessionBackgroundTasks()
+        engine.clearAllTracks()
+        engine.currentSetlist = Setlist(name: "", songs: [])
+        engine.currentSongIndex = 0
         defer { engine.cancelAllSessionBackgroundTasks() }
 
         let song1 = Song(

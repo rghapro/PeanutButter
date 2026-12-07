@@ -54,6 +54,9 @@ public struct PlaybackImportWizardView: View {
     @State private var importResult: PlaybackImportResult? = nil
     @State private var importError: String? = nil
     @State private var alsoSaveSongsToLibrary: Bool = false
+    @State private var saveToCloudLibrary: Bool = LibraryBrowserManager.shared.isCloudConnected
+    @State private var libraryCandidates: [LibrarySongCandidate] = []
+    @State private var preMatchedLibraryCount: Int = 0
     
     private let bgDark = Color(red: 0.11, green: 0.12, blue: 0.13)
     private let cardBg = Color(red: 0.16, green: 0.17, blue: 0.19)
@@ -216,6 +219,22 @@ public struct PlaybackImportWizardView: View {
                 .pickerStyle(.segmented)
                 .onChange(of: scope) { newScope in
                     syncSelectionForScope(newScope)
+                }
+
+                if LibraryBrowserManager.shared.isCloudConnected {
+                    HStack(spacing: 8) {
+                        Text("Save to:")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(Color(white: 0.72))
+                        Picker("Save Destination", selection: $saveToCloudLibrary) {
+                            Text("Local").tag(false)
+                            Text("Cloud").tag(true)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(width: 170)
+                        Spacer()
+                    }
                 }
                 
                 if scope == .songsToLibrary {
@@ -448,6 +467,13 @@ public struct PlaybackImportWizardView: View {
                     .font(.system(size: 11.5))
                     .foregroundColor(.green.opacity(0.9))
             }
+
+            if preMatchedLibraryCount > 0 {
+                let nonClickCount = uniqueSongs.filter { !$0.isClickAndPad }.count
+                Text("\(preMatchedLibraryCount) of \(nonClickCount) songs matched existing songs in your Song Library and will reuse their stems.")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(Color(red: 0.45, green: 0.85, blue: 1.0))
+            }
             
             Spacer()
         }
@@ -469,10 +495,16 @@ public struct PlaybackImportWizardView: View {
                 Spacer()
             } else {
                 HStack {
-                    let matchedSongs = songMatches.filter { $0.matchedFolderURL != nil || $0.song.needsAudioCount == 0 }.count
+                    let matchedSongs = songMatches.filter { $0.isAudioSatisfied }.count
+                    let ambiguousCount = songMatches.filter { $0.libraryMatchConfidence == .ambiguous && $0.matchedLibrarySong == nil }.count
                     Text("\(matchedSongs) of \(songMatches.count) unique songs have audio matched")
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundColor(.white)
+                    if ambiguousCount > 0 {
+                        Text("• \(ambiguousCount) need version review")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(.orange)
+                    }
                     Spacer()
                     Text("Click a song to inspect individual tracks")
                         .font(.system(size: 11))
@@ -554,7 +586,29 @@ public struct PlaybackImportWizardView: View {
                         .background(Color.green.opacity(0.15))
                         .cornerRadius(4)
                 } else {
-                    if needsCount == 0 && song.embeddedM4ACount > 0 {
+                    if let lib = match.matchedLibrarySong {
+                        VStack(alignment: .trailing, spacing: 2) {
+                            HStack(spacing: 4) {
+                                Image(systemName: lib.source == .cloud ? "icloud.fill" : "internaldrive")
+                                    .font(.system(size: 10))
+                                Text("\(lib.source.rawValue) Library")
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            .foregroundColor(lib.source == .cloud ? Color(red: 0.30, green: 0.88, blue: 0.98) : .green)
+                            Text(lib.displaySubtitle)
+                                .font(.system(size: 10))
+                                .foregroundColor(Color(white: 0.6))
+                                .lineLimit(1)
+                        }
+                    } else if match.libraryMatchConfidence == .ambiguous {
+                        Text("Multiple Matches — Pick Version")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundColor(.orange)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.orange.opacity(0.16))
+                            .cornerRadius(4)
+                    } else if needsCount == 0 && song.embeddedM4ACount > 0 {
                         Text("\(song.embeddedM4ACount) .m4a ready")
                             .font(.system(size: 11, weight: .medium))
                             .foregroundColor(.green)
@@ -576,6 +630,39 @@ public struct PlaybackImportWizardView: View {
                         Text("No audio folder matched")
                             .font(.system(size: 11, weight: .medium))
                             .foregroundColor(.orange)
+                    }
+
+                    if !libraryCandidates.isEmpty {
+                        Menu(match.matchedLibrarySong != nil ? "Change Library..." : "Library...") {
+                            if !match.libraryCandidates.isEmpty {
+                                Section("Suggested Matches") {
+                                    ForEach(match.libraryCandidates) { cand in
+                                        Button("\(cand.title) (\(cand.displaySubtitle))") {
+                                            songMatches[index].matchedLibrarySong = cand
+                                            songMatches[index].libraryMatchConfidence = .high
+                                            songMatches[index].matchedFolderURL = nil
+                                        }
+                                    }
+                                }
+                            }
+                            Menu("All Library Songs") {
+                                ForEach(libraryCandidates) { cand in
+                                    Button("\(cand.title) (\(cand.displaySubtitle))") {
+                                        songMatches[index].matchedLibrarySong = cand
+                                        songMatches[index].libraryMatchConfidence = .high
+                                        songMatches[index].matchedFolderURL = nil
+                                    }
+                                }
+                            }
+                            if match.matchedLibrarySong != nil {
+                                Divider()
+                                Button("None (Use Audio Folder)") {
+                                    songMatches[index].matchedLibrarySong = nil
+                                    songMatches[index].libraryMatchConfidence = match.libraryCandidates.isEmpty ? .none : .ambiguous
+                                }
+                            }
+                        }
+                        .controlSize(.small)
                     }
                     
                     Button("Pick Folder...") {
@@ -750,14 +837,16 @@ public struct PlaybackImportWizardView: View {
                 }
                 
             case .audioFolder:
-                let songsNeedingStems = uniqueSongs.filter { !$0.isClickAndPad && $0.needsAudioCount > 0 }.count
-                if !uniqueSongs.isEmpty && songsNeedingStems == 0 && selectedAudioRootURL == nil {
+                let nonClickSongs = uniqueSongs.filter { !$0.isClickAndPad }
+                let songsNeedingStems = nonClickSongs.filter { $0.needsAudioCount > 0 }.count
+                let allSatisfiedWithoutFolder = !nonClickSongs.isEmpty && (songsNeedingStems == 0 || preMatchedLibraryCount == nonClickSongs.count)
+                if !uniqueSongs.isEmpty && (allSatisfiedWithoutFolder || songsNeedingStems == 0) && selectedAudioRootURL == nil {
                     Button("Continue") {
                         advanceFromStep2()
                     }
                     .buttonStyle(.borderedProminent)
                 } else {
-                    Button("Skip Audio for Now") {
+                    Button(preMatchedLibraryCount > 0 || !libraryCandidates.isEmpty ? "Use Library Matches" : "Skip Audio for Now") {
                         selectedAudioRootURL = nil
                         advanceFromStep2()
                     }
@@ -881,6 +970,8 @@ public struct PlaybackImportWizardView: View {
         guard let dbURL = dbURL, let songsDirURL = songsDirURL else { return }
         let pks = chosenSetlists.map { $0.pk }
         let isLibraryScope = (scope == .songsToLibrary)
+        let cloudSongsDir = LibraryBrowserManager.shared.cloudSongsDirectory
+        let localSongsDir = LibraryBrowserManager.shared.songsDirectory
         currentStep = .audioFolder
         
         Task.detached(priority: .userInitiated) {
@@ -890,8 +981,20 @@ public struct PlaybackImportWizardView: View {
             } else {
                 unique = (try? PlaybackImporter.shared.fetchUniqueSongs(dbURL: dbURL, songsDirURL: songsDirURL, forSetlistPKs: pks)) ?? []
             }
+            let candidates = PlaybackImporter.shared.loadLibrarySongCandidates(
+                cloudSongsDir: cloudSongsDir,
+                localSongsDir: localSongsDir
+            )
+            let preMatches = PlaybackImporter.shared.matchLibrarySongs(
+                for: unique,
+                candidates: candidates,
+                fallbackFolderRoot: nil
+            )
+            let libMatchCount = preMatches.filter { !$0.song.isClickAndPad && $0.matchedLibrarySong != nil }.count
             await MainActor.run {
                 self.uniqueSongs = unique
+                self.libraryCandidates = candidates
+                self.preMatchedLibraryCount = libMatchCount
                 if isLibraryScope {
                     self.cachedLibrarySongsCount = unique.count
                 }
@@ -929,14 +1032,14 @@ public struct PlaybackImportWizardView: View {
         isScanningAudio = true
         let songsSnapshot = uniqueSongs
         let rootURL = selectedAudioRootURL
+        let candidatesSnapshot = libraryCandidates
         
         Task.detached(priority: .userInitiated) {
-            let matches: [PlaybackSongMatch]
-            if let root = rootURL {
-                matches = PlaybackImporter.shared.scanAudioLibrary(rootURL: root, for: songsSnapshot)
-            } else {
-                matches = songsSnapshot.map { PlaybackImporter.shared.buildMatchState(for: $0, folderURL: nil) }
-            }
+            let matches = PlaybackImporter.shared.matchLibrarySongs(
+                for: songsSnapshot,
+                candidates: candidatesSnapshot,
+                fallbackFolderRoot: rootURL
+            )
             await MainActor.run {
                 self.songMatches = matches
                 self.isScanningAudio = false
@@ -953,7 +1056,10 @@ public struct PlaybackImportWizardView: View {
         panel.allowsMultipleSelection = false
         panel.directoryURL = selectedAudioRootURL
         if panel.runModal() == .OK, let url = panel.url {
-            songMatches[index] = PlaybackImporter.shared.buildMatchState(for: song, folderURL: url)
+            var updated = PlaybackImporter.shared.buildMatchState(for: song, folderURL: url)
+            updated.libraryCandidates = songMatches[index].libraryCandidates
+            updated.libraryMatchConfidence = songMatches[index].libraryCandidates.isEmpty ? .none : .ambiguous
+            songMatches[index] = updated
             expandedSongIds.insert(song.id)
         }
     }
@@ -971,6 +1077,8 @@ public struct PlaybackImportWizardView: View {
         let setlistsToImport = chosenSetlists
         let songsToImport = uniqueSongs
         let matchMap = Dictionary(uniqueKeysWithValues: songMatches.map { ($0.song.id, $0) })
+        let destSetlistsDir = (saveToCloudLibrary ? LibraryBrowserManager.shared.cloudSetlistsDirectory : nil) ?? LibraryBrowserManager.shared.setlistsDirectory
+        let destSongsDir = (saveToCloudLibrary ? LibraryBrowserManager.shared.cloudSongsDirectory : nil) ?? LibraryBrowserManager.shared.songsDirectory
         
         Task.detached(priority: .userInitiated) {
             do {
@@ -980,7 +1088,8 @@ public struct PlaybackImportWizardView: View {
                         dbURL: dbURL,
                         songsDirURL: songsDirURL,
                         uniqueSongs: songsToImport,
-                        matchByContentKey: matchMap
+                        matchByContentKey: matchMap,
+                        destinationSongsDir: destSongsDir
                     ) { prog, status in
                         DispatchQueue.main.async {
                             self.importProgress = prog
@@ -993,7 +1102,9 @@ public struct PlaybackImportWizardView: View {
                         songsDirURL: songsDirURL,
                         selectedSetlists: setlistsToImport,
                         matchByContentKey: matchMap,
-                        alsoSaveSongsToLibrary: saveSongsToLibrary
+                        destinationDirectory: destSetlistsDir,
+                        alsoSaveSongsToLibrary: saveSongsToLibrary,
+                        destinationSongsDirectory: destSongsDir
                     ) { prog, status in
                         DispatchQueue.main.async {
                             self.importProgress = prog

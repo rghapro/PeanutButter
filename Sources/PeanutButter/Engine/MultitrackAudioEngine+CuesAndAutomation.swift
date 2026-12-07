@@ -1300,7 +1300,11 @@ extension MultitrackAudioEngine {
             }
             if padPlayer.isPlaying && point.padActive != false {
                 let targetPack = point.padPackId ?? manualPadPackId ?? currentSong.padPresetId
-                padPlayer.transitionToKey(norm, packId: targetPack)
+                padPlayer.transitionToKey(
+                    norm,
+                    packId: targetPack,
+                    crossfadeDuration: PadPlayerEngine.midSongKeyChangeCrossfadeSeconds
+                )
             }
         }
         if let padMuted = point.padMuted {
@@ -1420,7 +1424,11 @@ extension MultitrackAudioEngine {
             if !isPadLinked { unlinkedKeyID = norm }
             if padPlayer.isPlaying && latestPadActive != false {
                 let targetPack = padTargetPackId ?? manualPadPackId ?? currentSong.padPresetId
-                padPlayer.transitionToKey(norm, packId: targetPack)
+                padPlayer.transitionToKey(
+                    norm,
+                    packId: targetPack,
+                    crossfadeDuration: PadPlayerEngine.midSongKeyChangeCrossfadeSeconds
+                )
             }
         }
         if playbackState == .playing, let padOn = latestPadActive {

@@ -73,10 +73,11 @@ Sync across laptops using iCloud Drive, Google Drive, Dropbox, or OneDrive witho
 
 ### How It Works
 - Audio stems are packed per song into `<songId>.pbstems` archives so already-uploaded stems are skipped on future setlist saves, preventing missing-file links across computers.
-- When opening Cloud setlists, PeanutButter retains Cloud song settings and arrangements while automatically reusing matching local stems already on your Mac to speed up loading.
+- When opening Cloud setlists, PeanutButter clears the previous setlist immediately, shows a `"Loading setlist from cloud..."` indicator, and displays song cards, artwork, and embedded composite waveform previews almost instantaneously off the main thread while reusing matching local stems already on your Mac.
+- Recursive `FSEvents` and `NSFilePresenter` monitoring detect Cloud setlist updates promptly (even when PeanutButter is not the focused window) without resetting your scroll position in the Setlists picker.
 - Use **Delete All Cloud Setlists From Device** in the Setlists menu to clear downloaded Cloud setlists, Cloud stems, and Cloud audio caches without touching any local setlists or songs.
 - When you click **Save** or **Save to Cloud Setlists**, you can enter an optional short note (e.g., *"Dropped Praise to Bb, fixed lyric cues"*).
-- Teammates with the same Cloud setlist open see **Update Available** in the Setlists menu and can read your note before clicking **Download Update**.
+- Teammates with the same Cloud setlist open see **Update Available** in the Setlists menu and can click **Download Update**.
 
 ---
 
@@ -84,10 +85,10 @@ Sync across laptops using iCloud Drive, Google Drive, Dropbox, or OneDrive witho
 
 Use **Setlists Menu → Import from Playback...** to migrate your existing library:
 
-1. Pick a single playlist, all upcoming playlists, or everything in Playback's local `AppData.storedata`.
-2. Drag and drop your parent stems folder (or skip if your tracks only use built-in Click & Pad or Playback `.m4a` stems).
-3. Inspect auto-matched song folders and manually pick folders or map individual stems if needed.
-4. Click Import to convert setlists, saved arrangements, section trims, keys, tempos, fader levels, MIDI cues, ProPresenter triggers, and automation points into `.pbsession` files.
+1. Pick a single playlist, all upcoming playlists, or everything in Playback's local `AppData.storedata`, and choose **Local** or **Cloud** as the destination when Cloud Library is connected.
+2. Drag and drop your parent stems folder (or choose **Use Library Matches** / **Continue** when your tracks already match existing Cloud/Local Library songs, built-in Click & Pad, or Playback `.m4a` stems).
+3. Inspect auto-matched Cloud/Local Library songs and folders: multi-signal scoring (Playback ID, title + edition tags, artist, BPM, and meter) prevents same-title worship song collisions by flagging **Multiple Matches — Pick Version** when multiple candidates are close, and lets you pick any Library song or raw audio folder per card.
+4. Click Import to convert setlists, saved arrangements, section trims, keys, tempos, transitions (**AutoLink**, **Stay In Song**, **Overlap**, **Crossfade**), fader levels, MIDI cues, ProPresenter triggers, and automation points into `.pbsession` files (reusing Library song stems, mix, and cues while applying Playback's key, tempo, and transition overrides).
 
 Only unprotected/user-owned `.wav` or `.m4a` stems are imported; encrypted `.pmt` store stems remain untouched inside Playback.
 
@@ -145,12 +146,12 @@ Click the transition icon between any two setlist cards (or on the last card) to
 
 Open **Song Card `...` → Key / Tempo** (or **Song Menu**) to adjust a song live:
 
-- On-device Rubber Band R3 processing shifts key by semitones with **Preserve Vocal Formants** enabled, and dials tempo within `±20 BPM` (`0.75x–1.50x`).
+- On-device Rubber Band R3 processing shifts key by semitones with **Preserve Vocal Formants** enabled, and dials tempo within `±20 BPM` (`0.75x–1.50x`), accelerated by SIMD silence trimming, mono fast-path rendering, RAM-aware concurrency, and `-O3` optimization.
 - Click and Guide regenerate natively at the new tempo without pitch/time-stretch artifacts, while transformed stems cache on disk so switching back later is instant. Any song currently processing shows a progress bar directly on its setlist card without locking the UI.
 
 ### Mid-Song Key Changes
 - In **Edit → Song Sections**, click `+` on the timeline and choose **Change Key...** to place a key change marker snapped to the beat grid (or click an existing key change pill on the timeline to edit or delete it).
-- **Metadata-only mode** (default) tracks songs that already modulate in the stems, updating the active key readout (respecting global song transpose) and crossfading linked Ambient Pads into the new key automatically.
+- **Metadata-only mode** (default) tracks songs that already modulate in the stems, updating the active key readout (respecting global song transpose) and crossfading linked Ambient Pads nearly instantaneously (`0.2s`) into the new key.
 - **Pitch-Shift Audio** renders piecewise Rubber Band R3 pitch shifts per segment (combining global transposition with each local modulation delta) and caches results cleanly on disk.
 
 ---
@@ -160,7 +161,7 @@ Open **Song Card `...` → Key / Tempo** (or **Song Menu**) to adjust a song liv
 Click **Edit** (top-right button, toggling to **Done**) to open the bottom **Edit Drawer** without altering your original audio files:
 
 - In **Song Sections**, click `+` at the playhead to slice and label sections using presets or custom names. Removing a section divider merges the region back cleanly into the previous section while keeping all audio intact.
-- Open a section's options popover (`Trim Section`) and drag handles to shorten a section in bars while keeping waveforms, cues, and transitions synchronized.
+- Open a section's options popover (`Trim Section`) and drag handles to shorten a section in bars while keeping waveforms, cues, and transitions synchronized; **Edit Mode** preserves the full untrimmed scroll range so leading and trailing trimmed bars remain scrollable and visible.
 - In **Setlist / Song Map**, insert, duplicate, reorder, or remove sections, and reset anytime with **Reset to Default Song Map**.
 - Insert a **Click Section** in the Song Map in either mode:
   - **Default Click:** A variable-bar vamp with Click, Guide, and Pad only (stems muted).
@@ -229,7 +230,7 @@ Guide cues are aligned by perceptual vowel onset with consonant-safe tails so nu
 Keep ambient drones running between songs or beneath prayers:
 
 - **Full-Screen Pad Grid (`PAD PLAYER`):** Displays all 12 chromatic keys (`Db, Eb, Gb, Ab, Bb, B` / `C, D, E, F, G, A`), dedicated **Pad VU meter**, Solo (`S`), and click-title **Mute** toggle.
-- **LINK ON:** Locks pad key and pack automatically to the active song (starts on playback if **Settings (`Cmd + ,`) → Playback → Start Pad Player With Song** or per-song **Song Menu → Start Pad With Song** is enabled, and crossfades across key changes and transitions).
+- **LINK ON:** Locks pad key and pack automatically to the active song (starts on playback if **Settings (`Cmd + ,`) → Playback → Start Pad Player With Song** or per-song **Song Menu → Start Pad With Song** is enabled, crossfading smoothly in `4.0s` between songs and nearly instantaneously in `0.2s` on mid-song key changes; re-enabling the Pad mid-fade-out smoothly fades back in from its current gain).
 - **LINK OFF (Pad Key Lock):** Detaches the pad from the setlist so you can tap any key manually and lock that key across playback, scrubbing, song switches, or stopping — synced cleanly with PeanutButter Remote. Tapping `LINK` back on crossfades into the active song's key.
 - **Bundled & Custom Pads:** Ships with royalty-free **Simple** and **Soft** pads across all 12 keys, plus **Custom Fade Times** (`1s–10s`, defaulting to `2.5s` in / `3.0s` out), right-click delete, and 12-key folder upload with automatic RMS loudness normalization.
 
@@ -237,7 +238,7 @@ Keep ambient drones running between songs or beneath prayers:
 
 ## 15. Mixer Console, 16 Sub-Mix Buses & Hardware Routing
 
-- Reorder stems by dragging strips, double-click faders or adjust Pan dials, and toggle Solo (`S`), Mute (`M`), and **Solo Safe** (so Click and Guide never mute when you solo an instrument).
+- Reorder stems by dragging strips, double-click faders or adjust Pan dials, and toggle Solo (`S`), Mute (`M`), and **Solo Safe** (so Click and Guide never mute when you solo an instrument). Solo overrides Mute across tracks, buses, and the Ambient Pad Player (both live and in offline bounces).
 - **Solo-Aware Waveform Preview & `CLEAR SOLOS`:** Soloing one or more stems or buses immediately updates the timeline waveform to preview only the soloed mix (always excluding Click and Guide) while preserving the full-mix waveform cache so un-soloing snaps right back. Whenever any track or bus is soloed, a **`CLEAR SOLOS`** button appears at the top of the master action bar.
 - Switch the bottom view between **Faders** and **Buses** (`Click, Guide, Drums, Percussion, Loops, Bass, Piano, Keys, Electric Guitars, Acoustic Guitars, Strings, Horns, Pad, Vocals, FX, Aux`).
 - Open **Quick Settings (`≡`) → Configure Buses, Routing, & MIDI...** (or **Settings (`Cmd + ,`) → Audio & Sync → Buses, Routing, & MIDI → Open...**) to pick your CoreAudio interface, inspect detected hardware output channels, route each of the 16 buses to any Stereo Pair (`Out 1/2`, `Out 3/4`, etc.) or Mono output (`Out 1`, `Out 2`, etc.), and reassign any stem's bus. Preferred interface selections, bus routing, and SMPTE/Redundancy channel assignments persist reliably across app updates and CoreAudio UID changes via both UID and device-name matching.
@@ -296,7 +297,7 @@ Click any highlighted control on screen (Transport buttons, Song cards `1–10`,
 
 ### Software Updates & Builds
 - Open **Quick Settings (`≡`) → Check for Updates...** or **Settings (`Cmd + ,`) → Cloud & Updates → Check for Updates...** (or let the automatic startup check notify you) to download, verify (`Developer ID` + notarization), and install new GitHub Releases in place. If launched from `Downloads`, PeanutButter also offers to move itself into `/Applications`.
-- Developer builds run with `./build.sh --dev` automatically stamp `-dev.N` build numbers (`1.4.5-dev.1`), while GitHub Releases ship as universal notarized `.dmg` and `.zip` packages.
+- Developer builds run with `./build.sh --dev` automatically stamp `-dev.N` build numbers (`1.5.0-dev.1`), while GitHub Releases ship as universal notarized `.dmg` and `.zip` packages.
 
 ### Default Keyboard Shortcuts Reference
 

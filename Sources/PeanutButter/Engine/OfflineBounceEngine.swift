@@ -181,7 +181,7 @@ public final class OfflineBounceEngine {
         let anyBusSoloed = engine.busses.contains(where: { $0.isSoloed })
         let padBusGain: Float = {
             if let pb = padBus {
-                let muted = anyBusSoloed ? (!pb.isSoloed || pb.isMuted) : pb.isMuted
+                let muted = anyBusSoloed ? (pb.isSoloed ? false : (pb.isSoloSafe ? pb.isMuted : true)) : pb.isMuted
                 return muted ? 0.0 : pb.linearGain
             }
             return anyBusSoloed ? 0.0 : 1.0
@@ -807,7 +807,9 @@ public final class OfflineBounceEngine {
         let secPerBeat = (60.0 / max(20.0, song.bpm)) * (4.0 / Double(max(1, song.timeSignatureDenominator)))
         let fadeInStep = Float(1.0 / (max(0.05, fadeInSeconds) * sampleRate))
         let fadeOutStep = Float(1.0 / (max(0.05, fadeOutSeconds) * sampleRate))
-        let keyCrossfadeStep = Float(1.0 / (max(0.05, PadPlayerEngine.defaultKeyCrossfadeSeconds) * sampleRate))
+        let defaultKeyCrossfadeStep = Float(1.0 / (max(0.05, PadPlayerEngine.defaultKeyCrossfadeSeconds) * sampleRate))
+        let midSongKeyCrossfadeStep = Float(1.0 / (max(0.02, PadPlayerEngine.midSongKeyChangeCrossfadeSeconds) * sampleRate))
+        var activeKeyCrossfadeStep = defaultKeyCrossfadeStep
         let loopCrossfadeSeconds = 5.0
         let blockSize = 64
 
@@ -916,6 +918,7 @@ public final class OfflineBounceEngine {
                     outgoingBuf = prevBuf
                     outgoingFrame = primaryFrame
                     keyCrossfadeProgress = 0.0
+                    activeKeyCrossfadeStep = midSongKeyCrossfadeStep
                 }
                 currentMapKey = mapKey
                 primaryFrame = 0
@@ -981,7 +984,7 @@ public final class OfflineBounceEngine {
                     let angle = keyCrossfadeProgress * (Float.pi * 0.5)
                     sL = oL * cos(angle) + sL * sin(angle)
                     sR = oR * cos(angle) + sR * sin(angle)
-                    keyCrossfadeProgress = min(1.0, keyCrossfadeProgress + keyCrossfadeStep)
+                    keyCrossfadeProgress = min(1.0, keyCrossfadeProgress + activeKeyCrossfadeStep)
                     if keyCrossfadeProgress >= 1.0 {
                         outgoingBuf = nil
                     }

@@ -27,8 +27,8 @@ Every feature ships unlocked under the GNU General Public License v3.0 (`GPL-3.0
 ### Local-First Storage and Bring Your Own Cloud (BYOC)
 - Your songs (`.pbsong`) and setlists (`.pbsession`) stay on your Mac with no internet connection or sign-in required.
 - To share a library with your team, point PeanutButter at a folder in iCloud Drive, Google Drive, Dropbox, or OneDrive.
-- Audio stems are bundled into `<songId>.pbstems` packs for reliable cloud transfers. When opening Cloud setlists, PeanutButter keeps Cloud song settings while automatically reusing matching local stems already on your Mac to save download time.
-- Setlist rows display **Local**, **Cloud**, or **Unsaved** location badges, with **Move to Cloud**, **Duplicate to Local**, and **Delete All Cloud Setlists From Device** actions (removing only downloaded Cloud setlists and cached Cloud stems while leaving all local files untouched). Saving prompts for optional release notes, and teammate Macs show a cyan Update badge with a preview of what changed before downloading.
+- Audio stems are bundled into `<songId>.pbstems` packs for reliable cloud transfers. When opening Cloud setlists, PeanutButter loads embedded waveform previews and song cards off the main thread with a background loading indicator while reusing matching local stems already on your Mac to save download time.
+- Setlist rows display **Local**, **Cloud**, or **Unsaved** location badges, with **Move to Cloud**, **Duplicate to Local**, and **Delete All Cloud Setlists From Device** actions (removing only downloaded Cloud setlists and cached Cloud stems while leaving all local files untouched). Saving prompts for optional release notes, and teammate Macs use fast `FSEvents`/`NSFilePresenter` monitoring to detect Cloud updates promptly without resetting your scroll position in the Setlists picker.
 
 ### Your Own Stems, Pads, Click Sounds, and Guide Voices
 PeanutButter does not lock your audio library into a closed store.
@@ -55,10 +55,10 @@ Sync live chord charts, sheet music, and section progress to band tablets runnin
 - Keep your team's offline tablets up to date via **Jelly Cloud Mirror** (`Settings → Cloud & Updates → Sync Charts to Jelly Folder`), which mirrors `.jellyset` and `.jellychart` files to your connected cloud folder.
 
 ### MultiTracks Playback Migration
-Use the built-in 4-step **Import from Playback...** wizard to read your local MultiTracks Playback database and migrate setlists, saved arrangements, section trims, keys, tempos, mixes, MIDI cues, ProPresenter triggers, and automation. The importer matches your unprotected `.wav` or `.m4a` stem folders on disk. Encrypted `.pmt` store stems are never decrypted or imported.
+Use the built-in 4-step **Import from Playback...** wizard to read your local MultiTracks Playback database and migrate setlists, saved arrangements, section trims, keys, tempos, transitions, mixes, MIDI cues, ProPresenter triggers, and automation. Choose **Local** or **Cloud** as your import destination, and let PeanutButter automatically match songs against your existing Cloud and Local `.pbsong` library (using multi-signal scoring with collision review for same-title worship songs, preserving your Library stems, mix, and cues while applying Playback's key, tempo, and transitions) or match unprotected `.wav`/`.m4a` stem folders on disk. Encrypted `.pmt` store stems are never decrypted or imported.
 
 ### Performance and Reliability
-- On-device Rubber Band R3 processing pre-renders key and BPM changes to a disk cache, and mastering-quality offline sample rate conversion (`44.1` through `192 kHz`) keeps mixed-rate stems, guides, pads, and exports phase-clean and beat-locked.
+- On-device Rubber Band R3 processing pre-renders key and BPM changes to a disk cache (accelerated with SIMD silence trimming, mono fast-path rendering, RAM-aware concurrency, and `-O3` optimization), and mastering-quality offline sample rate conversion (`44.1` through `192 kHz`) keeps mixed-rate stems, guides, pads, and exports phase-clean and beat-locked.
 - Your active setlist loads into RAM for zero-latency song switching, with automatic **Compact Int16 RAM** storage on lower-RAM Macs (halving stem RAM footprint) and memory-pressure safeguards.
 - `CADisplayLink` metering and GPU-cached waveforms keep scrolling and live fader drags smooth.
 
@@ -71,9 +71,10 @@ Use the built-in 4-step **Import from Playback...** wizard to read your local Mu
 - Drag MIDI, Directional, Automation, and SMPTE cues on the waveform with beat-grid snapping, or nudge them in `1/16`-note increments.
 - Copy MIDI cues from one section (`Chorus 1`) and choose **Paste & Auto-Adjust Velocity** to continue sequential cue numbering (`N+1, N+2...` per bus for ProPresenter lyric slides) or **Paste Original Velocities**.
 - Drop `2/4`, `3/4`, `5/4`, `6/8`, `7/8`, `9/8`, `12/8`, or custom time signature changes onto any bar in **Song Sections** without splitting audio. Click accents, beat grid lines, measure numbers, and live transport badges update automatically.
-- Add **Mid-Song Key Changes** on the timeline in **Song Sections** to track natural modulations (updating active key readouts and crossfading linked Ambient Pads automatically) or enable **Pitch-Shift Audio** to render piecewise Rubber Band R3 key changes combined with global song transposition.
+- Add **Mid-Song Key Changes** on the timeline in **Song Sections** to track natural modulations (updating active key readouts and crossfading linked Ambient Pads nearly instantaneously in `0.2s`) or enable **Pitch-Shift Audio** to render piecewise Rubber Band R3 key changes combined with global song transposition.
 - Add stemless **Click & Pad** items directly to a setlist, or insert **Blank Click Sections** and **Section-Mirrored Click Sections** (stems muted, Click, Guide, and Pad active) mid-song in two clicks.
-- Drag section handles to trim bars, reorder or repeat sections in **Setlist / Song Map**, and save multiple named arrangements per song without modifying audio files.
+- Drag section handles to trim bars with full untrimmed timeline scrolling in **Edit Mode**, reorder or repeat sections in **Setlist / Song Map**, and save multiple named arrangements per song without modifying audio files.
+- Solo (`S`) overrides Mute (`M`) across tracks, buses, and the Ambient Pad Player (both live and in offline bounces), and re-enabling the Pad mid-fade-out smoothly reverses back in from its current gain.
 - On Overlap/Crossfade transitions, outgoing Click and Guide automatically mute on the overlap downbeat so two clicks and two voices never collide.
 - Enable **Announce Song** per song (with a **Preview** button in the Song Menu) to speak the song title (skipping standalone `(Live)` tags automatically) and current transposed key right before the count-in, or inside the previous song's end section ahead of AutoLink, Overlap, and Crossfade transitions.
 - Clear a song's MIDI automation cleanly with **Delete All MIDI Cues** (`Edit > MIDI Cues` menu, scoped strictly to the current song), while saved audio interface selections, bus routing, and stage signal channels persist reliably across app updates.

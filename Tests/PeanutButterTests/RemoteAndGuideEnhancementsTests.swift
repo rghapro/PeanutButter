@@ -716,6 +716,137 @@ struct RemoteAndGuideEnhancementsTests {
 
     @Test
     @MainActor
+    func soloOverridesMuteForTracksAndBusses() throws {
+        let engine = MultitrackAudioEngine()
+        engine.cancelAllSessionBackgroundTasks()
+        defer { engine.clearAllTracks() }
+
+        let sr = engine.getCanonicalProcessingFormat().sampleRate > 0 ? engine.getCanonicalProcessingFormat().sampleRate : 44_100.0
+        let bufFrames = AVAudioFrameCount(max(4_410, Int(round(1.0 * sr))))
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: sr, channels: 2)!
+        let dummyBuf = try #require(AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: bufFrames))
+        dummyBuf.frameLength = bufFrames
+
+        let egTrack = StemTrack(name: "EG", role: .stem, isMuted: true, assignedBusName: "Electric Guitars")
+        let bassTrack = StemTrack(name: "Bass", role: .stem, isMuted: false, assignedBusName: "Bass")
+        let song = Song(
+            title: "Solo Mute Song",
+            artist: "Band",
+            bpm: 120.0,
+            musicalKey: "C",
+            sections: [SongSection(name: "Intro", startTime: 0.0, duration: 1.0)]
+        )
+
+        engine.currentSetlist = Setlist(name: "Solo Mute Set", songs: [song])
+        engine.currentSongIndex = 0
+        engine.songBuffersCache[song.id] = [(egTrack, dummyBuf), (bassTrack, dummyBuf)]
+        engine.loadSong(song)
+
+        let egChan = try #require(engine.channels[egTrack.id])
+        let bassChan = try #require(engine.channels[bassTrack.id])
+        let egBus = try #require(engine.busses.first(where: { $0.name == "Electric Guitars" }))
+
+        // Muted track starts silent
+        #expect(egChan.effectiveGainL == 0.0)
+        #expect(bassChan.effectiveGainL > 0.0)
+
+        // 1. Soloing a muted track allows its audio to be heard while silencing non-soloed tracks
+        egTrack.isSoloed = true
+        engine.updateMatrix()
+        #expect(egChan.effectiveGainL > 0.0)
+        #expect(egChan.effectiveGainR > 0.0)
+        #expect(bassChan.effectiveGainL == 0.0)
+
+        // 2. Soloing a track whose bus is muted (with no bus soloed) still allows it to be heard
+        egBus.isMuted = true
+        engine.updateMatrix()
+        #expect(egChan.effectiveGainL > 0.0)
+
+        // 3. Unsoloing the muted track restores silence
+        egTrack.isSoloed = false
+        engine.updateMatrix()
+        #expect(egChan.effectiveGainL == 0.0)
+
+        // 4. Soloing a muted bus allows unmuted tracks on that bus to be heard
+        egTrack.isMuted = false
+        egBus.isSoloed = true
+        engine.updateMatrix()
+        #expect(egChan.effectiveGainL > 0.0)
+        #expect(bassChan.effectiveGainL == 0.0)
+    }
+
+    @Test
+    @MainActor
+    func padPlayerReEnablingMidFadeOutFadesBackInFromCurrentGain() throws {
+        let padPlayer = PadPlayerEngine()
+        let sr = 44_100.0
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: sr, channels: 2)!
+        padPlayer.attach(to: AVAudioEngine(), masterMixer: AVAudioMixerNode(), format: fmt)
+        padPlayer.fadeOutSeconds = 1.0
+        padPlayer.fadeInSeconds = 1.0
+
+        let frames = AVAudioFrameCount(sr * 2.0)
+        let buf = try #require(AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: frames))
+        buf.frameLength = frames
+        if let ch = buf.floatChannelData {
+            for i in 0..<Int(frames) {
+                ch[0][i] = 0.5
+                ch[1][i] = 0.5
+            }
+        }
+
+        padPlayer.loadBufferForTesting(buf, key: "C", immediateGain: 1.0)
+        #expect(padPlayer.isPlaying)
+        #expect(abs(padPlayer.currentFadeGainForTesting - 1.0) < 0.001)
+
+        let blockFrames = 512
+        var outL = [Float](repeating: 0, count: blockFrames)
+        var outR = [Float](repeating: 0, count: blockFrames)
+
+        func renderSeconds(_ seconds: Double) {
+            let totalBlocks = Int((seconds * sr) / Double(blockFrames))
+            outL.withUnsafeMutableBufferPointer { lBuf in
+                outR.withUnsafeMutableBufferPointer { rBuf in
+                    var ptrs = [lBuf.baseAddress!, rBuf.baseAddress!]
+                    ptrs.withUnsafeMutableBufferPointer { pBuf in
+                        let ro = UnsafeBufferPointer<UnsafeMutablePointer<Float>>(start: pBuf.baseAddress, count: pBuf.count)
+                        for _ in 0..<totalBlocks {
+                            padPlayer.renderDirect(frameCount: blockFrames, channelPointers: ro)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Start fading out and render ~0.4s -> gain should drop near 0.6 while still playing
+        padPlayer.stop()
+        #expect(padPlayer.isFadingOutState)
+        renderSeconds(0.4)
+        let midFadeGain = padPlayer.currentFadeGainForTesting
+        #expect(midFadeGain > 0.45 && midFadeGain < 0.75)
+        #expect(padPlayer.isPlaying)
+        #expect(padPlayer.isFadingOutState)
+
+        // Quickly turn Pad back on (same path as startPadPlayer -> transitionToKey)
+        padPlayer.transitionToKey("C")
+        #expect(!padPlayer.isFadingOutState)
+        #expect(padPlayer.isPlaying)
+
+        // Render ~0.2s -> gain should rise smoothly from midFadeGain (never reset to 0)
+        renderSeconds(0.2)
+        let risingGain = padPlayer.currentFadeGainForTesting
+        #expect(risingGain > midFadeGain + 0.1)
+        #expect(padPlayer.isPlaying)
+
+        // Finish fading in to 1.0 and stay playing
+        renderSeconds(0.6)
+        #expect(abs(padPlayer.currentFadeGainForTesting - 1.0) < 0.001)
+        #expect(!padPlayer.isFadingOutState)
+        #expect(padPlayer.isPlaying)
+    }
+
+    @Test
+    @MainActor
     func multipleTimeSignatureChangesUpdateBeatGridVersionDenominatorAndMeasures() throws {
         let engine = MultitrackAudioEngine()
         engine.cancelAllSessionBackgroundTasks()
@@ -3498,5 +3629,55 @@ struct RemoteAndGuideEnhancementsTests {
         }
         let rms = sqrt(sumSq / Double(max(1, Int(buf.frameLength))))
         #expect(rms >= 0.05)
+    }
+
+    @Test
+    @MainActor
+    func padPlayerMidSongKeyChangeTransitionsNearlyImmediately() throws {
+        let padPlayer = PadPlayerEngine()
+        let sr = 44_100.0
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: sr, channels: 2)!
+        padPlayer.attach(to: AVAudioEngine(), masterMixer: AVAudioMixerNode(), format: fmt)
+
+        let frames = AVAudioFrameCount(sr * 2.0)
+        let buf = try #require(AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: frames))
+        buf.frameLength = frames
+        if let ch = buf.floatChannelData {
+            for i in 0..<Int(frames) {
+                ch[0][i] = 0.5
+                ch[1][i] = 0.5
+            }
+        }
+        padPlayer.loadBufferForTesting(buf, key: "C", immediateGain: 1.0)
+
+        let blockFrames = 512
+        var outL = [Float](repeating: 0, count: blockFrames)
+        var outR = [Float](repeating: 0, count: blockFrames)
+        func renderSeconds(_ seconds: Double) {
+            let totalBlocks = Int((seconds * sr) / Double(blockFrames))
+            outL.withUnsafeMutableBufferPointer { lBuf in
+                outR.withUnsafeMutableBufferPointer { rBuf in
+                    var ptrs = [lBuf.baseAddress!, rBuf.baseAddress!]
+                    ptrs.withUnsafeMutableBufferPointer { pBuf in
+                        let ro = UnsafeBufferPointer<UnsafeMutablePointer<Float>>(start: pBuf.baseAddress, count: pBuf.count)
+                        for _ in 0..<totalBlocks {
+                            padPlayer.renderDirect(frameCount: blockFrames, channelPointers: ro)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fast mid-song key change (0.2s) should complete within 0.25s
+        padPlayer.transitionToKey("D", crossfadeDuration: PadPlayerEngine.midSongKeyChangeCrossfadeSeconds)
+        #expect(padPlayer.isKeyCrossfadingForTesting == true)
+        renderSeconds(0.25)
+        #expect(padPlayer.isKeyCrossfadingForTesting == false)
+
+        // Default song-to-song key change (4.0s) should still be crossfading after 0.25s
+        padPlayer.transitionToKey("E")
+        #expect(padPlayer.isKeyCrossfadingForTesting == true)
+        renderSeconds(0.25)
+        #expect(padPlayer.isKeyCrossfadingForTesting == true)
     }
 }

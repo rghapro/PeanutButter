@@ -2015,11 +2015,26 @@ public struct MainView: View {
                 // Layer 1: Song Cards and Placeholder Slots
                 HStack(alignment: .top, spacing: cardGap) {
                     if engine.currentSetlist.songs.isEmpty {
-                        // Blank Session Carousel: + Add a Song card followed by 5 placeholder slots
-                        addSongCardView
-                        
-                        ForEach(0..<5, id: \.self) { _ in
-                            placeholderSongSlotView
+                        if engine.isLoadingSessionMetadata {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("Loading setlist from cloud...")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundColor(.white)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(Color(white: 0.14))
+                            .cornerRadius(8)
+                            .padding(.top, 16)
+                        } else {
+                            // Blank Session Carousel: + Add a Song card followed by 5 placeholder slots
+                            addSongCardView
+                            
+                            ForEach(0..<5, id: \.self) { _ in
+                                placeholderSongSlotView
+                            }
                         }
                     } else {
                         // Active Songs with Mouse Drag-and-Drop Reordering

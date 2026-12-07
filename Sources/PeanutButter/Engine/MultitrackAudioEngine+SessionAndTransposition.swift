@@ -873,7 +873,10 @@ extension MultitrackAudioEngine {
             }
 
             let total = max(1, sendableSnapshot.count)
-            let maxConcurrency = max(2, min(6, ProcessInfo.processInfo.activeProcessorCount))
+            let physicalRAMGB = ProcessInfo.processInfo.physicalMemory / (1024 * 1024 * 1024)
+            let coreBudget = max(2, ProcessInfo.processInfo.activeProcessorCount - 2)
+            let ramCap = physicalRAMGB <= 8 ? 4 : (physicalRAMGB <= 16 ? 8 : 12)
+            let maxConcurrency = max(2, min(ramCap, coreBudget))
             var rendered: [UUID: AVAudioPCMBuffer] = [:]
             rendered.reserveCapacity(sendableSnapshot.count)
             var completedCount = 0
@@ -2505,6 +2508,83 @@ extension MultitrackAudioEngine {
             generation: generation
         )
     }
+
+    /// Loads session metadata off the Main Thread so cloud downloads/unzips never freeze the UI,
+    /// then applies the hydrated metadata and kicks off background audio hydration on `@MainActor`.
+    public func loadSessionAsync(from url: URL, recordAsLastSession: Bool = true) async throws {
+        let generation = cancelAllSessionBackgroundTasks()
+
+        stop()
+        clearAllTracks()
+        songBuffersCache.removeAll()
+        memoryEvictedSongIds.removeAll()
+        songTrackMetadataBackup.removeAll()
+        songWaveformCache.removeAll()
+        songTransposedBuffersCache.removeAll()
+        generatedClickBuffers.removeAll()
+        generatedGuideBuffers.removeAll()
+        generatedGuideLoopStates.removeAll()
+        songAnnouncementCache.removeAll()
+        songAnnouncementWarmingKeys.removeAll()
+        cancelSongAnnouncement(stopClockIfIdle: false)
+
+        currentSetlist = Setlist(name: url.deletingPathExtension().lastPathComponent, songs: [])
+        currentSong = Song(title: "", artist: "", bpm: 120.0, sections: [])
+        currentSongIndex = 0
+        masterWaveformPeaks = []
+        soloWaveformPeaks = nil
+        aggregateWaveform = []
+
+        isLoadingSessionMetadata = true
+        defer {
+            if sessionHydrationGeneration == generation {
+                isLoadingSessionMetadata = false
+            }
+        }
+
+        let canonicalFormat = getCanonicalProcessingFormat()
+        let hydrated = try await Task.detached(priority: .userInitiated) {
+            try PlaybackFileManager.shared.loadSessionMetadataFast(
+                from: url,
+                canonicalFormat: canonicalFormat
+            )
+        }.value
+
+        guard sessionHydrationGeneration == generation else {
+            if let cleanup = hydrated.cleanupFolder {
+                try? FileManager.default.removeItem(at: cleanup)
+            }
+            return
+        }
+
+        if recordAsLastSession {
+            currentSessionURL = url
+            currentSessionLoadedModDate = LibraryBrowserManager.packageModificationDate(at: url)
+            UserDefaults.standard.set(url.path, forKey: "Playback_LastSessionPath")
+        }
+
+        applyHydratedSessionMetadata(
+            hydrated: hydrated,
+            canonicalFormat: canonicalFormat,
+            recordAsLastSession: recordAsLastSession,
+            generation: generation
+        )
+    }
+
+    /// Launches `loadSessionAsync` owned by the engine so dismissing a popover never interrupts loading.
+    public func openSessionInBackground(from url: URL, recordAsLastSession: Bool = true, refreshLibraryAfter: Bool = false) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await self.loadSessionAsync(from: url, recordAsLastSession: recordAsLastSession)
+                if refreshLibraryAfter {
+                    LibraryBrowserManager.shared.refreshSetlists()
+                }
+            } catch {
+                PeanutButterLog.storage.error("Failed opening session \(url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            }
+        }
+    }
     
     func applyHydratedSessionMetadata(
         hydrated: PlaybackFileManager.HydratedSessionMetadata,
@@ -2526,6 +2606,10 @@ extension MultitrackAudioEngine {
             ensureCuesTaggedToSections(in: &currentSetlist.songs[sIdx])
         }
         
+        for (songId, previewPeaks) in hydrated.previewWaveformsBySongId where !previewPeaks.isEmpty {
+            songWaveformCache[songId] = (previewPeaks, nil)
+        }
+
         for item in hydrated.songsPlaceholderData {
             songBuffersCache[item.song.id] = item.tracks
             recordTrackMetadataBackup(for: item.song.id, tracks: item.tracks.map { $0.0 })
@@ -2622,6 +2706,57 @@ extension MultitrackAudioEngine {
                     }
                 }
             }
+
+            // Kick off a high-priority parallel pass for tiny `peaks.bin` sidecars FIRST so waveforms
+            // appear immediately while larger `.pbstems` audio packs are still downloading.
+            let peaksPreloadTask = Task.detached(priority: .userInitiated) { [weak self, orderedEntries, hydrated, songEntries, generation] in
+                let entryIndices: [UUID: Int] = Dictionary(uniqueKeysWithValues: songEntries.enumerated().map { ($0.element.id, $0.offset) })
+                await withTaskGroup(of: Void.self) { group in
+                    for entry in orderedEntries {
+                        if Task.isCancelled { break }
+                        group.addTask(priority: .userInitiated) { [weak self] in
+                            if Task.isCancelled { return }
+                            let idx = entryIndices[entry.id] ?? 0
+                            let songDir = PlaybackFileManager.resolveSessionSongDirectory(
+                                rootFolder: hydrated.metadataRootFolder,
+                                songId: entry.id,
+                                fallbackIndex: idx
+                            )
+                            let peaksMap = PlaybackFileManager.shared.loadPeaksSidecarMap(
+                                from: songDir,
+                                triggerDownload: true,
+                                timeout: 8.0,
+                                isCancelled: { Task.isCancelled }
+                            )
+                            var artData: Data? = nil
+                            if entry.artworkData == nil {
+                                let artURL = songDir.appendingPathComponent("artwork.png")
+                                let artPlaceholder = songDir.appendingPathComponent(".artwork.png.icloud")
+                                if FileManager.default.fileExists(atPath: artURL.path) || FileManager.default.fileExists(atPath: artPlaceholder.path) {
+                                    artData = LibraryBrowserManager.coordinateReadSmallCloudFile(at: artURL, timeout: 8.0)
+                                }
+                            }
+                            guard (!peaksMap.isEmpty || artData != nil), !Task.isCancelled else { return }
+                            let fetchedArt = artData
+                            await MainActor.run { [weak self] in
+                                guard let self = self, self.sessionHydrationGeneration == generation else { return }
+                                if !peaksMap.isEmpty {
+                                    self.applyPreloadedPeaksToSong(songId: entry.id, peaksByTrackId: peaksMap)
+                                }
+                                if let art = fetchedArt,
+                                   let sIdx = self.currentSetlist.songs.firstIndex(where: { $0.id == entry.id }),
+                                   self.currentSetlist.songs[sIdx].artworkData == nil {
+                                    self.currentSetlist.songs[sIdx].artworkData = art
+                                    if self.currentSong.id == entry.id {
+                                        self.currentSong.artworkData = art
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            defer { peaksPreloadTask.cancel() }
 
             // Build local library stem index once per setlist and kick off all uncached iCloud downloads upfront
             let localLibraryIndex = PlaybackFileManager.shared.buildLocalLibraryStemIndex()
@@ -2745,29 +2880,70 @@ extension MultitrackAudioEngine {
             }
 
             let cpuCount = ProcessInfo.processInfo.activeProcessorCount
-            if let firstEntry = orderedEntries.first {
-                await hydrateEntry(firstEntry, maxTrackConcurrency: max(2, min(6, cpuCount / 2)))
-            }
-            if orderedEntries.count > 1 {
-                await hydrateEntry(orderedEntries[1], maxTrackConcurrency: max(2, min(4, cpuCount / 3)))
-            }
-            if orderedEntries.count > 2 {
-                let remainingEntries = Array(orderedEntries.dropFirst(2))
-                let bgTask = Task.detached(priority: .utility) {
-                    for entry in remainingEntries {
-                        if Task.isCancelled { break }
-                        await hydrateEntry(entry, maxTrackConcurrency: 2)
+            let maxConcurrentSongs = min(3, orderedEntries.count)
+            if maxConcurrentSongs > 0 {
+                await withTaskGroup(of: Void.self) { group in
+                    var nextIdx = 0
+                    func enqueue(_ idx: Int) {
+                        let entry = orderedEntries[idx]
+                        let trackConc = (idx == 0) ? max(2, min(4, cpuCount / 2)) : 2
+                        group.addTask(priority: idx < 2 ? .userInitiated : .utility) {
+                            if Task.isCancelled { return }
+                            await hydrateEntry(entry, maxTrackConcurrency: trackConc)
+                        }
                     }
-                }
-                await withTaskCancellationHandler {
-                    await bgTask.value
-                } onCancel: {
-                    bgTask.cancel()
+                    while nextIdx < maxConcurrentSongs {
+                        enqueue(nextIdx)
+                        nextIdx += 1
+                    }
+                    while await group.next() != nil {
+                        if Task.isCancelled {
+                            group.cancelAll()
+                            break
+                        }
+                        if nextIdx < orderedEntries.count {
+                            enqueue(nextIdx)
+                            nextIdx += 1
+                        }
+                    }
                 }
             }
         }
     }
     
+    @MainActor
+    func applyPreloadedPeaksToSong(songId: UUID, peaksByTrackId: [UUID: [Float]]) {
+        guard !peaksByTrackId.isEmpty else { return }
+        var didUpdate = false
+        let isActive = (currentSong.id == songId)
+
+        if isActive {
+            for t in tracks where t.waveformPeaks.isEmpty && t.includeInWaveform {
+                if let p = peaksByTrackId[t.id], !p.isEmpty {
+                    t.waveformPeaks = p
+                    didUpdate = true
+                }
+            }
+        }
+        if let cached = songBuffersCache[songId] {
+            for (t, _) in cached where t.waveformPeaks.isEmpty && t.includeInWaveform {
+                if let p = peaksByTrackId[t.id], !p.isEmpty {
+                    t.waveformPeaks = p
+                    didUpdate = true
+                }
+            }
+        }
+        if didUpdate {
+            songWaveformCache.removeValue(forKey: songId)
+            if isActive {
+                recalculateAggregateWaveform(samplesCount: 4000)
+                if !masterWaveformPeaks.isEmpty {
+                    songWaveformCache[songId] = (masterWaveformPeaks, renderedWaveformImage)
+                }
+            }
+        }
+    }
+
     func applyHydratedSongAudioBuffers(
         songId: UUID,
         decodedTracks: [(StemTrack, AVAudioPCMBuffer)],
@@ -2908,8 +3084,14 @@ extension MultitrackAudioEngine {
         }
 
         if !keptPCMInMemory {
+            if didUpdatePeaks {
+                songWaveformCache.removeValue(forKey: songId)
+            }
             if isActiveSong {
                 tracks = hydratedItems.map { $0.0 }
+                if didUpdatePeaks {
+                    recalculateAggregateWaveform()
+                }
                 startAsyncHydrationForActiveSong(currentSong, generation: songSwitchGeneration)
             } else {
                 scheduleSlidingWindowRebalance()

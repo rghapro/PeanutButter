@@ -669,6 +669,7 @@ public final class MultitrackAudioEngine: ObservableObject {
     var isApplyingUndoRedo: Bool = false
     var undoRecentOrphanBuffers: [(trackId: UUID, buffer: AVAudioPCMBuffer)] = []
     var cloudSetlistsCancellable: AnyCancellable? = nil
+    private var activeCloudSetlistWatchCancellable: AnyCancellable? = nil
 
     @Published public var currentSongIndex: Int = 0
     @Published public var isEngineRunning: Bool = false
@@ -1027,6 +1028,7 @@ public final class MultitrackAudioEngine: ObservableObject {
     var sessionHydrationTask: Task<Void, Never>? = nil
     var sessionHydrationGeneration: Int = 0
     var isSessionHydrationActive: Bool = false
+    @Published public var isLoadingSessionMetadata: Bool = false
     
     public init() {
         self.audioEngine = AVAudioEngine()
@@ -1118,6 +1120,13 @@ public final class MultitrackAudioEngine: ObservableObject {
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] items in
                     self?.updateCloudSetlistUpdateFlag(from: items)
+                }
+            self?.activeCloudSetlistWatchCancellable = self?.$currentSessionURL
+                .map { $0?.standardizedFileURL }
+                .removeDuplicates()
+                .receive(on: DispatchQueue.main)
+                .sink { url in
+                    LibraryBrowserManager.shared.watchActiveCloudSetlist(url: url)
                 }
             LibraryBrowserManager.shared.refreshSetlists()
         }
@@ -2088,13 +2097,14 @@ public final class MultitrackAudioEngine: ObservableObject {
         let clickBus = busses.first { $0.name.caseInsensitiveCompare("Click") == .orderedSame }
         let trackMuted: Bool = {
             guard let ct = clickTrack else { return false }
-            return anyTrackSoloed ? ((!ct.isSoloed && !ct.isSoloSafe) || ct.isMuted) : ct.isMuted
+            return anyTrackSoloed ? (ct.isSoloed ? false : (ct.isSoloSafe ? ct.isMuted : true)) : ct.isMuted
         }()
         let busMuted: Bool = {
             guard let b = clickBus else { return anyBusSoloed }
-            return anyBusSoloed ? ((!b.isSoloed && !b.isSoloSafe) || b.isMuted) : b.isMuted
+            return anyBusSoloed ? (b.isSoloed ? false : (b.isSoloSafe ? b.isMuted : true)) : b.isMuted
         }()
-        if trackMuted || busMuted {
+        let effectiveMute = (clickTrack?.isSoloed == true) ? (anyBusSoloed && busMuted) : (trackMuted || busMuted)
+        if effectiveMute {
             zeroClick()
             return
         }
@@ -2836,7 +2846,7 @@ public final class MultitrackAudioEngine: ObservableObject {
             )
         }
         if targetBusLower == "pad" {
-            let busMuted = anyBusSoloed ? (!bus.isSoloed || bus.isMuted) : bus.isMuted
+            let busMuted = anyBusSoloed ? (bus.isSoloed ? false : (bus.isSoloSafe ? bus.isMuted : true)) : bus.isMuted
             padPlayer.setBusGain(busMuted ? 0.0 : bus.linearGain)
         }
         if !gainsToUpdate.isEmpty {
@@ -2860,19 +2870,19 @@ public final class MultitrackAudioEngine: ObservableObject {
             }
         }
 
-        // 1. Track-level mute / solo / solo-safe
+        // 1. Track-level mute / solo / solo-safe (Solo overrides Mute)
         let trackMuted: Bool
         if anyTrackSoloed {
-            trackMuted = (!track.isSoloed && !track.isSoloSafe) || track.isMuted
+            trackMuted = track.isSoloed ? false : (track.isSoloSafe ? track.isMuted : true)
         } else {
             trackMuted = track.isMuted
         }
 
-        // 2. Bus-level mute / solo / solo-safe
+        // 2. Bus-level mute / solo / solo-safe (Solo overrides Mute)
         let busMuted: Bool
         if let b = bus {
             if anyBusSoloed {
-                busMuted = (!b.isSoloed && !b.isSoloSafe) || b.isMuted
+                busMuted = b.isSoloed ? false : (b.isSoloSafe ? b.isMuted : true)
             } else {
                 busMuted = b.isMuted
             }
@@ -2880,7 +2890,7 @@ public final class MultitrackAudioEngine: ObservableObject {
             busMuted = anyBusSoloed
         }
 
-        let effectiveMute = trackMuted || busMuted
+        let effectiveMute = track.isSoloed ? (anyBusSoloed && busMuted) : (trackMuted || busMuted)
 
         var gain = effectiveMute ? 0.0 : track.linearGain
         if let b = bus {
@@ -2966,8 +2976,9 @@ public final class MultitrackAudioEngine: ObservableObject {
         padPlayer.setTargetOutputChannels(left: padL, right: padR)
         
         // Update ambient Pad Player channel fader gain (channel strip feeding into Pad bus)
+        let padChannelIsMuted = anyTrackSoloed ? !padChannelSoloed : padChannelMuted
         let padChannelGain: Float
-        if padChannelMuted || (anyTrackSoloed && !padChannelSoloed) {
+        if padChannelIsMuted {
             padChannelGain = 0.0
         } else if padChannelVolume <= 0.01 {
             padChannelGain = 0.0
@@ -2984,7 +2995,7 @@ public final class MultitrackAudioEngine: ObservableObject {
         
         // Update ambient Pad Player bus gain
         if let padBus = busses.first(where: { $0.name.lowercased() == "pad" }) {
-            let busMuted = anyBusSoloed ? (!padBus.isSoloed || padBus.isMuted) : padBus.isMuted
+            let busMuted = anyBusSoloed ? (padBus.isSoloed ? false : (padBus.isSoloSafe ? padBus.isMuted : true)) : padBus.isMuted
             padPlayer.setBusGain(busMuted ? 0.0 : padBus.linearGain)
         } else {
             padPlayer.setBusGain(anyBusSoloed ? 0.0 : 1.0)

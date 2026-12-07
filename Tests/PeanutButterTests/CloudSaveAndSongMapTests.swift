@@ -565,4 +565,206 @@ struct CloudSaveAndSongMapTests {
             #expect(abs(status.currentSeconds - expectedSeconds) < 1e-6)
         }
     }
+
+    @Test
+    func compositeWaveformPreviewRoundTripAndBackwardsCompat() throws {
+        let t1 = StemTrack(name: "Drums", role: .stem)
+        t1.waveformPeaks = [0.0, 0.25, 0.5, 0.75, 1.0]
+        let t2 = StemTrack(name: "Muted Pad", role: .stem, isMuted: true)
+        t2.waveformPeaks = [1.0, 1.0, 1.0, 1.0, 1.0]
+
+        let encoded = SongPackageMetadata.encodeCompositePreview(from: [t1, t2], peaksByTrackId: [:])
+        #expect(encoded?.count == 4000)
+
+        let decoded = SongPackageMetadata.decodeCompositePreview(encoded)
+        #expect(decoded.count == 4000)
+        #expect(abs(decoded[0] - 0.0) < 0.01)
+        #expect(abs(decoded[3999] - 1.0) < 0.01)
+
+        // Verify JSON backwards compatibility when compositeWaveformPreviewData is nil
+        let meta = SongPackageMetadata(
+            id: UUID(),
+            title: "Preview Song",
+            artist: "Band",
+            bpm: 120.0,
+            timeSignatureNumerator: 4,
+            timeSignatureDenominator: 4,
+            musicalKey: "C",
+            sections: [],
+            tracks: [],
+            compositeWaveformPreviewData: encoded
+        )
+        let data = try JSONEncoder().encode(meta)
+        let decodedMeta = try JSONDecoder().decode(SongPackageMetadata.self, from: data)
+        #expect(decodedMeta.compositeWaveformPreviewData == encoded)
+    }
+
+    @Test
+    func hasMeaningfulSetlistChangesDetectsDifferencesAndIgnoresIdentical() {
+        let rev1 = UUID()
+        let rev2 = UUID()
+        let now = Date()
+        let url = URL(fileURLWithPath: "/tmp/Sunday.pbsession")
+        let base = SetlistLibraryItem(
+            id: url,
+            url: url,
+            name: "Sunday",
+            songCount: 4,
+            formattedDate: "Dec 7, 2026",
+            formattedDuration: "20:00",
+            artworks: [],
+            modifiedDate: now,
+            source: .cloud,
+            isDownloaded: true,
+            hasCloudUpdate: false,
+            changeDescription: nil,
+            hasUnresolvedServerUpdate: false,
+            lastSavedRevisionId: rev1,
+            lastSavedByDeviceId: "dev-a"
+        )
+        let identical = SetlistLibraryItem(
+            id: url,
+            url: url,
+            name: "Sunday",
+            songCount: 4,
+            formattedDate: "Dec 7, 2026",
+            formattedDuration: "20:00",
+            artworks: [],
+            modifiedDate: now,
+            source: .cloud,
+            isDownloaded: true,
+            hasCloudUpdate: false,
+            changeDescription: nil,
+            hasUnresolvedServerUpdate: false,
+            lastSavedRevisionId: rev1,
+            lastSavedByDeviceId: "dev-a"
+        )
+        #expect(LibraryBrowserManager.hasMeaningfulSetlistChanges(old: [base], new: [identical]) == false)
+
+        let updatedFlag = SetlistLibraryItem(
+            id: url,
+            url: url,
+            name: "Sunday",
+            songCount: 4,
+            formattedDate: "Dec 7, 2026",
+            formattedDuration: "20:00",
+            artworks: [],
+            modifiedDate: now,
+            source: .cloud,
+            isDownloaded: true,
+            hasCloudUpdate: true,
+            changeDescription: nil,
+            hasUnresolvedServerUpdate: true,
+            lastSavedRevisionId: rev1,
+            lastSavedByDeviceId: "dev-a"
+        )
+        #expect(LibraryBrowserManager.hasMeaningfulSetlistChanges(old: [base], new: [updatedFlag]) == true)
+
+        let updatedRev = SetlistLibraryItem(
+            id: url,
+            url: url,
+            name: "Sunday",
+            songCount: 4,
+            formattedDate: "Dec 7, 2026",
+            formattedDuration: "20:00",
+            artworks: [],
+            modifiedDate: now,
+            source: .cloud,
+            isDownloaded: true,
+            hasCloudUpdate: false,
+            changeDescription: nil,
+            hasUnresolvedServerUpdate: false,
+            lastSavedRevisionId: rev2,
+            lastSavedByDeviceId: "dev-b"
+        )
+        #expect(LibraryBrowserManager.hasMeaningfulSetlistChanges(old: [base], new: [updatedRev]) == true)
+
+        let updatedCount = SetlistLibraryItem(
+            id: url,
+            url: url,
+            name: "Sunday",
+            songCount: 5,
+            formattedDate: "Dec 7, 2026",
+            formattedDuration: "20:00",
+            artworks: [],
+            modifiedDate: now,
+            source: .cloud,
+            isDownloaded: true,
+            hasCloudUpdate: false,
+            changeDescription: nil,
+            hasUnresolvedServerUpdate: false,
+            lastSavedRevisionId: rev1,
+            lastSavedByDeviceId: "dev-a"
+        )
+        #expect(LibraryBrowserManager.hasMeaningfulSetlistChanges(old: [base], new: [updatedCount]) == true)
+    }
+
+    @Test
+    func packageModificationDateReflectsImmediateSessionJsonUpdate() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("pb_moddate_test_\(UUID().uuidString)", isDirectory: true)
+        let pkgURL = tempRoot.appendingPathComponent("TestSet.pbsession", isDirectory: true)
+        try fm.createDirectory(at: pkgURL, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let jsonURL = pkgURL.appendingPathComponent("session.json")
+        try Data("{\"v\":1}".utf8).write(to: jsonURL)
+        let t1 = Date(timeIntervalSince1970: 1_700_000_000)
+        try fm.setAttributes([.modificationDate: t1], ofItemAtPath: pkgURL.path)
+        try fm.setAttributes([.modificationDate: t1], ofItemAtPath: jsonURL.path)
+        let firstDate = LibraryBrowserManager.packageModificationDate(at: pkgURL)
+        #expect(abs(firstDate.timeIntervalSince(t1)) < 1.0)
+
+        let t2 = Date(timeIntervalSince1970: 1_700_000_120)
+        try Data("{\"v\":2}".utf8).write(to: jsonURL)
+        try fm.setAttributes([.modificationDate: t2], ofItemAtPath: jsonURL.path)
+        let secondDate = LibraryBrowserManager.packageModificationDate(at: pkgURL)
+        #expect(secondDate > firstDate)
+        #expect(abs(secondDate.timeIntervalSince(t2)) < 1.0)
+    }
+
+    @Test
+    func recursiveFSEventWatcherDetectsNestedSessionJsonWrite() async throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("pb_fsevents_test_\(UUID().uuidString)", isDirectory: true)
+        let pkgURL = tempRoot.appendingPathComponent("NestedSet.pbsession", isDirectory: true)
+        try fm.createDirectory(at: pkgURL, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        final class FlagBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var paths: [String] = []
+            func append(_ newPaths: [String]) {
+                lock.lock()
+                paths.append(contentsOf: newPaths)
+                lock.unlock()
+            }
+            func sawSessionJson() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return paths.contains { $0.hasSuffix("session.json") || $0.contains("NestedSet.pbsession") }
+            }
+        }
+
+        let box = FlagBox()
+        let watcher = RecursiveDirectoryFSEventWatcher(rootURL: tempRoot, latency: 0.05) { paths in
+            box.append(paths)
+        }
+        #expect(watcher != nil)
+        defer { watcher?.stop() }
+
+        try await Task.sleep(nanoseconds: 150_000_000)
+        let jsonURL = pkgURL.appendingPathComponent("session.json")
+        try Data("{\"updated\":true}".utf8).write(to: jsonURL)
+
+        var detected = false
+        for _ in 0..<40 {
+            if box.sawSessionJson() {
+                detected = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        #expect(detected == true)
+    }
 }

@@ -237,4 +237,60 @@ struct JellyTrimSplitSectionTests {
         #expect(engine.transportPosition.currentTimeSignatureNumerator == 6)
         #expect(engine.transportPosition.currentTimeSignatureDenominator == 8)
     }
+
+    @Test
+    @MainActor
+    func displayTimeAndSongTimeRoundTripWithLeadingAndTrailingTrim() throws {
+        let engine = MultitrackAudioEngine()
+        engine.cancelAllSessionBackgroundTasks()
+        defer { engine.clearAllTracks() }
+
+        // Section 0 ("Count In"): 8 beats @ 120 BPM = 4.0s baseDuration, first 4 beats (2.0s) trimmed off
+        var countIn = SongSection(
+            name: "Count In",
+            startTime: 0.0,
+            audioStartTime: 2.0,
+            duration: 2.0,
+            startMeasure: 1,
+            measureCount: 1
+        )
+        countIn.originalDuration = 4.0
+        countIn.originalAudioStartTime = 0.0
+        countIn.leadingTrimDuration = 2.0
+        let verse = SongSection(
+            name: "Verse 1",
+            startTime: 2.0,
+            audioStartTime: 4.0,
+            duration: 8.0,
+            startMeasure: 2,
+            measureCount: 4
+        )
+
+        let song = Song(
+            title: "Calm Christmas",
+            artist: "Band",
+            bpm: 120.0,
+            timeSignatureNumerator: 4,
+            timeSignatureDenominator: 4,
+            sections: [countIn, verse]
+        )
+        engine.currentSetlist = Setlist(name: "Test Set", songs: [song])
+        engine.currentSongIndex = 0
+        engine.currentSong = song
+
+        // Enter Edit Mode (Song Sections / Setlist Song Map)
+        engine.isEditDrawerOpen = true
+        engine.selectedEditDrawerItem = .songSections
+        #expect(engine.isEditingArrangement)
+
+        // Expanded displaySections should show the full 4.0s Count In starting at 0.0
+        #expect(abs((engine.displaySections.first?.duration ?? 0) - 4.0) < 0.001)
+        #expect(abs(engine.displayTimeForSongPosition(0.0) - 2.0) < 0.001)
+
+        // Scrolling back into the leading trimmed beats (0.0s .. 2.0s) maps cleanly to songTime 0.0
+        #expect(abs(engine.songTimeForDisplayPosition(0.0) - 0.0) < 0.001)
+        #expect(abs(engine.songTimeForDisplayPosition(1.0) - 0.0) < 0.001)
+        // Scrolling to 2.5s in display coordinates maps to 0.5s in active song coordinates
+        #expect(abs(engine.songTimeForDisplayPosition(2.5) - 0.5) < 0.001)
+    }
 }

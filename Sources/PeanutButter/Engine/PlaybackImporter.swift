@@ -126,6 +126,78 @@ public struct PlaybackUniqueSong: Identifiable, Hashable {
     }
 }
 
+public struct LibrarySongCandidate: Identifiable, Hashable, Sendable {
+    public let id: URL
+    public let url: URL
+    public let title: String
+    public let artist: String
+    public let bpm: Double
+    public let originalBPM: Double
+    public let timeSignatureNumerator: Int
+    public let timeSignatureDenominator: Int
+    public let musicalKey: String
+    public let source: LibrarySource
+    public let isDownloaded: Bool
+    public let playbackContentKey: String?
+
+    public init(
+        id: URL? = nil,
+        url: URL,
+        title: String,
+        artist: String,
+        bpm: Double,
+        originalBPM: Double? = nil,
+        timeSignatureNumerator: Int = 4,
+        timeSignatureDenominator: Int = 4,
+        musicalKey: String = "C",
+        source: LibrarySource,
+        isDownloaded: Bool = true,
+        playbackContentKey: String? = nil
+    ) {
+        self.id = id ?? url
+        self.url = url
+        self.title = title
+        self.artist = artist
+        self.bpm = bpm
+        self.originalBPM = originalBPM ?? bpm
+        self.timeSignatureNumerator = timeSignatureNumerator
+        self.timeSignatureDenominator = timeSignatureDenominator
+        self.musicalKey = musicalKey
+        self.source = source
+        self.isDownloaded = isDownloaded
+        self.playbackContentKey = playbackContentKey
+    }
+
+    public var displaySubtitle: String {
+        var parts: [String] = [source.rawValue]
+        if !artist.isEmpty {
+            parts.append(artist)
+        }
+        let refBPM = originalBPM > 0 ? originalBPM : bpm
+        if refBPM > 0 {
+            parts.append("\(Int(refBPM.rounded())) BPM")
+        }
+        if !musicalKey.isEmpty {
+            parts.append("Key \(musicalKey)")
+        }
+        return parts.joined(separator: " • ")
+    }
+}
+
+public enum LibraryMatchConfidence: Equatable, Sendable {
+    case none
+    case high
+    case ambiguous
+}
+
+public struct LibraryMatchScore: Sendable {
+    public let score: Double
+    public let isExactContentKey: Bool
+    public let titleMatches: Bool
+    public let artistMatches: Bool
+    public let bpmClose: Bool
+}
+
 public struct PlaybackSongMatch: Identifiable {
     public let song: PlaybackUniqueSong
     public var matchedFolderURL: URL?
@@ -133,8 +205,20 @@ public struct PlaybackSongMatch: Identifiable {
     public var trackFileMatches: [Int64: URL]
     /// Cached audio files inside matchedFolderURL for manual dropdown selection
     public var availableAudioFiles: [URL]
+    /// Matched Cloud or Local Song Library item (Option A base song)
+    public var matchedLibrarySong: LibrarySongCandidate? = nil
+    public var libraryMatchConfidence: LibraryMatchConfidence = .none
+    public var libraryCandidates: [LibrarySongCandidate] = []
     
     public var id: String { song.id }
+
+    public var hasLibraryMatch: Bool {
+        matchedLibrarySong != nil
+    }
+
+    public var isAudioSatisfied: Bool {
+        song.isClickAndPad || matchedLibrarySong != nil || matchedFolderURL != nil || song.needsAudioCount == 0
+    }
     
     public var tracksNeedingUserAudio: [PlaybackTrackSlot] {
         if song.isClickAndPad { return [] }
@@ -944,6 +1028,358 @@ public final class PlaybackImporter {
         return slots
     }
     
+    // MARK: - Cloud & Local Song Library Matching (Option A)
+
+    private static let editionTokens: Set<String> = [
+        "live", "studio", "acoustic", "radio", "reimagined", "sessions", "session",
+        "spanish", "espanol", "remix", "instrumental", "unplugged", "deluxe", "encore"
+    ]
+
+    public func loadLibrarySongCandidates(cloudSongsDir: URL?, localSongsDir: URL) -> [LibrarySongCandidate] {
+        var results: [LibrarySongCandidate] = []
+        if let cloudDir = cloudSongsDir {
+            results.append(contentsOf: scanLibrarySongCandidates(in: cloudDir, source: .cloud))
+        }
+        results.append(contentsOf: scanLibrarySongCandidates(in: localSongsDir, source: .local))
+        return results.sorted { a, b in
+            if a.source != b.source {
+                return a.source == .cloud
+            }
+            return a.title.localizedCaseInsensitiveCompare(b.title) == .orderedAscending
+        }
+    }
+
+    private func scanLibrarySongCandidates(in directory: URL, source: LibrarySource) -> [LibrarySongCandidate] {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: directory.path),
+              let items = try? fm.contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+              ) else {
+            return []
+        }
+
+        var candidates: [LibrarySongCandidate] = []
+        for url in items {
+            let ext = url.pathExtension.lowercased()
+            guard ext == "pbsong" || ext == "multitrack" else { continue }
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
+            let downloaded = LibraryBrowserManager.checkIsDownloaded(at: url)
+
+            var jsonData: Data? = nil
+            if isDir.boolValue {
+                let jsonURL = url.appendingPathComponent("song.json")
+                if source == .cloud && !LibraryBrowserManager.checkIsDownloaded(at: jsonURL) {
+                    LibraryBrowserManager.triggerCloudDownload(at: jsonURL)
+                }
+                jsonData = try? Data(contentsOf: jsonURL)
+            } else if downloaded {
+                let tempDir = fm.temporaryDirectory.appendingPathComponent("pb_lib_scan_\(UUID().uuidString)")
+                defer { try? fm.removeItem(at: tempDir) }
+                try? PlaybackFileManager.shared.unzipSelectedEntries(
+                    archiveURL: url,
+                    entryPatterns: ["song.json"],
+                    toFolderURL: tempDir,
+                    requiredRelativeFile: "song.json"
+                )
+                jsonData = try? Data(contentsOf: tempDir.appendingPathComponent("song.json"))
+            }
+
+            if let data = jsonData,
+               let meta = try? JSONDecoder().decode(SongPackageMetadata.self, from: data) {
+                let title = meta.title.isEmpty ? url.deletingPathExtension().lastPathComponent : meta.title
+                candidates.append(LibrarySongCandidate(
+                    url: url,
+                    title: title,
+                    artist: meta.artist,
+                    bpm: meta.bpm,
+                    originalBPM: meta.originalBPM,
+                    timeSignatureNumerator: meta.timeSignatureNumerator,
+                    timeSignatureDenominator: meta.timeSignatureDenominator,
+                    musicalKey: meta.musicalKey,
+                    source: source,
+                    isDownloaded: downloaded,
+                    playbackContentKey: meta.playbackContentKey
+                ))
+            }
+        }
+        return candidates
+    }
+
+    private func normalizedSongText(_ raw: String) -> String {
+        let folded = raw.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+        let allowed = folded.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) ? Character($0) : " " }
+        return String(allowed)
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+    }
+
+    private func splitTitleAndEditions(_ raw: String) -> (base: String, editions: Set<String>) {
+        var working = raw
+        var editions = Set<String>()
+
+        if let parenRegex = try? NSRegularExpression(pattern: #"\(([^)]*)\)|\[([^\]]*)\]"#) {
+            let ns = working as NSString
+            let matches = parenRegex.matches(in: working, range: NSRange(location: 0, length: ns.length))
+            for m in matches.reversed() {
+                let inner = ns.substring(with: m.range)
+                let tokens = normalizedSongText(inner).split(separator: " ").map(String.init)
+                let foundEditions = tokens.filter { Self.editionTokens.contains($0) }
+                if !foundEditions.isEmpty {
+                    editions.formUnion(foundEditions)
+                    working = (working as NSString).replacingCharacters(in: m.range, with: " ")
+                }
+            }
+        }
+
+        let normTokens = normalizedSongText(working).split(separator: " ").map(String.init)
+        var baseTokens: [String] = []
+        for token in normTokens {
+            if Self.editionTokens.contains(token) && !baseTokens.isEmpty {
+                editions.insert(token)
+            } else {
+                baseTokens.append(token)
+            }
+        }
+        return (baseTokens.joined(separator: " "), editions)
+    }
+
+    private func normalizedArtistTokens(_ raw: String) -> [String] {
+        let cleaned = normalizedSongText(raw)
+        let ignore: Set<String> = ["feat", "ft", "featuring", "and", "with", "the"]
+        return cleaned.split(separator: " ").map(String.init).filter { !ignore.contains($0) }
+    }
+
+    private func artistsMatch(_ a: String, _ b: String) -> Bool {
+        let na = normalizedSongText(a)
+        let nb = normalizedSongText(b)
+        guard !na.isEmpty && !nb.isEmpty else { return false }
+        if na == nb || na.contains(nb) || nb.contains(na) { return true }
+        let ta = Set(normalizedArtistTokens(a))
+        let tb = Set(normalizedArtistTokens(b))
+        guard !ta.isEmpty && !tb.isEmpty else { return false }
+        let overlap = ta.intersection(tb).count
+        let minCount = min(ta.count, tb.count)
+        return overlap > 0 && Double(overlap) / Double(minCount) >= 0.6
+    }
+
+    public func scoreLibraryCandidate(_ candidate: LibrarySongCandidate, for song: PlaybackUniqueSong) -> LibraryMatchScore {
+        if let candKey = candidate.playbackContentKey, !candKey.isEmpty, candKey == song.id {
+            return LibraryMatchScore(
+                score: 1000.0 + (candidate.source == .cloud ? 4.0 : 0.0),
+                isExactContentKey: true,
+                titleMatches: true,
+                artistMatches: true,
+                bpmClose: true
+            )
+        }
+
+        let songFull = normalizedSongText(song.title)
+        let candFull = normalizedSongText(candidate.title)
+        guard !songFull.isEmpty && !candFull.isEmpty else {
+            return LibraryMatchScore(score: 0, isExactContentKey: false, titleMatches: false, artistMatches: false, bpmClose: false)
+        }
+
+        let songSplit = splitTitleAndEditions(song.title)
+        let candSplit = splitTitleAndEditions(candidate.title)
+
+        var score: Double = 0
+        var titleMatches = false
+
+        if songFull == candFull {
+            score += 100.0
+            titleMatches = true
+        } else if !songSplit.base.isEmpty && songSplit.base == candSplit.base {
+            score += 80.0
+            titleMatches = true
+            if !songSplit.editions.isEmpty || !candSplit.editions.isEmpty {
+                if songSplit.editions == candSplit.editions {
+                    score += 15.0
+                } else if !songSplit.editions.isEmpty && !candSplit.editions.isEmpty {
+                    score -= 15.0
+                }
+            }
+        } else {
+            let sTokens = Set(songSplit.base.split(separator: " ").map(String.init))
+            let cTokens = Set(candSplit.base.split(separator: " ").map(String.init))
+            let unionCount = sTokens.union(cTokens).count
+            let overlap = sTokens.intersection(cTokens).count
+            if unionCount > 0 && Double(overlap) / Double(unionCount) >= 0.85 {
+                score += 65.0
+                titleMatches = true
+            } else {
+                return LibraryMatchScore(score: 0, isExactContentKey: false, titleMatches: false, artistMatches: false, bpmClose: false)
+            }
+        }
+
+        let hasBothArtists = !normalizedSongText(song.artist).isEmpty && !normalizedSongText(candidate.artist).isEmpty
+        let artistMatches = hasBothArtists && artistsMatch(song.artist, candidate.artist)
+        if hasBothArtists {
+            score += artistMatches ? 50.0 : -35.0
+        }
+
+        let candBPM = candidate.originalBPM > 0 ? candidate.originalBPM : candidate.bpm
+        let bpmDiff = abs(candBPM - song.bpm)
+        let halfDoubleDiff = min(abs(candBPM * 2.0 - song.bpm), abs(candBPM * 0.5 - song.bpm))
+        let effectiveBPMDiff = min(bpmDiff, halfDoubleDiff)
+        let bpmClose = effectiveBPMDiff <= 5.0
+        if effectiveBPMDiff <= 2.0 {
+            score += 25.0
+        } else if effectiveBPMDiff <= 5.0 {
+            score += 10.0
+        } else if effectiveBPMDiff > 8.0 {
+            score -= 20.0
+        }
+
+        if candidate.timeSignatureNumerator == song.timeSignatureNumerator &&
+            candidate.timeSignatureDenominator == song.timeSignatureDenominator {
+            score += 10.0
+        } else {
+            score -= 15.0
+        }
+
+        if !song.musicalKey.isEmpty && !candidate.musicalKey.isEmpty &&
+            song.musicalKey.caseInsensitiveCompare(candidate.musicalKey) == .orderedSame {
+            score += 5.0
+        }
+
+        if candidate.source == .cloud {
+            score += 4.0
+        }
+
+        return LibraryMatchScore(
+            score: max(0, score),
+            isExactContentKey: false,
+            titleMatches: titleMatches,
+            artistMatches: artistMatches,
+            bpmClose: bpmClose
+        )
+    }
+
+    private func isSameSongDifferentSource(_ a: LibrarySongCandidate, _ b: LibrarySongCandidate) -> Bool {
+        guard a.source != b.source else { return false }
+        let ta = normalizedSongText(a.title)
+        let tb = normalizedSongText(b.title)
+        guard ta == tb else { return false }
+        let aa = normalizedSongText(a.artist)
+        let ab = normalizedSongText(b.artist)
+        guard aa == ab || aa.isEmpty || ab.isEmpty else { return false }
+        let bpmA = a.originalBPM > 0 ? a.originalBPM : a.bpm
+        let bpmB = b.originalBPM > 0 ? b.originalBPM : b.bpm
+        return abs(bpmA - bpmB) <= 1.0
+    }
+
+    public func matchLibrarySongs(
+        for songs: [PlaybackUniqueSong],
+        candidates: [LibrarySongCandidate],
+        fallbackFolderRoot: URL?
+    ) -> [PlaybackSongMatch] {
+        let needsDiskScan = fallbackFolderRoot != nil && songs.contains { !$0.isClickAndPad }
+        let candidateFolders = (needsDiskScan ? fallbackFolderRoot.map { collectAudioFolders(under: $0) } : nil) ?? []
+
+        return songs.map { song in
+            if song.isClickAndPad {
+                return buildMatchState(for: song, folderURL: nil)
+            }
+
+            let scored = candidates
+                .map { (candidate: $0, eval: scoreLibraryCandidate($0, for: song)) }
+                .filter { $0.eval.score > 0 }
+                .sorted { lhs, rhs in
+                    if lhs.eval.score != rhs.eval.score {
+                        return lhs.eval.score > rhs.eval.score
+                    }
+                    if lhs.candidate.source != rhs.candidate.source {
+                        return lhs.candidate.source == .cloud
+                    }
+                    return lhs.candidate.title.localizedCaseInsensitiveCompare(rhs.candidate.title) == .orderedAscending
+                }
+
+            let topRankedCandidates = Array(scored.prefix(6).map { $0.candidate })
+            if let top = scored.first {
+                let runnerUpDiff: Double? = scored.dropFirst().first(where: { !isSameSongDifferentSource(top.candidate, $0.candidate) })
+                    .map { top.eval.score - $0.eval.score }
+
+                let artistSatisfied = top.eval.artistMatches ||
+                    normalizedSongText(song.artist).isEmpty ||
+                    normalizedSongText(top.candidate.artist).isEmpty
+                let noCloseCompetitor = runnerUpDiff.map { $0 >= 25.0 } ?? true
+
+                let isHighConfidence = top.eval.isExactContentKey || (
+                    top.eval.score >= 120.0 &&
+                    top.eval.titleMatches &&
+                    artistSatisfied &&
+                    top.eval.bpmClose &&
+                    noCloseCompetitor
+                )
+
+                if isHighConfidence {
+                    return PlaybackSongMatch(
+                        song: song,
+                        matchedFolderURL: nil,
+                        trackFileMatches: [:],
+                        availableAudioFiles: [],
+                        matchedLibrarySong: top.candidate,
+                        libraryMatchConfidence: .high,
+                        libraryCandidates: topRankedCandidates
+                    )
+                }
+
+                if top.eval.score >= 60.0 {
+                    let bestFolder = fallbackFolderRoot != nil ? findBestMatchingFolder(for: song, in: candidateFolders) : nil
+                    var fallbackState = buildMatchState(for: song, folderURL: bestFolder)
+                    fallbackState.libraryMatchConfidence = .ambiguous
+                    fallbackState.libraryCandidates = topRankedCandidates
+                    return fallbackState
+                }
+            }
+
+            let bestFolder = fallbackFolderRoot != nil ? findBestMatchingFolder(for: song, in: candidateFolders) : nil
+            var state = buildMatchState(for: song, folderURL: bestFolder)
+            state.libraryCandidates = topRankedCandidates
+            return state
+        }
+    }
+
+    public func buildSongFromLibraryMatch(
+        libraryCandidate: LibrarySongCandidate,
+        targetKey: String,
+        targetBPM: Double,
+        contentKey: String,
+        transitionType: SongTransitionType? = nil,
+        continuePad: Bool? = nil,
+        endFadeOutEnabled: Bool? = nil
+    ) throws -> (song: Song, tracks: [StemTrack], buffers: [UUID: AVAudioPCMBuffer]) {
+        let loaded = try PlaybackFileManager.shared.loadSongPackage(from: libraryCandidate.url)
+        var song = loaded.song
+        if !targetKey.isEmpty {
+            song.transposeSemitones = computeSemitoneDelta(from: song.musicalKey, to: targetKey)
+        }
+        if targetBPM > 0 && abs(targetBPM - song.bpm) > 0.25 {
+            song.bpm = targetBPM
+        }
+        if let transitionType {
+            song.transitionType = transitionType
+        }
+        if let continuePad {
+            song.continuePad = continuePad
+        }
+        if let endFadeOutEnabled {
+            song.endFadeOutEnabled = endFadeOutEnabled
+        }
+        if song.playbackContentKey == nil || song.playbackContentKey?.isEmpty == true {
+            song.playbackContentKey = contentKey
+        }
+        if song.sourceSongId == nil {
+            song.sourceSongId = song.id
+        }
+        let tracks = loaded.tracks.map { $0.0 }
+        let buffers = Dictionary(uniqueKeysWithValues: loaded.tracks.map { ($0.0.id, $0.1) })
+        return (song: song, tracks: tracks, buffers: buffers)
+    }
+
     // MARK: - Smart Folder & Track Auto-Matching
     
     public func scanAudioLibrary(rootURL: URL, for songs: [PlaybackUniqueSong]) -> [PlaybackSongMatch] {
@@ -1424,6 +1860,10 @@ public final class PlaybackImporter {
                     to: destURL,
                     asDirectoryPackage: true
                 )
+                if LibraryBrowserManager.isURLInCloudLibrary(setlistsDir),
+                   let cloudRoot = LibraryBrowserManager.cloudRootDirectoryURL {
+                    JellyCloudMirror.shared.mirrorSetlistAsync(setlist, cloudRoot: cloudRoot)
+                }
                 importedURLs.append(destURL)
                 
                 if alsoSaveSongsToLibrary {
@@ -1432,6 +1872,10 @@ public final class PlaybackImporter {
                             item.song.artist.isEmpty &&
                             (item.song.autoInfiniteLoop || item.song.title.lowercased().hasPrefix("click"))
                         if isClickAndPad { continue }
+                        if let ck = item.song.playbackContentKey,
+                           matchByContentKey[ck]?.matchedLibrarySong != nil {
+                            continue
+                        }
                         
                         let dedupeKey = "\(item.song.title.lowercased())|\(item.song.artist.lowercased())|\(Int(item.song.bpm.rounded()))"
                         guard !savedLibrarySongKeys.contains(dedupeKey) else { continue }
@@ -1470,10 +1914,10 @@ public final class PlaybackImporter {
     public static func mapPlaybackTransition(_ storedTransition: Int, fallback: SongTransitionType = .cueNextSong) -> SongTransitionType {
         switch storedTransition {
         case 0: return .cueNextSong
-        case 1: return .autoLink
+        case 1: return .stayInSong
         case 2: return .overlap
         case 3: return .crossfade
-        case 4: return .stayInSong
+        case 4: return .autoLink
         case 5: return .cueFirstSong
         default: return fallback
         }
@@ -1699,6 +2143,23 @@ public final class PlaybackImporter {
             
             let contentKey = Self.makeContentKey(contentTypeId: contentTypeId, contentId: contentId, title: title, artist: artist)
             let songMatch = matchByContentKey[contentKey]
+            let requestedTargetKey = keyMap[keyId] ?? keyMap[origKeyId] ?? keyMap[officialKeyId] ?? "C"
+
+            if let libCandidate = songMatch?.matchedLibrarySong {
+                do {
+                    return try buildSongFromLibraryMatch(
+                        libraryCandidate: libCandidate,
+                        targetKey: requestedTargetKey,
+                        targetBPM: bpm,
+                        contentKey: contentKey,
+                        transitionType: Self.mapPlaybackTransition(arrSettings?.storedTransition ?? 0, fallback: .cueNextSong),
+                        continuePad: arrSettings?.transitionContinuePad,
+                        endFadeOutEnabled: arrSettings?.endFade
+                    )
+                } catch {
+                    PeanutButterLog.storage.error("Failed loading matched library song \(libCandidate.url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                }
+            }
             
             let sections = arrPK.map { fetchSections(db: db, arrangementPK: $0, sectionMetaMap: sectionMetaMap, bpm: bpm) } ?? []
             
@@ -1874,7 +2335,8 @@ public final class PlaybackImporter {
                 clickQuarterVolume: subdivisions.quarterVol,
                 clickEighthVolume: subdivisions.eighthVol,
                 clickSixteenthVolume: subdivisions.sixteenthVol,
-                excludesClickAndGuide: excludesClickAndGuide
+                excludesClickAndGuide: excludesClickAndGuide,
+                playbackContentKey: contentKey
             )
             
             return (song: song, tracks: stemTracks, buffers: [:])

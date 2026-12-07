@@ -90,8 +90,9 @@ public final class PadPlayerEngine: ObservableObject, @unchecked Sendable {
     }
     
     public static let defaultKeyCrossfadeSeconds: Double = 4.0
+    public static let midSongKeyChangeCrossfadeSeconds: Double = 0.2
     private let loopCrossfadeSeconds: Double = 5.0
-    private let keyCrossfadeSeconds: Double = PadPlayerEngine.defaultKeyCrossfadeSeconds
+    private var activeKeyCrossfadeSeconds: Double = PadPlayerEngine.defaultKeyCrossfadeSeconds
     
     public init() {
         let savedIn = UserDefaults.standard.object(forKey: Self.fadeInDefaultsKey) as? Double
@@ -271,9 +272,25 @@ public final class PadPlayerEngine: ObservableObject, @unchecked Sendable {
 
     public func start(key: String, packId: String? = nil) {
         let normKey = AudioSampleBank.normalizeKeyForPad(key)
+        let resolvedPack = packId ?? PadLibraryManager.shared.activePackId
+
+        // If already playing the same key and pack (including mid-fade-out), reverse to fade in smoothly from current gain
+        os_unfair_lock_lock(&lock)
+        if renderIsPlaying && renderActiveKey == normKey && renderActivePackId == resolvedPack && activeBuffer != nil {
+            isFadingOut = false
+            if fadeGain < 1.0 {
+                isFadingIn = true
+            }
+            os_unfair_lock_unlock(&lock)
+            ensureHousekeepingTimerOnMain()
+            syncUIStateAndDrainRetiredBuffers()
+            return
+        }
+        os_unfair_lock_unlock(&lock)
+
         let fmt = processingFormat ?? AVAudioFormat(standardFormatWithSampleRate: 44100.0, channels: 2)!
         
-        guard let buffer = PadLibraryManager.shared.getPadBuffer(for: normKey, packId: packId, format: fmt) else {
+        guard let buffer = PadLibraryManager.shared.getPadBuffer(for: normKey, packId: resolvedPack, format: fmt) else {
             print("PadPlayerEngine: Failed to load sample for key \(normKey)")
             return
         }
@@ -281,11 +298,14 @@ public final class PadPlayerEngine: ObservableObject, @unchecked Sendable {
         
         os_unfair_lock_lock(&lock)
         
-        // If already playing the same key and same pack and fading out, reverse to fade in smoothly
-        if renderIsPlaying && renderActiveKey == normKey && renderActivePackId == packId {
+        // Re-check after buffer load in case state matched
+        if renderIsPlaying && renderActiveKey == normKey && renderActivePackId == resolvedPack && activeBuffer != nil {
             isFadingOut = false
-            isFadingIn = true
+            if fadeGain < 1.0 {
+                isFadingIn = true
+            }
             os_unfair_lock_unlock(&lock)
+            ensureHousekeepingTimerOnMain()
             syncUIStateAndDrainRetiredBuffers()
             return
         }
@@ -294,7 +314,7 @@ public final class PadPlayerEngine: ObservableObject, @unchecked Sendable {
         if renderIsPlaying && activeBuffer != nil {
             let displacedNext = nextBuffer
             renderActiveKey = normKey
-            renderActivePackId = packId
+            renderActivePackId = resolvedPack
             nextBuffer = buffer
             nextBufferLength = Int64(buffer.frameLength)
             if let ch = buffer.floatChannelData {
@@ -305,11 +325,16 @@ public final class PadPlayerEngine: ObservableObject, @unchecked Sendable {
                 nextDataR = nil
             }
             nextFrame = 0
+            activeKeyCrossfadeSeconds = Self.defaultKeyCrossfadeSeconds
             isKeyCrossfading = true
             keyCrossfadeProgress = 0.0
             isFadingOut = false
+            if fadeGain < 1.0 {
+                isFadingIn = true
+            }
             os_unfair_lock_unlock(&lock)
             _ = displacedNext
+            ensureHousekeepingTimerOnMain()
             syncUIStateAndDrainRetiredBuffers()
             return
         }
@@ -318,7 +343,7 @@ public final class PadPlayerEngine: ObservableObject, @unchecked Sendable {
         let displacedActive = activeBuffer
         let displacedNext = nextBuffer
         renderActiveKey = normKey
-        renderActivePackId = packId ?? PadLibraryManager.shared.activePackId
+        renderActivePackId = resolvedPack
         activeBuffer = buffer
         activeBufferLength = Int64(buffer.frameLength)
         if let ch = buffer.floatChannelData {
@@ -348,12 +373,24 @@ public final class PadPlayerEngine: ObservableObject, @unchecked Sendable {
         syncUIStateAndDrainRetiredBuffers()
     }
     
-    public func transitionToKey(_ key: String, packId: String? = nil) {
+    public func transitionToKey(_ key: String, packId: String? = nil, crossfadeDuration: Double? = nil) {
         let normKey = AudioSampleBank.normalizeKeyForPad(key)
         let resolvedPack = packId ?? PadLibraryManager.shared.activePackId
         os_unfair_lock_lock(&lock)
-        guard renderIsPlaying, (renderActiveKey != normKey || renderActivePackId != resolvedPack) else {
+        guard renderIsPlaying else {
             os_unfair_lock_unlock(&lock)
+            return
+        }
+        if renderActiveKey == normKey && renderActivePackId == resolvedPack {
+            if isFadingOut || fadeGain < 1.0 {
+                isFadingOut = false
+                isFadingIn = true
+                os_unfair_lock_unlock(&lock)
+                ensureHousekeepingTimerOnMain()
+                syncUIStateAndDrainRetiredBuffers()
+            } else {
+                os_unfair_lock_unlock(&lock)
+            }
             return
         }
         os_unfair_lock_unlock(&lock)
@@ -378,8 +415,13 @@ public final class PadPlayerEngine: ObservableObject, @unchecked Sendable {
             nextDataR = nil
         }
         nextFrame = 0
+        activeKeyCrossfadeSeconds = max(0.02, crossfadeDuration ?? Self.defaultKeyCrossfadeSeconds)
         isKeyCrossfading = true
         keyCrossfadeProgress = 0.0
+        isFadingOut = false
+        if fadeGain < 1.0 {
+            isFadingIn = true
+        }
         os_unfair_lock_unlock(&lock)
         _ = displacedNext
         ensureHousekeepingTimerOnMain()
@@ -417,6 +459,7 @@ public final class PadPlayerEngine: ObservableObject, @unchecked Sendable {
             nextDataR = nil
         }
         nextFrame = 0
+        activeKeyCrossfadeSeconds = Self.defaultKeyCrossfadeSeconds
         isKeyCrossfading = true
         keyCrossfadeProgress = 0.0
         os_unfair_lock_unlock(&lock)
@@ -494,6 +537,7 @@ public final class PadPlayerEngine: ObservableObject, @unchecked Sendable {
         primaryFrame = 0
         crossfadeFrame = 0
         renderActiveKey = key
+        renderActivePackId = PadLibraryManager.shared.activePackId
         renderIsPlaying = true
         isFadingIn = false
         isFadingOut = false
@@ -502,6 +546,21 @@ public final class PadPlayerEngine: ObservableObject, @unchecked Sendable {
         _ = displacedActive
         _ = displacedNext
         ensureHousekeepingTimerOnMain()
+        syncUIStateAndDrainRetiredBuffers()
+    }
+
+    var currentFadeGainForTesting: Float {
+        os_unfair_lock_lock(&lock)
+        let g = fadeGain
+        os_unfair_lock_unlock(&lock)
+        return g
+    }
+
+    var isKeyCrossfadingForTesting: Bool {
+        os_unfair_lock_lock(&lock)
+        let fading = isKeyCrossfading
+        os_unfair_lock_unlock(&lock)
+        return fading
     }
     
     public var hasActiveAudioToRender: Bool {
@@ -542,7 +601,7 @@ public final class PadPlayerEngine: ObservableObject, @unchecked Sendable {
         let sampleRate = processingFormat?.sampleRate ?? 44100.0
         let fadeInStep = Float(1.0 / (max(0.05, fadeInSeconds) * sampleRate))
         let fadeOutStep = Float(1.0 / (max(0.05, fadeOutSeconds) * sampleRate))
-        let keyStep = Float(1.0 / (keyCrossfadeSeconds * sampleRate))
+        let keyStep = Float(1.0 / (max(0.02, activeKeyCrossfadeSeconds) * sampleRate))
         
         var crossfadeFrames = min(Int64(loopCrossfadeSeconds * sampleRate), max(1, curBufferLength / 3))
         var loopPoint = max(1, curBufferLength - crossfadeFrames)

@@ -452,17 +452,17 @@ extension MultitrackAudioEngine {
                 bus = busses.first { $0.name.lowercased() == autoBusName.lowercased() }
             }
             
-            let trackMuted = anyTrackSoloed ? ((!track.isSoloed && !track.isSoloSafe) || track.isMuted) : track.isMuted
+            let trackMuted = anyTrackSoloed ? (track.isSoloed ? false : (track.isSoloSafe ? track.isMuted : true)) : track.isMuted
             let busMuted: Bool
             if let b = bus {
                 let bLower = b.name.lowercased()
                 let rawBusMuted = currentAutoBusMuteNames.contains(bLower) ? (baseBusMutes[b.name] ?? b.isMuted) : b.isMuted
-                busMuted = anyBusSoloed ? ((!b.isSoloed && !b.isSoloSafe) || rawBusMuted) : rawBusMuted
+                busMuted = anyBusSoloed ? (b.isSoloed ? false : (b.isSoloSafe ? rawBusMuted : true)) : rawBusMuted
             } else {
                 busMuted = anyBusSoloed
             }
             
-            let effectiveMute = trackMuted || busMuted
+            let effectiveMute = track.isSoloed ? (anyBusSoloed && busMuted) : (trackMuted || busMuted)
             var gain = effectiveMute ? 0.0 : track.linearGain
             if let b = bus {
                 let bLower = b.name.lowercased()
@@ -1450,7 +1450,11 @@ extension MultitrackAudioEngine {
                 currentPadKey = normalizedKey
                 if isPadActive && padPlayer.isPlaying {
                     let targetPackId = currentSong.padPresetId ?? PadLibraryManager.shared.activePackId
-                    padPlayer.transitionToKey(normalizedKey, packId: targetPackId)
+                    padPlayer.transitionToKey(
+                        normalizedKey,
+                        packId: targetPackId,
+                        crossfadeDuration: PadPlayerEngine.midSongKeyChangeCrossfadeSeconds
+                    )
                 }
             }
         }
@@ -1906,7 +1910,7 @@ extension MultitrackAudioEngine {
         if activeSec.isIntroOrOutro {
             // Count In, Intro, or Outro: start pad if configured to play
             if currentSong.startPadWithSong || isPadActive {
-                if !padPlayer.isPlaying {
+                if !padPlayer.isPlaying || padPlayer.isFadingOutState {
                     let candidateKey = !currentSong.currentTransposedKey.isEmpty && currentSong.currentTransposedKey != "—" ? currentSong.currentTransposedKey : currentSong.musicalKey
                     let normalized = AudioSampleBank.normalizeKeyForPad(candidateKey)
                     currentPadKey = normalized
@@ -2248,7 +2252,7 @@ extension MultitrackAudioEngine {
         let anyBusSoloed = busses.contains { $0.isSoloed }
         let busMuted: Bool = {
             guard let b = clickBus else { return anyBusSoloed }
-            return anyBusSoloed ? ((!b.isSoloed && !b.isSoloSafe) || b.isMuted) : b.isMuted
+            return anyBusSoloed ? (b.isSoloed ? false : (b.isSoloSafe ? b.isMuted : true)) : b.isMuted
         }()
         let trackMuted = cachedTrack?.isMuted ?? false
         let effectiveMute = trackMuted || busMuted
@@ -2279,7 +2283,7 @@ extension MultitrackAudioEngine {
         let anyBusSoloed = busses.contains { $0.isSoloed }
         let busMuted: Bool = {
             guard let b = guideBus else { return anyBusSoloed }
-            return anyBusSoloed ? ((!b.isSoloed && !b.isSoloSafe) || b.isMuted) : b.isMuted
+            return anyBusSoloed ? (b.isSoloed ? false : (b.isSoloSafe ? b.isMuted : true)) : b.isMuted
         }()
         let trackMuted = cachedTrack?.isMuted ?? false
         let effectiveMute = trackMuted || busMuted

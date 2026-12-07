@@ -9,10 +9,10 @@ struct PlaybackImporterAndClickRaceTests {
     @Test
     func mapPlaybackTransitionExactIdentityMapping() {
         #expect(PlaybackImporter.mapPlaybackTransition(0) == .cueNextSong)
-        #expect(PlaybackImporter.mapPlaybackTransition(1) == .autoLink)
+        #expect(PlaybackImporter.mapPlaybackTransition(1) == .stayInSong)
         #expect(PlaybackImporter.mapPlaybackTransition(2) == .overlap)
         #expect(PlaybackImporter.mapPlaybackTransition(3) == .crossfade)
-        #expect(PlaybackImporter.mapPlaybackTransition(4) == .stayInSong)
+        #expect(PlaybackImporter.mapPlaybackTransition(4) == .autoLink)
         #expect(PlaybackImporter.mapPlaybackTransition(5) == .cueFirstSong)
         #expect(PlaybackImporter.mapPlaybackTransition(99) == .cueNextSong)
         #expect(PlaybackImporter.mapPlaybackTransition(-1, fallback: .stayInSong) == .stayInSong)
@@ -582,5 +582,210 @@ struct PlaybackImporterAndClickRaceTests {
         let expectedXfade = OfflineBounceEngine.nextSongStartOffsetSeconds(from: xfadeSong1, currentDuration: 4.0, to: song2)
         #expect(abs(expectedXfade.crossfadeDuration - 4.0) < 0.01)
         #expect(abs(expectedXfade.startOffset - 0.0) < 0.01)
+    }
+
+    @Test
+    func libraryMatchingDisambiguatesSameTitleAndPrefersCloudAndContentKey() {
+        let importer = PlaybackImporter.shared
+
+        let elevationLive = LibrarySongCandidate(
+            url: URL(fileURLWithPath: "/tmp/cloud/Graves Into Gardens (Live).pbsong"),
+            title: "Graves Into Gardens (Live)",
+            artist: "Elevation Worship",
+            bpm: 70.0,
+            originalBPM: 70.0,
+            timeSignatureNumerator: 6,
+            timeSignatureDenominator: 8,
+            musicalKey: "B",
+            source: .cloud,
+            isDownloaded: true,
+            playbackContentKey: nil
+        )
+        let brandonStudio = LibrarySongCandidate(
+            url: URL(fileURLWithPath: "/tmp/cloud/Graves Into Gardens.pbsong"),
+            title: "Graves Into Gardens",
+            artist: "Brandon Lake",
+            bpm: 72.0,
+            originalBPM: 72.0,
+            timeSignatureNumerator: 6,
+            timeSignatureDenominator: 8,
+            musicalKey: "B",
+            source: .cloud,
+            isDownloaded: true,
+            playbackContentKey: nil
+        )
+        let localDuplicate = LibrarySongCandidate(
+            url: URL(fileURLWithPath: "/tmp/local/Graves Into Gardens (Live).pbsong"),
+            title: "Graves Into Gardens (Live)",
+            artist: "Elevation Worship",
+            bpm: 70.0,
+            originalBPM: 70.0,
+            timeSignatureNumerator: 6,
+            timeSignatureDenominator: 8,
+            musicalKey: "B",
+            source: .local,
+            isDownloaded: true,
+            playbackContentKey: nil
+        )
+
+        // 1. Different artist with same title should cleanly pick the matching artist & prefer Cloud over identical Local
+        let playbackElevation = PlaybackUniqueSong(
+            id: "1:1001",
+            representativeSongPK: 1,
+            title: "Graves Into Gardens (Live)",
+            artist: "Elevation Worship",
+            contentId: 1001,
+            contentTypeId: 1,
+            bpm: 70.0,
+            musicalKey: "C", // transposed in setlist
+            artworkData: nil,
+            tracks: [],
+            timeSignatureNumerator: 6,
+            timeSignatureDenominator: 8
+        )
+        let match1 = importer.matchLibrarySongs(
+            for: [playbackElevation],
+            candidates: [localDuplicate, brandonStudio, elevationLive],
+            fallbackFolderRoot: nil
+        )
+        #expect(match1.count == 1)
+        #expect(match1[0].libraryMatchConfidence == .high)
+        #expect(match1[0].matchedLibrarySong?.url == elevationLive.url)
+
+        // 2. Two close versions by same artist (e.g. Live 70 BPM vs Acoustic 70 BPM) should flag ambiguous instead of guessing
+        let acousticVersion = LibrarySongCandidate(
+            url: URL(fileURLWithPath: "/tmp/cloud/Praise (Acoustic).pbsong"),
+            title: "Praise (Acoustic)",
+            artist: "Elevation Worship",
+            bpm: 127.0,
+            originalBPM: 127.0,
+            timeSignatureNumerator: 4,
+            timeSignatureDenominator: 4,
+            musicalKey: "A",
+            source: .cloud
+        )
+        let liveVersion = LibrarySongCandidate(
+            url: URL(fileURLWithPath: "/tmp/cloud/Praise (Live).pbsong"),
+            title: "Praise (Live)",
+            artist: "Elevation Worship",
+            bpm: 127.0,
+            originalBPM: 127.0,
+            timeSignatureNumerator: 4,
+            timeSignatureDenominator: 4,
+            musicalKey: "A",
+            source: .cloud
+        )
+        let genericPraise = PlaybackUniqueSong(
+            id: "1:2002",
+            representativeSongPK: 2,
+            title: "Praise",
+            artist: "Elevation Worship",
+            contentId: 2002,
+            contentTypeId: 1,
+            bpm: 127.0,
+            musicalKey: "A",
+            artworkData: nil,
+            tracks: []
+        )
+        let match2 = importer.matchLibrarySongs(
+            for: [genericPraise],
+            candidates: [acousticVersion, liveVersion],
+            fallbackFolderRoot: nil
+        )
+        #expect(match2.count == 1)
+        #expect(match2[0].libraryMatchConfidence == .ambiguous)
+        #expect(match2[0].matchedLibrarySong == nil)
+        #expect(match2[0].libraryCandidates.count == 2)
+
+        // 3. Exact playbackContentKey wins even if title was renamed
+        let renamedLinked = LibrarySongCandidate(
+            url: URL(fileURLWithPath: "/tmp/cloud/Custom Renamed Praise.pbsong"),
+            title: "Custom Renamed Praise",
+            artist: "Elevation Worship",
+            bpm: 127.0,
+            originalBPM: 127.0,
+            musicalKey: "A",
+            source: .cloud,
+            playbackContentKey: "1:2002"
+        )
+        let match3 = importer.matchLibrarySongs(
+            for: [genericPraise],
+            candidates: [acousticVersion, liveVersion, renamedLinked],
+            fallbackFolderRoot: nil
+        )
+        #expect(match3[0].libraryMatchConfidence == .high)
+        #expect(match3[0].matchedLibrarySong?.url == renamedLinked.url)
+    }
+
+    @Test
+    func buildSongFromLibraryMatchAppliesOptionAMerge() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("pb_lib_merge_\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)!
+        guard let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 48000) else {
+            Issue.record("Failed to allocate buffer")
+            return
+        }
+        buf.frameLength = 48000
+
+        let track = StemTrack(name: "Keys", role: .stem, volume: 0.72, isMuted: false)
+        let section = SongSection(name: "Chorus", abbreviation: "C", startTime: 0.0, duration: 4.0)
+        let midiCue = MIDICue(time: 1.0, bus: .lyrics, messageType: .note, primaryValue: 19, secondaryValue: 127)
+        let baseSong = Song(
+            title: "Goodness of God",
+            artist: "Bethel Music",
+            bpm: 72.0,
+            originalBPM: 72.0,
+            timeSignatureNumerator: 4,
+            timeSignatureDenominator: 4,
+            musicalKey: "C",
+            sections: [section],
+            midiCues: [midiCue]
+        )
+
+        let songPkgURL = tempDir.appendingPathComponent("Goodness of God.pbsong", isDirectory: true)
+        try PlaybackFileManager.shared.exportSongPackage(
+            song: baseSong,
+            tracks: [track],
+            buffers: [track.id: buf],
+            to: songPkgURL,
+            asDirectoryPackage: true
+        )
+
+        let candidate = LibrarySongCandidate(
+            url: songPkgURL,
+            title: baseSong.title,
+            artist: baseSong.artist,
+            bpm: baseSong.bpm,
+            originalBPM: baseSong.originalBPM,
+            timeSignatureNumerator: 4,
+            timeSignatureDenominator: 4,
+            musicalKey: "C",
+            source: .cloud,
+            isDownloaded: true
+        )
+
+        let merged = try PlaybackImporter.shared.buildSongFromLibraryMatch(
+            libraryCandidate: candidate,
+            targetKey: "D",
+            targetBPM: 76.0,
+            contentKey: "1:9999",
+            transitionType: .autoLink
+        )
+
+        #expect(merged.song.title == "Goodness of God")
+        #expect(merged.song.musicalKey == "C")
+        #expect(merged.song.transposeSemitones == 2)
+        #expect(merged.song.transitionType == .autoLink)
+        #expect(abs(merged.song.bpm - 76.0) < 0.01)
+        #expect(abs(merged.song.originalBPM - 72.0) < 0.01)
+        #expect(merged.song.sections.count == 1)
+        #expect(merged.song.midiCues.count == 1)
+        #expect(merged.song.playbackContentKey == "1:9999")
+        #expect(merged.tracks.count == 1)
+        #expect(merged.buffers[merged.tracks[0].id]?.frameLength == 48000)
     }
 }

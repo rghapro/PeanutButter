@@ -178,6 +178,8 @@ public struct WaveformTimelineView: View {
     @State private var userStoppedScrollOffset: CGFloat = 0.0
     @State private var stoppedScrollBaseTime: TimeInterval? = nil
     @State private var isStoppedScrolling: Bool = false
+    @State private var editFreeScrollDisplayTime: TimeInterval? = nil
+    @State private var lastEditScrollSeekSongTime: TimeInterval? = nil
     @State private var lockedStationaryTime: TimeInterval? = nil
     @State private var snapCommitWorkItem: DispatchWorkItem? = nil
     @State private var gridTileCache = BeatGridTileCache()
@@ -261,6 +263,14 @@ public struct WaveformTimelineView: View {
     }
 
     private func computeBaseScrollTime(clampedDisplayTime: TimeInterval, isEditTimeline: Bool) -> TimeInterval {
+        if isEditTimeline && !isStationary && engine.playbackState != .playing {
+            if let stoppedBase = stoppedScrollBaseTime {
+                return stoppedBase
+            }
+            if let editTime = editFreeScrollDisplayTime {
+                return editTime
+            }
+        }
         let rawBaseScrollTime: TimeInterval = {
             if isStationary, let locked = lockedStationaryTime {
                 return locked
@@ -433,6 +443,7 @@ public struct WaveformTimelineView: View {
                         lockedStationaryTime: lockedStationaryTime,
                         frozenScrollTime: frozenScrollTime,
                         stoppedScrollBaseTime: stoppedScrollBaseTime,
+                        editFreeScrollDisplayTime: editFreeScrollDisplayTime,
                         userPlayingScrollOffset: userPlayingScrollOffset,
                         userStoppedScrollOffset: userStoppedScrollOffset,
                         scrollingStaticContent: scrollingStaticContentLayer(
@@ -578,6 +589,34 @@ public struct WaveformTimelineView: View {
                 trimActiveHandleSide = .left
                 trimDragStartLeading = nil
                 trimDragStartTrailing = nil
+                if let sec = engine.trimmingSection {
+                    let curDisp = editFreeScrollDisplayTime ?? engine.displayTimeForSongPosition(clock.position.currentTime)
+                    if sec.leadingTrimDuration > 0.001 || sec.startTime < curDisp {
+                        editFreeScrollDisplayTime = sec.startTime
+                    }
+                }
+            }
+            .onChange(of: engine.isEditingArrangement) { editing in
+                if !editing {
+                    editFreeScrollDisplayTime = nil
+                    lastEditScrollSeekSongTime = nil
+                } else if engine.playbackState != .playing && clock.position.currentTime < 0.05 && (engine.currentSong.sections.first?.leadingTrimDuration ?? 0) > 0.001 {
+                    editFreeScrollDisplayTime = 0.0
+                }
+            }
+            .onChange(of: engine.currentSong.id) { _ in
+                editFreeScrollDisplayTime = nil
+                lastEditScrollSeekSongTime = nil
+            }
+            .onChange(of: clock.position.currentTime) { newTime in
+                if engine.isEditingArrangement && engine.playbackState != .playing && !isStoppedScrolling {
+                    if let last = lastEditScrollSeekSongTime, abs(newTime - last) < 0.02 {
+                        // Seek came from edit-mode free scroll; keep display position in trimmed region
+                    } else {
+                        editFreeScrollDisplayTime = nil
+                        lastEditScrollSeekSongTime = nil
+                    }
+                }
             }
             .onChange(of: engine.requestedEditMIDICueId) { reqId in
                 guard let id = reqId else { return }
@@ -598,6 +637,8 @@ public struct WaveformTimelineView: View {
                     userStoppedScrollOffset = 0.0
                     stoppedScrollBaseTime = nil
                     isStoppedScrolling = false
+                    editFreeScrollDisplayTime = nil
+                    lastEditScrollSeekSongTime = nil
                 } else {
                     frozenScrollTime = nil
                     userPlayingScrollOffset = 0.0
@@ -752,17 +793,24 @@ public struct WaveformTimelineView: View {
             } else {
                 snapCommitWorkItem?.cancel()
                 snapCommitWorkItem = nil
+                let isEditTimeline = engine.isEditingArrangement
                 if !isStoppedScrolling {
                     isStoppedScrolling = true
-                    stoppedScrollBaseTime = currentTimeProvider()
+                    if isEditTimeline {
+                        stoppedScrollBaseTime = editFreeScrollDisplayTime ?? engine.displayTimeForSongPosition(currentTimeProvider())
+                    } else {
+                        stoppedScrollBaseTime = currentTimeProvider()
+                    }
                     userStoppedScrollOffset = 0.0
                 }
                 userStoppedScrollOffset += deltaX
                 
-                let maxDuration = totalDuration > 0 ? totalDuration : 300.0
-                let base = stoppedScrollBaseTime ?? currentTimeProvider()
-                let minOffset = -CGFloat(maxDuration - base) * pixelsPerSecond
-                let maxOffset = CGFloat(base) * pixelsPerSecond
+                let maxDuration = isEditTimeline
+                    ? (effectiveDuration > 0 ? effectiveDuration : 300.0)
+                    : (totalDuration > 0 ? totalDuration : 300.0)
+                let base = stoppedScrollBaseTime ?? (isEditTimeline ? (editFreeScrollDisplayTime ?? engine.displayTimeForSongPosition(currentTimeProvider())) : currentTimeProvider())
+                let minOffset = -CGFloat(max(0.0, maxDuration - base)) * pixelsPerSecond
+                let maxOffset = CGFloat(max(0.0, base)) * pixelsPerSecond
                 userStoppedScrollOffset = min(maxOffset, max(minOffset, userStoppedScrollOffset))
                 
                 snapTimer?.invalidate()
@@ -783,7 +831,14 @@ public struct WaveformTimelineView: View {
                         
                         snapCommitWorkItem?.cancel()
                         let work = DispatchWorkItem {
-                            onSeek(snappedTime)
+                            if isEditTimeline {
+                                editFreeScrollDisplayTime = snappedTime
+                                let mappedSongTime = engine.songTimeForDisplayPosition(snappedTime)
+                                lastEditScrollSeekSongTime = mappedSongTime
+                                onSeek(mappedSongTime)
+                            } else {
+                                onSeek(snappedTime)
+                            }
                             userStoppedScrollOffset = 0.0
                             stoppedScrollBaseTime = nil
                             isStoppedScrolling = false
@@ -1873,6 +1928,7 @@ private struct TimelinePlayheadScrollContainer<StaticContent: View>: View {
     let lockedStationaryTime: TimeInterval?
     let frozenScrollTime: TimeInterval?
     let stoppedScrollBaseTime: TimeInterval?
+    let editFreeScrollDisplayTime: TimeInterval?
     let userPlayingScrollOffset: CGFloat
     let userStoppedScrollOffset: CGFloat
     let scrollingStaticContent: StaticContent
@@ -1880,19 +1936,29 @@ private struct TimelinePlayheadScrollContainer<StaticContent: View>: View {
     var body: some View {
         let rawTime = clock.position.currentTime
         let clampedDisplayTime = max(0.0, min(effectiveDuration > 0 ? effectiveDuration : 300, rawTime))
-        let rawBaseScrollTime: TimeInterval = {
-            if isStationary, let locked = lockedStationaryTime {
-                return locked
+        let baseScrollTime: TimeInterval = {
+            if isEditTimeline && !isStationary && engine.playbackState != .playing {
+                if let stoppedBase = stoppedScrollBaseTime {
+                    return stoppedBase
+                }
+                if let editTime = editFreeScrollDisplayTime {
+                    return editTime
+                }
             }
-            if engine.playbackState == .playing, let frozen = frozenScrollTime {
-                return frozen
-            }
-            if engine.playbackState != .playing, let stoppedBase = stoppedScrollBaseTime {
-                return stoppedBase
-            }
-            return clampedDisplayTime
+            let rawBaseScrollTime: TimeInterval = {
+                if isStationary, let locked = lockedStationaryTime {
+                    return locked
+                }
+                if engine.playbackState == .playing, let frozen = frozenScrollTime {
+                    return frozen
+                }
+                if engine.playbackState != .playing, let stoppedBase = stoppedScrollBaseTime {
+                    return stoppedBase
+                }
+                return clampedDisplayTime
+            }()
+            return isEditTimeline ? engine.displayTimeForSongPosition(rawBaseScrollTime) : rawBaseScrollTime
         }()
-        let baseScrollTime: TimeInterval = isEditTimeline ? engine.displayTimeForSongPosition(rawBaseScrollTime) : rawBaseScrollTime
         let scrollX = playheadAnchorX - (CGFloat(baseScrollTime) * pixelsPerSecond) + (isStationary ? 0 : (engine.playbackState == .playing ? userPlayingScrollOffset : userStoppedScrollOffset))
 
         let tileW = BeatGridTileCache.tileWidth

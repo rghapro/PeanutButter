@@ -759,6 +759,7 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
     public var chartPdfData: Data? = nil
     public var chartVariants: [SongChartVariant] = []
     public var skipInJellyCharts: Bool = false
+    public var playbackContentKey: String? = nil
 
     /// Returns `chartVariants` if present, or synthesizes a single default variant from legacy `chart` / `chartPdfData`.
     public var resolvedChartVariants: [SongChartVariant] {
@@ -1946,7 +1947,8 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         chart: SongChart? = nil,
         chartPdfData: Data? = nil,
         chartVariants: [SongChartVariant] = [],
-        skipInJellyCharts: Bool = false
+        skipInJellyCharts: Bool = false,
+        playbackContentKey: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -2022,6 +2024,7 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         self.chartPdfData = chartPdfData
         self.chartVariants = chartVariants
         self.skipInJellyCharts = skipInJellyCharts
+        self.playbackContentKey = playbackContentKey
         self.normalizeChartVariants()
         
         if !self.beatGrid.isEmpty || !self.timeSignatureChanges.isEmpty || !self.tempoEvents.isEmpty {
@@ -2031,7 +2034,7 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
     
     enum CodingKeys: String, CodingKey {
         case id, title, artist, bpm, originalBPM, timeSignatureNumerator, timeSignatureDenominator, timeSignatureChanges, tempoEvents, keyChanges, musicalKey, transposeSemitones, preserveVocalFormants, sections, defaultSections, savedArrangements, activeArrangementId, defaultMidiCues, defaultDirectionalCues, defaultAutomationPoints, defaultSmpteCue, stemURLs, beatGrid, midiCues, directionalCues, automationPoints, smpteCue, proPresenterPlaylist, proPresenterPlaylistItem, transitionType, continuePad, continueClick, cueNextSongSection, announceSongEnabled, endFadeOutEnabled, fadeEndSectionEnabled, startPadWithSong, padPresetId, padIntroOutroOnly
-        case clickSource, guideSource, guideVoice, guideFallbackVoice, clickSound, usesDefaultClickSound, usesDefaultGuideVoice, usesDefaultGuideFallback, clickAccentEnabled, clickQuarterEnabled, clickEighthEnabled, clickSixteenthEnabled, clickAccentVolume, clickQuarterVolume, clickEighthVolume, clickSixteenthVolume, guideCountInEnabled, speakDirectionalCuesOnUploadedGuide, guideSectionsVolume, guideSectionsEnabled, guideDirectionsVolume, guideDirectionsEnabled, guideFallbackVolume, guideFallbackEnabled, autoInfiniteLoop, excludesClickAndGuide, chart, chartPdfData, chartVariants, skipInJellyCharts
+        case clickSource, guideSource, guideVoice, guideFallbackVoice, clickSound, usesDefaultClickSound, usesDefaultGuideVoice, usesDefaultGuideFallback, clickAccentEnabled, clickQuarterEnabled, clickEighthEnabled, clickSixteenthEnabled, clickAccentVolume, clickQuarterVolume, clickEighthVolume, clickSixteenthVolume, guideCountInEnabled, speakDirectionalCuesOnUploadedGuide, guideSectionsVolume, guideSectionsEnabled, guideDirectionsVolume, guideDirectionsEnabled, guideFallbackVolume, guideFallbackEnabled, autoInfiniteLoop, excludesClickAndGuide, chart, chartPdfData, chartVariants, skipInJellyCharts, playbackContentKey
     }
     
     public init(from decoder: Decoder) throws {
@@ -2116,6 +2119,7 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         self.chartPdfData = try container.decodeIfPresent(Data.self, forKey: .chartPdfData)
         self.chartVariants = try container.decodeIfPresent([SongChartVariant].self, forKey: .chartVariants) ?? []
         self.skipInJellyCharts = try container.decodeIfPresent(Bool.self, forKey: .skipInJellyCharts) ?? false
+        self.playbackContentKey = try container.decodeIfPresent(String.self, forKey: .playbackContentKey)
         self.normalizeChartVariants()
         
         if !self.beatGrid.isEmpty || !self.timeSignatureChanges.isEmpty || !self.tempoEvents.isEmpty {

@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import CoreServices
 
 // MARK: - Library Source & Item Models
 
@@ -124,11 +125,15 @@ public final class LibraryBrowserManager: ObservableObject {
 
     private var activeSecurityScopedCloudURL: URL? = nil
     private var cloudSongsWatcher: DispatchSourceFileSystemObject?
-    private var cloudSetlistsWatcher: DispatchSourceFileSystemObject?
+    private var cloudSetlistsFSEventWatcher: RecursiveDirectoryFSEventWatcher?
     private var watcherDebounceWorkItem: DispatchWorkItem?
     private var cloudSetlistPollTimer: Timer?
     private var isPlaybackActive: Bool = false
     private var needsDeferredSetlistRefresh: Bool = false
+    private var isSetlistScanInFlight: Bool = false
+    private var activeCloudSetlistURL: URL? = nil
+    private var activeCloudSetlistPresenter: CloudSetlistFilePresenter? = nil
+    private var activeSetlistFastCheckWorkItem: DispatchWorkItem? = nil
 
     private final class SetlistPackageCache: @unchecked Sendable {
         struct Entry {
@@ -308,7 +313,7 @@ public final class LibraryBrowserManager: ObservableObject {
                       !self.isPlaybackActive,
                       self.needsDeferredSetlistRefresh,
                       self.isCloudConnected,
-                      !self.isScanningSetlists else { return }
+                      !self.isSetlistScanInFlight else { return }
                 self.needsDeferredSetlistRefresh = false
                 self.refreshSetlists()
             }
@@ -317,7 +322,7 @@ public final class LibraryBrowserManager: ObservableObject {
 
     public func setPlaybackActive(_ active: Bool) {
         isPlaybackActive = active
-        if !active && needsDeferredSetlistRefresh && isCloudConnected && !isScanningSetlists {
+        if !active && needsDeferredSetlistRefresh && isCloudConnected && !isSetlistScanInFlight {
             needsDeferredSetlistRefresh = false
             refreshSetlists()
         }
@@ -450,16 +455,38 @@ public final class LibraryBrowserManager: ObservableObject {
             cloudSongsWatcher = makeWatcher(for: songsDir)
         }
         if let setlistsDir = cloudSetlistsDirectory {
-            cloudSetlistsWatcher = makeWatcher(for: setlistsDir)
-            // Also poll periodically because DispatchSource on the parent folder does not fire
-            // when iCloud Drive updates `session.json` inside an existing `.pbsession` directory.
+            cloudSetlistsFSEventWatcher = RecursiveDirectoryFSEventWatcher(rootURL: setlistsDir) { [weak self] changedPaths in
+                Task { @MainActor [weak self] in
+                    guard let self = self, !self.isPlaybackActive else { return }
+                    if let activeURL = self.activeCloudSetlistURL {
+                        let activePath = activeURL.standardizedFileURL.path
+                        let hitsActive = changedPaths.contains { rawPath in
+                            let stdPath = URL(fileURLWithPath: rawPath).standardizedFileURL.path
+                            return stdPath == activePath || stdPath.hasPrefix(activePath + "/")
+                        }
+                        if hitsActive {
+                            self.scheduleActiveCloudSetlistFastCheck()
+                        }
+                    }
+                    self.scheduleCloudRefresh()
+                }
+            }
+            // Also poll periodically as a fallback for cloud providers that coalesce or defer FSEvents.
             cloudSetlistPollTimer = Timer.scheduledTimer(withTimeInterval: 6.0, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self = self, self.isCloudConnected, !self.isScanningSetlists else { return }
-                    if self.isPlaybackActive || !NSApp.isActive {
+                    guard let self = self, self.isCloudConnected else { return }
+                    if self.isPlaybackActive {
                         self.needsDeferredSetlistRefresh = true
                         return
                     }
+                    if !NSApp.isActive {
+                        self.needsDeferredSetlistRefresh = true
+                        if let activeURL = self.activeCloudSetlistURL {
+                            self.refreshSingleCloudSetlist(at: activeURL)
+                        }
+                        return
+                    }
+                    guard !self.isSetlistScanInFlight else { return }
                     self.needsDeferredSetlistRefresh = false
                     self.refreshSetlists()
                 }
@@ -470,10 +497,17 @@ public final class LibraryBrowserManager: ObservableObject {
     private func stopCloudWatchers() {
         cloudSongsWatcher?.cancel()
         cloudSongsWatcher = nil
-        cloudSetlistsWatcher?.cancel()
-        cloudSetlistsWatcher = nil
+        cloudSetlistsFSEventWatcher?.stop()
+        cloudSetlistsFSEventWatcher = nil
         watcherDebounceWorkItem?.cancel()
         watcherDebounceWorkItem = nil
+        activeSetlistFastCheckWorkItem?.cancel()
+        activeSetlistFastCheckWorkItem = nil
+        if let prev = activeCloudSetlistPresenter {
+            NSFileCoordinator.removeFilePresenter(prev)
+            activeCloudSetlistPresenter = nil
+        }
+        activeCloudSetlistURL = nil
         cloudSetlistPollTimer?.invalidate()
         cloudSetlistPollTimer = nil
     }
@@ -504,7 +538,88 @@ public final class LibraryBrowserManager: ObservableObject {
             PadLibraryManager.shared.reloadPacks()
         }
         watcherDebounceWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: item)
+    }
+
+    private func scheduleActiveCloudSetlistFastCheck() {
+        guard let targetURL = activeCloudSetlistURL, !isPlaybackActive else { return }
+        activeSetlistFastCheckWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.refreshSingleCloudSetlist(at: targetURL)
+        }
+        activeSetlistFastCheckWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: item)
+    }
+
+    public func watchActiveCloudSetlist(url: URL?) {
+        let target = url.flatMap { Self.isURLInCloudLibrary($0) ? $0.standardizedFileURL : nil }
+        if target == activeCloudSetlistURL {
+            return
+        }
+        if let prev = activeCloudSetlistPresenter {
+            NSFileCoordinator.removeFilePresenter(prev)
+            activeCloudSetlistPresenter = nil
+        }
+        activeSetlistFastCheckWorkItem?.cancel()
+        activeSetlistFastCheckWorkItem = nil
+        activeCloudSetlistURL = target
+        if let target = target {
+            let presenter = CloudSetlistFilePresenter(url: target) { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.scheduleActiveCloudSetlistFastCheck()
+                }
+            }
+            activeCloudSetlistPresenter = presenter
+            NSFileCoordinator.addFilePresenter(presenter)
+        }
+    }
+
+    public func refreshSingleCloudSetlist(at url: URL) {
+        guard !isPlaybackActive, Self.isURLInCloudLibrary(url) else { return }
+        let stdURL = url.standardizedFileURL
+        Self.invalidateSetlistPackageCache(for: stdURL)
+        Task.detached(priority: .userInitiated) {
+            var cloudReadFailed = false
+            guard let refreshedItem = Self.inspectSetlistPackage(at: stdURL, source: .cloud, cloudReadFailed: &cloudReadFailed) else {
+                return
+            }
+            await MainActor.run {
+                var updated = self.setlists
+                if let idx = updated.firstIndex(where: { $0.url.standardizedFileURL == stdURL }) {
+                    updated[idx] = refreshedItem
+                } else {
+                    updated.append(refreshedItem)
+                    updated.sort { $0.modifiedDate > $1.modifiedDate }
+                }
+                if Self.hasMeaningfulSetlistChanges(old: self.setlists, new: updated) {
+                    self.setlists = updated
+                }
+            }
+        }
+    }
+
+    internal nonisolated static func hasMeaningfulSetlistChanges(old: [SetlistLibraryItem], new: [SetlistLibraryItem]) -> Bool {
+        guard old.count == new.count else { return true }
+        for (a, b) in zip(old, new) {
+            if a.id != b.id ||
+                a.url.standardizedFileURL != b.url.standardizedFileURL ||
+                a.name != b.name ||
+                a.songCount != b.songCount ||
+                a.formattedDate != b.formattedDate ||
+                a.formattedDuration != b.formattedDuration ||
+                a.modifiedDate != b.modifiedDate ||
+                a.source != b.source ||
+                a.isDownloaded != b.isDownloaded ||
+                a.hasCloudUpdate != b.hasCloudUpdate ||
+                a.changeDescription != b.changeDescription ||
+                a.hasUnresolvedServerUpdate != b.hasUnresolvedServerUpdate ||
+                a.lastSavedRevisionId != b.lastSavedRevisionId ||
+                a.lastSavedByDeviceId != b.lastSavedByDeviceId ||
+                a.artworks.count != b.artworks.count {
+                return true
+            }
+        }
+        return false
     }
 
     // MARK: - Refresh Local + Cloud Libraries
@@ -534,8 +649,12 @@ public final class LibraryBrowserManager: ObservableObject {
     }
 
     public func refreshSetlists() {
+        guard !isSetlistScanInFlight else { return }
+        isSetlistScanInFlight = true
         ensureDefaultDirectoriesExist()
-        isScanningSetlists = true
+        if setlists.isEmpty {
+            isScanningSetlists = true
+        }
         let localDir = setlistsDirectory
         let cloudDir = cloudSetlistsDirectory
 
@@ -554,9 +673,16 @@ public final class LibraryBrowserManager: ObservableObject {
             let finalItems = combined
             let finalWarning = cloudWarning
             await MainActor.run {
-                self.setlists = finalItems
-                self.cloudSyncWarning = finalWarning
-                self.isScanningSetlists = false
+                if Self.hasMeaningfulSetlistChanges(old: self.setlists, new: finalItems) {
+                    self.setlists = finalItems
+                }
+                if self.cloudSyncWarning != finalWarning {
+                    self.cloudSyncWarning = finalWarning
+                }
+                self.isSetlistScanInFlight = false
+                if self.isScanningSetlists {
+                    self.isScanningSetlists = false
+                }
             }
         }
     }
@@ -841,11 +967,13 @@ public final class LibraryBrowserManager: ObservableObject {
                     }
                 }
             } else {
-                if let vals = try? packageURL.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]),
+                var freshURL = URL(fileURLWithPath: packageURL.path)
+                freshURL.removeAllCachedResourceValues()
+                if let vals = try? freshURL.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]),
                    vals.ubiquitousItemDownloadingStatus == .notDownloaded || vals.ubiquitousItemDownloadingStatus == .downloaded {
-                    try? fm.startDownloadingUbiquitousItem(at: packageURL)
-                } else if fm.isUbiquitousItem(at: packageURL) {
-                    try? fm.startDownloadingUbiquitousItem(at: packageURL)
+                    try? fm.startDownloadingUbiquitousItem(at: freshURL)
+                } else if fm.isUbiquitousItem(at: freshURL) {
+                    try? fm.startDownloadingUbiquitousItem(at: freshURL)
                 }
             }
         } else {
@@ -886,7 +1014,9 @@ public final class LibraryBrowserManager: ObservableObject {
         while Date() < deadline && !checkIsDownloaded(at: packageURL) {
             if isCancelled?() == true { return }
             Thread.sleep(forTimeInterval: 0.15)
-            if let vals = try? packageURL.resourceValues(forKeys: [.fileSizeKey, .fileAllocatedSizeKey]) {
+            var pollURL = URL(fileURLWithPath: packageURL.path)
+            pollURL.removeAllCachedResourceValues()
+            if let vals = try? pollURL.resourceValues(forKeys: [.fileSizeKey, .fileAllocatedSizeKey]) {
                 let curAlloc = vals.fileAllocatedSize ?? 0
                 let totalSize = vals.fileSize ?? 0
                 if curAlloc > lastAllocated {
@@ -912,6 +1042,37 @@ public final class LibraryBrowserManager: ObservableObject {
         }
     }
 
+    /// Reads a small cloud file (such as `session.json`) using `NSFileCoordinator` so macOS FileProvider
+    /// prioritizes the download immediately, bounded by `timeout` so offline devices never hang.
+    public nonisolated static func coordinateReadSmallCloudFile(at fileURL: URL, timeout: TimeInterval = 15.0) -> Data? {
+        if checkIsDownloaded(at: fileURL) {
+            return try? Data(contentsOf: fileURL)
+        }
+        triggerCloudDownload(at: fileURL)
+        let lock = NSLock()
+        var resultData: Data? = nil
+        let sem = DispatchSemaphore(value: 0)
+        let coordinator = NSFileCoordinator()
+        DispatchQueue.global(qos: .userInitiated).async {
+            var coordError: NSError?
+            coordinator.coordinate(readingItemAt: fileURL, options: [], error: &coordError) { readURL in
+                let d = try? Data(contentsOf: readURL)
+                lock.lock()
+                resultData = d
+                lock.unlock()
+            }
+            sem.signal()
+        }
+        if sem.wait(timeout: .now() + max(1.0, timeout)) == .timedOut {
+            coordinator.cancel()
+            return nil
+        }
+        lock.lock()
+        let out = resultData
+        lock.unlock()
+        return out
+    }
+
     public nonisolated static func checkIsDownloaded(at packageURL: URL) -> Bool {
         let fm = FileManager.default
         guard fm.fileExists(atPath: packageURL.path) else {
@@ -925,7 +1086,9 @@ public final class LibraryBrowserManager: ObservableObject {
             .fileAllocatedSizeKey
         ]
         guard fm.fileExists(atPath: packageURL.path, isDirectory: &isDir), isDir.boolValue else {
-            if let vals = try? packageURL.resourceValues(forKeys: resourceKeys) {
+            var freshURL = URL(fileURLWithPath: packageURL.path)
+            freshURL.removeAllCachedResourceValues()
+            if let vals = try? freshURL.resourceValues(forKeys: resourceKeys) {
                 if vals.ubiquitousItemDownloadingStatus == .notDownloaded {
                     return false
                 }
@@ -933,7 +1096,7 @@ public final class LibraryBrowserManager: ObservableObject {
                     return false
                 }
                 // On macOS FileProvider (Google Drive, OneDrive, Dropbox), dataless files have fileSize > 0 and fileAllocatedSize == 0
-                if isCloudStorageURL(packageURL),
+                if isCloudStorageURL(freshURL),
                    let size = vals.fileSize, size > 0,
                    let alloc = vals.fileAllocatedSize, alloc == 0 {
                     return false
@@ -1046,10 +1209,20 @@ public final class LibraryBrowserManager: ObservableObject {
         ]
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: packageURL.path, isDirectory: &isDir), isDir.boolValue else {
-            if let vals = try? packageURL.resourceValues(forKeys: keys), hasServerUpdateResourceValues(vals) {
+            var freshURL = URL(fileURLWithPath: packageURL.path)
+            freshURL.removeAllCachedResourceValues()
+            if let vals = try? freshURL.resourceValues(forKeys: keys), hasServerUpdateResourceValues(vals) {
                 return true
             }
             return false
+        }
+        let jsonURL = packageURL.appendingPathComponent("session.json")
+        if fm.fileExists(atPath: jsonURL.path) {
+            var freshJson = URL(fileURLWithPath: jsonURL.path)
+            freshJson.removeAllCachedResourceValues()
+            if let vals = try? freshJson.resourceValues(forKeys: keys), hasServerUpdateResourceValues(vals) {
+                return true
+            }
         }
         if let enumerator = fm.enumerator(
             at: packageURL,
@@ -1290,11 +1463,14 @@ public final class LibraryBrowserManager: ObservableObject {
 
     /// Returns the newest modification date between the `.pbsession` package itself and its inner `session.json`.
     public nonisolated static func packageModificationDate(at url: URL) -> Date {
-        let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isDirectoryKey])
+        var freshRoot = URL(fileURLWithPath: url.path)
+        freshRoot.removeAllCachedResourceValues()
+        let values = try? freshRoot.resourceValues(forKeys: [.contentModificationDateKey, .isDirectoryKey])
         let rootMod = values?.contentModificationDate ?? Date.distantPast
         guard values?.isDirectory == true else { return rootMod }
-        let jsonURL = url.appendingPathComponent("session.json")
-        let jsonMod = (try? jsonURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date.distantPast
+        var freshJson = URL(fileURLWithPath: url.appendingPathComponent("session.json").path)
+        freshJson.removeAllCachedResourceValues()
+        let jsonMod = (try? freshJson.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date.distantPast
         return max(rootMod, jsonMod)
     }
 
@@ -1328,6 +1504,10 @@ public final class LibraryBrowserManager: ObservableObject {
 
         if isDir {
             let jsonURL = url.appendingPathComponent("session.json")
+            if source == .cloud && !checkIsDownloaded(at: jsonURL) {
+                // Prefetch tiny session.json in background so clicking Load is instant
+                triggerCloudDownload(at: jsonURL)
+            }
             do {
                 jsonData = try Data(contentsOf: jsonURL)
             } catch {
@@ -1755,5 +1935,125 @@ public final class LibraryBrowserManager: ObservableObject {
             return true
         }
         return false
+    }
+}
+
+// MARK: - Recursive FSEvents & Cloud Setlist NSFilePresenter
+
+internal final class RecursiveDirectoryFSEventWatcher: @unchecked Sendable {
+    private final class CallbackBox: @unchecked Sendable {
+        let onEvents: @Sendable ([String]) -> Void
+        init(_ onEvents: @escaping @Sendable ([String]) -> Void) {
+            self.onEvents = onEvents
+        }
+    }
+
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "com.peanutbutter.fsevents.cloudsetlists", qos: .utility)
+    private var stream: FSEventStreamRef?
+
+    init?(rootURL: URL, latency: TimeInterval = 0.25, onEvents: @escaping @Sendable ([String]) -> Void) {
+        let box = CallbackBox(onEvents)
+        let pathsToWatch = [rootURL.path] as CFArray
+        let flags = FSEventStreamCreateFlags(
+            kFSEventStreamCreateFlagUseCFTypes |
+            kFSEventStreamCreateFlagFileEvents |
+            kFSEventStreamCreateFlagNoDefer
+        )
+        let callback: FSEventStreamCallback = { _, clientCallBackInfo, numEvents, eventPaths, _, _ in
+            guard let info = clientCallBackInfo else { return }
+            let callbackBox = Unmanaged<CallbackBox>.fromOpaque(info).takeUnretainedValue()
+            let cfArray = Unmanaged<CFArray>.fromOpaque(eventPaths).takeUnretainedValue()
+            var changedPaths: [String] = []
+            changedPaths.reserveCapacity(numEvents)
+            for idx in 0..<numEvents {
+                if let raw = CFArrayGetValueAtIndex(cfArray, idx) {
+                    let cfStr = Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue()
+                    changedPaths.append(cfStr as String)
+                }
+            }
+            if !changedPaths.isEmpty {
+                callbackBox.onEvents(changedPaths)
+            }
+        }
+
+        var createdStream: FSEventStreamRef?
+        withExtendedLifetime(box) {
+            var context = FSEventStreamContext(
+                version: 0,
+                info: Unmanaged.passUnretained(box).toOpaque(),
+                retain: { info in
+                    guard let info else { return nil }
+                    _ = Unmanaged<CallbackBox>.fromOpaque(info).retain()
+                    return UnsafeRawPointer(info)
+                },
+                release: { info in
+                    guard let info else { return }
+                    Unmanaged<CallbackBox>.fromOpaque(info).release()
+                },
+                copyDescription: nil
+            )
+            createdStream = FSEventStreamCreate(
+                kCFAllocatorDefault,
+                callback,
+                &context,
+                pathsToWatch,
+                FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
+                latency,
+                flags
+            )
+        }
+        guard let stream = createdStream else { return nil }
+        self.stream = stream
+        FSEventStreamSetDispatchQueue(stream, queue)
+        if !FSEventStreamStart(stream) {
+            FSEventStreamInvalidate(stream)
+            FSEventStreamRelease(stream)
+            self.stream = nil
+            return nil
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        let activeStream = stream
+        stream = nil
+        lock.unlock()
+        guard let activeStream else { return }
+        FSEventStreamStop(activeStream)
+        FSEventStreamInvalidate(activeStream)
+        FSEventStreamRelease(activeStream)
+    }
+
+    deinit {
+        stop()
+    }
+}
+
+private final class CloudSetlistFilePresenter: NSObject, NSFilePresenter, @unchecked Sendable {
+    let presentedItemURL: URL?
+    let presentedItemOperationQueue: OperationQueue
+    private let onChange: @Sendable () -> Void
+
+    init(url: URL, onChange: @escaping @Sendable () -> Void) {
+        self.presentedItemURL = url
+        let opQueue = OperationQueue()
+        opQueue.name = "com.peanutbutter.cloudsetlist.presenter"
+        opQueue.maxConcurrentOperationCount = 1
+        opQueue.qualityOfService = .utility
+        self.presentedItemOperationQueue = opQueue
+        self.onChange = onChange
+        super.init()
+    }
+
+    func presentedItemDidChange() {
+        onChange()
+    }
+
+    func presentedSubitemDidChange(at url: URL) {
+        if url.lastPathComponent == "session.json" ||
+            url.standardizedFileURL == presentedItemURL?.standardizedFileURL {
+            onChange()
+        }
     }
 }

@@ -28,7 +28,8 @@ let package = Package(
                 .define("NO_TIMING", to: "1"),
                 .define("NO_THREADING", to: "1"),
                 .define("NO_THREAD_CHECKS", to: "1"),
-                .define("HAVE_VDSP", to: "1")
+                .define("HAVE_VDSP", to: "1"),
+                .unsafeFlags(["-O3"])
             ],
             linkerSettings: [
                 .linkedFramework("Accelerate")

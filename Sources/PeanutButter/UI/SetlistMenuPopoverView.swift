@@ -42,6 +42,7 @@ public struct SetlistMenuPopoverView: View {
     @State private var selectedLibrarySetlist: SetlistLibraryItem? = nil
     @State private var selectedSetlistSongs: [SetlistSongPreview] = []
     @State private var isLoadingSetlistSongs: Bool = false
+    @State private var isLoadingSetlist: Bool = false
     @State private var showingDeleteSelectedSetlistAlert: Bool = false
     private enum PendingSaveTarget {
         case quick
@@ -134,13 +135,7 @@ public struct SetlistMenuPopoverView: View {
             Button("Download Update") {
                 pendingCloudUpdateItem = nil
                 try? FileManager.default.startDownloadingUbiquitousItem(at: item.url)
-                do {
-                    try engine.loadSession(from: item.url)
-                    library.refreshSetlists()
-                    onDismiss()
-                } catch {
-                    statusMessage = "Update error: \(error.localizedDescription)"
-                }
+                loadSetlistAsync(from: item.url, refreshLibraryAfter: true, errorPrefix: "Update error")
             }
         } message: { item in
             if let desc = item.changeDescription?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty {
@@ -1283,7 +1278,7 @@ public struct SetlistMenuPopoverView: View {
                 .padding(.top, 6)
             }
 
-            if library.isScanningSetlists {
+            if library.isScanningSetlists && library.setlists.isEmpty {
                 Spacer()
                 ProgressView()
                     .controlSize(.small)
@@ -1556,19 +1551,25 @@ public struct SetlistMenuPopoverView: View {
                             pendingCloudUpdateItem = item
                             showCloudUpdateConfirmAlert = true
                         } else {
-                            do {
-                                try engine.loadSession(from: item.url)
-                                onDismiss()
-                            } catch {
-                                statusMessage = "Open error: \(error.localizedDescription)"
-                            }
+                            loadSetlistAsync(from: item.url, errorPrefix: "Open error")
                         }
                     }) {
-                        Text("Load")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundColor(Color(red: 0.28, green: 0.68, blue: 0.98))
+                        if isLoadingSetlist {
+                            HStack(spacing: 6) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("Loading...")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundColor(Color(red: 0.28, green: 0.68, blue: 0.98))
+                            }
+                        } else {
+                            Text("Load")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundColor(Color(red: 0.28, green: 0.68, blue: 0.98))
+                        }
                     }
                     .buttonStyle(.plain)
+                    .disabled(isLoadingSetlist)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
@@ -1840,12 +1841,7 @@ public struct SetlistMenuPopoverView: View {
         panel.prompt = "Open Session"
         
         if panel.runModal() == .OK, let url = panel.url {
-            do {
-                try engine.loadSession(from: url)
-                onDismiss()
-            } catch {
-                statusMessage = "Open error: \(error.localizedDescription)"
-            }
+            loadSetlistAsync(from: url, errorPrefix: "Open error")
         }
     }
     
@@ -1989,14 +1985,17 @@ public struct SetlistMenuPopoverView: View {
         }
     }
     
+    private func loadSetlistAsync(from url: URL, refreshLibraryAfter: Bool = false, errorPrefix: String = "Open error") {
+        guard !isLoadingSetlist else { return }
+        isLoadingSetlist = true
+        engine.openSessionInBackground(from: url, refreshLibraryAfter: refreshLibraryAfter)
+        isLoadingSetlist = false
+        onDismiss()
+    }
+
     private func restoreFromPreviousSave() {
         if let currentURL = engine.currentSessionURL {
-            do {
-                try engine.loadSession(from: currentURL)
-                onDismiss()
-            } catch {
-                statusMessage = "Restore error: \(error.localizedDescription)"
-            }
+            loadSetlistAsync(from: currentURL, errorPrefix: "Restore error")
         } else {
             openSessionDialog()
         }
