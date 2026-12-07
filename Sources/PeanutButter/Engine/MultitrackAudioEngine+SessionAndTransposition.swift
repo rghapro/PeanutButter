@@ -3111,6 +3111,10 @@ extension MultitrackAudioEngine {
             }
         }
         
+        if didUpdatePeaks {
+            songWaveformCache.removeValue(forKey: songId)
+        }
+
         if isActiveSong {
             let cachedTrans = cachedTransformedBuffers(for: currentSong)
             let validTrackIds = Set(hydratedItems.map { $0.0.id })

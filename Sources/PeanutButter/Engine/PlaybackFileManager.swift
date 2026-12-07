@@ -206,29 +206,44 @@ public struct SongPackageMetadata: Codable, Sendable {
     }
 
     public static func encodeCompositePreview(from tracks: [StemTrack], peaksByTrackId: [UUID: [Float]]) -> Data? {
-        let arrays: [[Float]] = tracks.compactMap { track in
-            guard track.includeInWaveform && !track.isMuted else { return nil }
+        let tracksWithPeaks: [(track: StemTrack, peaks: [Float])] = tracks.compactMap { track in
+            guard track.includeInWaveform else { return nil }
             let p = peaksByTrackId[track.id] ?? track.waveformPeaks
-            return p.isEmpty ? nil : p
+            return p.isEmpty ? nil : (track, p)
         }
-        guard !arrays.isEmpty else { return nil }
+        guard !tracksWithPeaks.isEmpty else { return nil }
         let targetCount = 4000
+        let masterDuration = tracksWithPeaks.map { $0.track.duration }.max() ?? 0.0
         var sum = [Float](repeating: 0.0, count: targetCount)
-        for arr in arrays {
-            let n = arr.count
-            let denom = max(1, targetCount - 1)
+        let denom = Double(max(1, targetCount - 1))
+
+        for (track, peaks) in tracksWithPeaks {
+            let maxPeakIndex = peaks.count - 1
+            let durationRatio: Double = {
+                guard masterDuration > 0.01 else { return 1.0 }
+                let stemDuration = track.duration > 0.01 ? track.duration : masterDuration
+                return masterDuration / stemDuration
+            }()
             for i in 0..<targetCount {
-                let idx = (n == targetCount) ? i : (i * (n - 1)) / denom
-                sum[i] += max(0.0, arr[idx])
+                let songProgress = Double(i) / denom
+                let stemProgress = songProgress * durationRatio
+                if stemProgress <= 1.0 {
+                    let srcIdx = min(maxPeakIndex, max(0, Int(round(stemProgress * Double(maxPeakIndex)))))
+                    sum[i] += max(0.0, peaks[srcIdx])
+                }
             }
         }
-        let maxPeak = sum.max() ?? 0.0
-        guard maxPeak > 0.0001 else { return nil }
-        let scale: Float = maxPeak > 1.0 ? (1.0 / maxPeak) : 1.0
+        let maxVal = sum.max() ?? 0.0
+        guard maxVal > 0.0001 else { return nil }
         var bytes = [UInt8](repeating: 0, count: targetCount)
         for i in 0..<targetCount {
-            let v = max(0.0, min(1.0, sum[i] * scale))
-            bytes[i] = UInt8((v * 255.0).rounded())
+            let v: Float
+            if maxVal > 0.01 {
+                v = min(1.0, pow(sum[i] / maxVal, 0.72))
+            } else {
+                v = min(1.0, sum[i])
+            }
+            bytes[i] = UInt8((max(0.0, v) * 255.0).rounded())
         }
         return Data(bytes)
     }

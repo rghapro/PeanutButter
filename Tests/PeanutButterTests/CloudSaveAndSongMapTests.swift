@@ -571,7 +571,7 @@ struct CloudSaveAndSongMapTests {
         let t1 = StemTrack(name: "Drums", role: .stem)
         t1.waveformPeaks = [0.0, 0.25, 0.5, 0.75, 1.0]
         let t2 = StemTrack(name: "Muted Pad", role: .stem, isMuted: true)
-        t2.waveformPeaks = [1.0, 1.0, 1.0, 1.0, 1.0]
+        t2.waveformPeaks = [0.0, 0.25, 0.5, 0.75, 1.0]
 
         let encoded = SongPackageMetadata.encodeCompositePreview(from: [t1, t2], peaksByTrackId: [:])
         #expect(encoded?.count == 4000)
@@ -579,6 +579,9 @@ struct CloudSaveAndSongMapTests {
         let decoded = SongPackageMetadata.decodeCompositePreview(encoded)
         #expect(decoded.count == 4000)
         #expect(abs(decoded[0] - 0.0) < 0.01)
+        // Midpoint is 0.5 normalized -> pow(0.5, 0.72) ~= 0.607
+        let expectedMid = pow(Float(0.5), Float(0.72))
+        #expect(abs(decoded[2000] - expectedMid) < 0.02)
         #expect(abs(decoded[3999] - 1.0) < 0.01)
 
         // Verify JSON backwards compatibility when compositeWaveformPreviewData is nil
