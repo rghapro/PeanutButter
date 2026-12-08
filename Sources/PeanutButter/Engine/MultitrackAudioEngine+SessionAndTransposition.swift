@@ -1643,6 +1643,7 @@ extension MultitrackAudioEngine {
         memoryEvictedSongIds.removeAll()
         songTrackMetadataBackup.removeAll()
         songWaveformCache.removeAll()
+        previewWaveformSongIds.removeAll()
         songTransposedBuffersCache.removeAll()
         generatedClickBuffers.removeAll()
         generatedGuideBuffers.removeAll()
@@ -2507,6 +2508,7 @@ extension MultitrackAudioEngine {
         memoryEvictedSongIds.removeAll()
         songTrackMetadataBackup.removeAll()
         songWaveformCache.removeAll()
+        previewWaveformSongIds.removeAll()
         songTransposedBuffersCache.removeAll()
         generatedClickBuffers.removeAll()
         generatedGuideBuffers.removeAll()
@@ -2544,6 +2546,7 @@ extension MultitrackAudioEngine {
         memoryEvictedSongIds.removeAll()
         songTrackMetadataBackup.removeAll()
         songWaveformCache.removeAll()
+        previewWaveformSongIds.removeAll()
         songTransposedBuffersCache.removeAll()
         generatedClickBuffers.removeAll()
         generatedGuideBuffers.removeAll()
@@ -2630,8 +2633,13 @@ extension MultitrackAudioEngine {
             ensureCuesTaggedToSections(in: &currentSetlist.songs[sIdx])
         }
         
-        for (songId, previewPeaks) in hydrated.previewWaveformsBySongId where !previewPeaks.isEmpty {
+        let songsWithRealPeaks = Set(hydrated.songsPlaceholderData.compactMap { item -> UUID? in
+            item.tracks.contains { $0.0.includeInWaveform && !$0.0.waveformPeaks.isEmpty } ? item.song.id : nil
+        })
+        previewWaveformSongIds.removeAll()
+        for (songId, previewPeaks) in hydrated.previewWaveformsBySongId where !previewPeaks.isEmpty && !songsWithRealPeaks.contains(songId) {
             songWaveformCache[songId] = (previewPeaks, nil)
+            previewWaveformSongIds.insert(songId)
         }
 
         for item in hydrated.songsPlaceholderData {
@@ -2957,7 +2965,8 @@ extension MultitrackAudioEngine {
                 }
             }
         }
-        if didUpdate {
+        let hadPreview = previewWaveformSongIds.remove(songId) != nil
+        if didUpdate || hadPreview {
             songWaveformCache.removeValue(forKey: songId)
             if isActive {
                 recalculateAggregateWaveform(samplesCount: 4000)
@@ -3107,13 +3116,15 @@ extension MultitrackAudioEngine {
             memoryEvictedSongIds.insert(songId)
         }
 
+        let hadPreview = previewWaveformSongIds.remove(songId) != nil
+
         if !keptPCMInMemory {
-            if didUpdatePeaks {
+            if didUpdatePeaks || hadPreview {
                 songWaveformCache.removeValue(forKey: songId)
             }
             if isActiveSong {
                 tracks = hydratedItems.map { $0.0 }
-                if didUpdatePeaks {
+                if didUpdatePeaks || hadPreview {
                     recalculateAggregateWaveform()
                 }
                 startAsyncHydrationForActiveSong(currentSong, generation: songSwitchGeneration)
@@ -3135,7 +3146,7 @@ extension MultitrackAudioEngine {
             }
         }
         
-        if didUpdatePeaks {
+        if didUpdatePeaks || hadPreview {
             songWaveformCache.removeValue(forKey: songId)
         }
 
@@ -3164,7 +3175,7 @@ extension MultitrackAudioEngine {
                 currentSongDuration = maxDur
             }
             
-            if didUpdatePeaks || masterWaveformPeaks.isEmpty {
+            if didUpdatePeaks || hadPreview || masterWaveformPeaks.isEmpty {
                 recalculateAggregateWaveform(samplesCount: 4000)
                 if !masterWaveformPeaks.isEmpty {
                     songWaveformCache[songId] = (masterWaveformPeaks, renderedWaveformImage)

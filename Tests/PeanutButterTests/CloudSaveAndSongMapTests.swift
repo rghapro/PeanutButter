@@ -770,4 +770,62 @@ struct CloudSaveAndSongMapTests {
         }
         #expect(detected == true)
     }
+
+    @Test
+    @MainActor
+    func previewWaveformIsSkippedWhenRealPeaksExistAndReplacedWhenHydrated() throws {
+        let engine = MultitrackAudioEngine()
+        let fmt = engine.getCanonicalProcessingFormat()
+        let buf = try #require(AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 4096))
+        buf.frameLength = 4096
+
+        let songWithRealPeaks = Song(title: "Real Peaks", artist: "Band", bpm: 120.0, sections: [SongSection(name: "V1", startTime: 0, duration: 4.0)])
+        let trackReal = StemTrack(name: "Drums", role: .stem)
+        trackReal.duration = 4.0
+        trackReal.waveformPeaks = [Float](repeating: 0.75, count: 100)
+
+        let songWithoutPeaks = Song(title: "Preview Only", artist: "Band", bpm: 120.0, sections: [SongSection(name: "V1", startTime: 0, duration: 4.0)])
+        let trackEmpty = StemTrack(name: "Keys", role: .stem)
+        trackEmpty.duration = 4.0
+
+        let stalePreview = [Float](repeating: 0.1, count: 100)
+        let hydrated = PlaybackFileManager.HydratedSessionMetadata(
+            setlist: Setlist(name: "Preview Test", songs: [songWithRealPeaks, songWithoutPeaks]),
+            currentSongIndex: 0,
+            songEntries: [],
+            songsPlaceholderData: [
+                (song: songWithRealPeaks, tracks: [(trackReal, buf)]),
+                (song: songWithoutPeaks, tracks: [(trackEmpty, buf)])
+            ],
+            sourceURL: URL(fileURLWithPath: "/tmp/PreviewTest.pbsession"),
+            isDirectorySource: true,
+            needsArchiveExtractionForStems: false,
+            metadataRootFolder: URL(fileURLWithPath: "/tmp/PreviewTest.pbsession"),
+            cleanupFolder: nil,
+            lastSavedRevisionId: nil,
+            lastSavedByDeviceId: nil,
+            previewWaveformsBySongId: [
+                songWithRealPeaks.id: stalePreview,
+                songWithoutPeaks.id: stalePreview
+            ]
+        )
+
+        engine.applyHydratedSessionMetadata(
+            hydrated: hydrated,
+            canonicalFormat: fmt,
+            recordAsLastSession: false,
+            generation: engine.sessionHydrationGeneration
+        )
+
+        // Song 0 had real peaks -> stale preview must NOT be cached or marked as preview
+        #expect(!engine.previewWaveformSongIds.contains(songWithRealPeaks.id))
+        // Song 1 had empty peaks -> temporary preview is cached until real peaks arrive
+        #expect(engine.previewWaveformSongIds.contains(songWithoutPeaks.id))
+        #expect(engine.songWaveformCache[songWithoutPeaks.id]?.peaks == stalePreview)
+
+        // When preloaded peaks arrive for Song 1, preview is evicted from both previewWaveformSongIds and songWaveformCache
+        engine.applyPreloadedPeaksToSong(songId: songWithoutPeaks.id, peaksByTrackId: [trackEmpty.id: [Float](repeating: 0.9, count: 100)])
+        #expect(!engine.previewWaveformSongIds.contains(songWithoutPeaks.id))
+        #expect(engine.songWaveformCache[songWithoutPeaks.id] == nil)
+    }
 }

@@ -767,6 +767,7 @@ public final class MultitrackAudioEngine: ObservableObject {
     var memoryEvictedSongIds: Set<UUID> = []
     var songTrackMetadataBackup: [UUID: [StemTrack]] = [:]
     var songWaveformCache: [UUID: (peaks: [Float], image: NSImage?)] = [:]
+    internal var previewWaveformSongIds: Set<UUID> = []
     // Transformed audio buffers cache for transposed / tempo-shifted songs in the setlist
     var songTransposedBuffersCache: [UUID: (semitones: Int, preserveVocalFormants: Bool, bpmHundredths: Int, keyChangeSignature: String, buffers: [UUID: AVAudioPCMBuffer])] = [:]
     @Published public internal(set) var hydratingSongIds: Set<UUID> = []
@@ -2517,6 +2518,7 @@ public final class MultitrackAudioEngine: ObservableObject {
         masterWaveformPeaks = combineWaveformPeaks(for: musicalStems, masterDuration: masterDuration, samplesCount: samplesCount)
         if !masterWaveformPeaks.isEmpty {
             songWaveformCache[currentSong.id] = (masterWaveformPeaks, nil)
+            previewWaveformSongIds.remove(currentSong.id)
         }
         refreshSoloWaveformIfNeeded(forceRecompute: true, triggerArrangementUpdate: false)
         updateArrangementWaveform()
