@@ -162,4 +162,37 @@ struct JellyChartsSyncTests {
         #expect(hydrated.setlist.songs[0].chart == chart)
         #expect(hydrated.setlist.songs[0].skipInJellyCharts == true)
     }
+
+    @Test
+    @MainActor
+    func liveChartsEffectiveKeyTracksMidSongKeyChangesAndHandoverSections() {
+        let song = Song(
+            title: "Modulation Song",
+            artist: "Band",
+            bpm: 120.0,
+            musicalKey: "C",
+            transposeSemitones: 2, // base transposed key = D
+            sections: [
+                SongSection(name: "Verse", startTime: 0.0, audioStartTime: 0.0, duration: 16.0),
+                SongSection(name: "Bridge", startTime: 16.0, audioStartTime: 32.0, duration: 16.0)
+            ],
+            keyChanges: [
+                KeyChangeEvent(audioTime: 32.0, targetKey: "D") // +2 global -> E
+            ]
+        )
+        let engine = MultitrackAudioEngine()
+        let server = RemoteControlServer()
+        engine.currentSong = song
+
+        // Before Bridge (sourceAudioStartTime < 32.0): base transposed key "D"
+        #expect(server.liveChartsEffectiveKey(for: song, arrangementTime: 4.0, engine: engine) == "D")
+        // Inside Bridge (sourceAudioStartTime == 32.0): modulated "D" + 2 semitones = "E"
+        #expect(server.liveChartsEffectiveKey(for: song, arrangementTime: 18.0, engine: engine) == "E")
+
+        // Handover fallback when engine.currentSong is still the outgoing song: maps via song.sections safely
+        let otherSong = Song(title: "Outgoing", artist: "Band", bpm: 120.0, musicalKey: "G", sections: [])
+        engine.currentSong = otherSong
+        #expect(server.liveChartsEffectiveKey(for: song, arrangementTime: 4.0, engine: engine) == "D")
+        #expect(server.liveChartsEffectiveKey(for: song, arrangementTime: 18.0, engine: engine) == "E")
+    }
 }

@@ -462,4 +462,49 @@ struct UserReportedBugFixesTests {
         #expect(updatedSnapshot.setlist[0].musicalKey == "Db")
         #expect(updatedSnapshot.setlist[1].musicalKey == "F")
     }
+
+    @Test
+    @MainActor
+    func insertSongBetweenExistingSetlistSongsPreservesOrderAndSelectsInsertedSong() throws {
+        let engine = MultitrackAudioEngine()
+        engine.currentSetlist = Setlist(name: "Insert Test", songs: [])
+        engine.currentSong = Song(title: "", artist: "", bpm: 120.0, sections: [])
+        engine.currentSongIndex = 0
+        engine.songBuffersCache.removeAll()
+
+        let songA = Song(title: "Song A", artist: "Band", bpm: 120.0, musicalKey: "C", sections: [SongSection(name: "V1", startTime: 0, duration: 4.0)])
+        let songC = Song(title: "Song C", artist: "Band", bpm: 120.0, musicalKey: "G", sections: [SongSection(name: "V1", startTime: 0, duration: 4.0)])
+        let fmt = engine.getCanonicalProcessingFormat()
+        let buf = try #require(AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 4096))
+        buf.frameLength = 4096
+
+        engine.addSongToSetlist(song: songA, loadedTracks: [(StemTrack(name: "Keys", role: .stem), buf)])
+        engine.addSongToSetlist(song: songC, loadedTracks: [(StemTrack(name: "Keys", role: .stem), buf)])
+        #expect(engine.currentSetlist.songs.map { $0.title } == ["Song A", "Song C"])
+        #expect(engine.currentSongIndex == 1)
+
+        // Insert Song B between Song A (0) and Song C (1) at index 1
+        let songB = Song(title: "Song B", artist: "Band", bpm: 120.0, musicalKey: "D", sections: [SongSection(name: "V1", startTime: 0, duration: 4.0)])
+        engine.addSongToSetlist(song: songB, loadedTracks: [(StemTrack(name: "Keys", role: .stem), buf)], at: 1)
+        #expect(engine.currentSetlist.songs.map { $0.title } == ["Song A", "Song B", "Song C"])
+        #expect(engine.currentSongIndex == 1)
+        #expect(engine.currentSong.title == "Song B")
+
+        // Insert Click & Pad between Song B (1) and Song C (2) at index 2
+        engine.addClickAndPadToSetlist(
+            name: "Pad Transition",
+            bpm: 120.0,
+            timeSignatureNumerator: 4,
+            timeSignatureDenominator: 4,
+            ambientPadEnabled: true,
+            padPresetId: PadLibraryManager.shared.activePackId,
+            musicalKey: "D",
+            infiniteLoop: true,
+            measures: 4,
+            at: 2
+        )
+        #expect(engine.currentSetlist.songs.map { $0.title } == ["Song A", "Song B", "Pad Transition", "Song C"])
+        #expect(engine.currentSongIndex == 2)
+        #expect(engine.currentSong.title == "Pad Transition")
+    }
 }

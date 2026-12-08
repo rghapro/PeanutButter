@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import AVFoundation
 
 /// Full-screen Pad Player UI modeled directly on MultiTracks Playback (Photo 1 & Photo 2)
@@ -9,6 +10,8 @@ public struct PadPlayerView: View {
     
     @State private var isPadsPopoverPresented: Bool = false
     @State private var isUploadingPad: Bool = false
+    @State private var didCommandResetPadFader: Bool = false
+    @State private var isNormalDragPadFader: Bool = false
     
     // Key layout order matching MultiTracks Playback exactly (2 rows x 6 columns)
     private let topRowKeys = ["Db", "Eb", "Gb", "Ab", "Bb", "B"]
@@ -323,12 +326,28 @@ public struct PadPlayerView: View {
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
+                            if didCommandResetPadFader { return }
+                            if !isNormalDragPadFader && NSEvent.modifierFlags.contains(.command) {
+                                didCommandResetPadFader = true
+                                engine.padChannelVolume = 0.80
+                                engine.updateMatrix()
+                                if engine.isEditAutomationMode {
+                                    engine.recordAutomationPadVolume(engine.padChannelVolume)
+                                }
+                                return
+                            }
+                            isNormalDragPadFader = true
                             let clampedY = max(capHeight / 2, min(slotHeight - capHeight / 2, value.location.y))
                             let norm = 1.0 - Float((clampedY - capHeight / 2) / travel)
                             engine.padChannelVolume = max(0.0, min(1.0, norm))
                             engine.updateMatrix()
                         }
                         .onEnded { _ in
+                            isNormalDragPadFader = false
+                            if didCommandResetPadFader {
+                                didCommandResetPadFader = false
+                                return
+                            }
                             if engine.isEditAutomationMode {
                                 engine.recordAutomationPadVolume(engine.padChannelVolume)
                             }

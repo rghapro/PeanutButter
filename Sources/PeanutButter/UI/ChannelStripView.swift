@@ -166,6 +166,8 @@ public struct ChannelStripView: View {
     @State private var isLongPressed: Bool = false
     @State private var isShowingClickOptions: Bool = false
     @State private var isShowingGuideOptions: Bool = false
+    @State private var didCommandResetFader: Bool = false
+    @State private var isNormalDragFader: Bool = false
     
     // Fader calibration: 0.0 = -inf, 0.80 = 0.0 dB (unity), 1.0 = +6.0 dB
     private let capHeight: CGFloat = 34
@@ -367,6 +369,15 @@ public struct ChannelStripView: View {
                                         midiManager.selectTarget(faderTarget)
                                     }
                                 } else {
+                                    if didCommandResetFader { return }
+                                    if !isNormalDragFader && NSEvent.modifierFlags.contains(.command) {
+                                        didCommandResetFader = true
+                                        track.setLiveVolume(engine.defaultChannelFaderLevel, forceDisplay: true)
+                                        engine.updateSingleTrackGain(track)
+                                        onParametersChanged()
+                                        return
+                                    }
+                                    isNormalDragFader = true
                                     let clampedY = max(capHeight / 2, min(slotHeight - capHeight / 2, value.location.y))
                                     let norm = 1.0 - Float((clampedY - capHeight / 2) / travel)
                                     track.setLiveVolume(max(0.0, min(1.0, norm)), forceDisplay: true)
@@ -374,6 +385,11 @@ public struct ChannelStripView: View {
                                 }
                             }
                             .onEnded { _ in
+                                isNormalDragFader = false
+                                if didCommandResetFader {
+                                    didCommandResetFader = false
+                                    return
+                                }
                                 if !isMapping {
                                     onParametersChanged()
                                 }
@@ -705,6 +721,8 @@ public struct PanBalanceControlView: View {
     var isAutomationMode: Bool = false
     var onCommit: (() -> Void)? = nil
     @State private var lastClickTime: TimeInterval = 0
+    @State private var didCommandResetPan: Bool = false
+    @State private var isNormalDragPan: Bool = false
     
     private let controlWidth: CGFloat = 50
     private let controlHeight: CGFloat = 12
@@ -780,6 +798,15 @@ public struct PanBalanceControlView: View {
         .simultaneousGesture(
             DragGesture(minimumDistance: 0)
                 .onChanged { value in
+                    if didCommandResetPan { return }
+                    if !isNormalDragPan && NSEvent.modifierFlags.contains(.command) {
+                        didCommandResetPan = true
+                        pan = 0.0
+                        lastClickTime = 0
+                        onCommit?()
+                        return
+                    }
+                    isNormalDragPan = true
                     let now = Date().timeIntervalSince1970
                     if now - lastClickTime < 0.35 {
                         pan = 0.0
@@ -796,6 +823,11 @@ public struct PanBalanceControlView: View {
                     }
                 }
                 .onEnded { _ in
+                    isNormalDragPan = false
+                    if didCommandResetPan {
+                        didCommandResetPan = false
+                        return
+                    }
                     lastClickTime = Date().timeIntervalSince1970
                     onCommit?()
                 }
@@ -804,6 +836,6 @@ public struct PanBalanceControlView: View {
             pan = 0.0
             onCommit?()
         }
-        .help("Pan / Balance: \(panText) (Double-click to center)")
+        .help("Pan / Balance: \(panText) (Double-click or ⌘-click to center)")
     }
 }

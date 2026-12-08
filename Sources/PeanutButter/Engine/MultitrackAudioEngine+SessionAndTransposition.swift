@@ -1674,7 +1674,7 @@ extension MultitrackAudioEngine {
     
     /// Caches the current active song's stems (if any), appends a fresh blank song to the setlist,
     /// and selects it so the Song Builder opens with a clean slate for building a new song.
-    public func beginBuildingNewSong() -> Int? {
+    public func beginBuildingNewSong(at insertIndex: Int? = nil) -> Int? {
         let previousIdx: Int? = currentSetlist.songs.isEmpty ? nil : currentSongIndex
         
         if !currentSong.title.isEmpty && !tracks.isEmpty {
@@ -1702,16 +1702,17 @@ extension MultitrackAudioEngine {
             startPadWithSong: isGlobalStartPadWithSongEnabled,
             padPresetId: PadLibraryManager.shared.activePackId
         )
-        currentSetlist.songs.append(newSong)
+        let targetIdx = insertIndex.map { max(0, min(currentSetlist.songs.count, $0)) } ?? currentSetlist.songs.count
+        currentSetlist.songs.insert(newSong, at: targetIdx)
         currentSong = newSong
-        currentSongIndex = currentSetlist.songs.count - 1
+        currentSongIndex = targetIdx
         updateSMPTEState(persistDevicePreset: false)
         syncMixState()
         objectWillChange.send()
         return previousIdx
     }
     
-    public func addSongToSetlist(song: Song, loadedTracks: [(StemTrack, AVAudioPCMBuffer)]) {
+    public func addSongToSetlist(song: Song, loadedTracks: [(StemTrack, AVAudioPCMBuffer)], at insertIndex: Int? = nil) {
         let canonicalFormat = getCanonicalProcessingFormat()
         var mutableSong = song
         mutableSong.startPadWithSong = isGlobalStartPadWithSongEnabled
@@ -1804,8 +1805,19 @@ extension MultitrackAudioEngine {
         if !isStubLoad {
             memoryEvictedSongIds.remove(mutableSong.id)
         }
-        currentSetlist.songs.append(mutableSong)
-        selectSongInSetlist(at: currentSetlist.songs.count - 1, updateUndoBaseline: false)
+        let targetIdx = insertIndex.map { max(0, min(currentSetlist.songs.count, $0)) } ?? currentSetlist.songs.count
+        if !currentSetlist.songs.isEmpty && currentSongIndex >= 0 && currentSongIndex < currentSetlist.songs.count {
+            if !currentSong.title.isEmpty {
+                currentSetlist.songs[currentSongIndex] = currentSong
+            }
+            currentSetlist.songs.insert(mutableSong, at: targetIdx)
+            if targetIdx <= currentSongIndex {
+                currentSongIndex += 1
+            }
+        } else {
+            currentSetlist.songs.insert(mutableSong, at: targetIdx)
+        }
+        selectSongInSetlist(at: targetIdx, updateUndoBaseline: false)
         invalidateStaleNextSongSectionGuides()
         warmSongAnnouncementsForActiveWindow()
         markSessionChanged()
@@ -1822,7 +1834,8 @@ extension MultitrackAudioEngine {
         padPresetId: String,
         musicalKey: String,
         infiniteLoop: Bool,
-        measures: Int
+        measures: Int,
+        at insertIndex: Int? = nil
     ) {
         let safeBpm = max(20.0, min(300.0, bpm))
         let tsNum = max(1, timeSignatureNumerator)
@@ -1904,8 +1917,19 @@ extension MultitrackAudioEngine {
         songBuffersCache[newSong.id] = initialTracks
         recordTrackMetadataBackup(for: newSong.id, tracks: initialTracks.map { $0.0 })
         memoryEvictedSongIds.remove(newSong.id)
-        currentSetlist.songs.append(newSong)
-        selectSongInSetlist(at: currentSetlist.songs.count - 1, updateUndoBaseline: false)
+        let targetIdx = insertIndex.map { max(0, min(currentSetlist.songs.count, $0)) } ?? currentSetlist.songs.count
+        if !currentSetlist.songs.isEmpty && currentSongIndex >= 0 && currentSongIndex < currentSetlist.songs.count {
+            if !currentSong.title.isEmpty {
+                currentSetlist.songs[currentSongIndex] = currentSong
+            }
+            currentSetlist.songs.insert(newSong, at: targetIdx)
+            if targetIdx <= currentSongIndex {
+                currentSongIndex += 1
+            }
+        } else {
+            currentSetlist.songs.insert(newSong, at: targetIdx)
+        }
+        selectSongInSetlist(at: targetIdx, updateUndoBaseline: false)
         markSessionChanged()
     }
     
@@ -2000,7 +2024,7 @@ extension MultitrackAudioEngine {
         )
     }
     
-    public func importSongPackage(from url: URL, configuredWith overrideSong: Song? = nil) throws {
+    public func importSongPackage(from url: URL, configuredWith overrideSong: Song? = nil, at insertIndex: Int? = nil) throws {
         let canonicalFormat = getCanonicalProcessingFormat()
         let fast = try PlaybackFileManager.shared.loadSongMetadataFast(from: url, canonicalFormat: canonicalFormat)
 
@@ -2045,8 +2069,8 @@ extension MultitrackAudioEngine {
             song.sourceSongId = fast.song.id
             song.id = UUID()
             applyOverrides(to: &song)
-            addSongToSetlist(song: song, loadedTracks: sharedTracks)
-            let newIndex = currentSetlist.songs.count - 1
+            addSongToSetlist(song: song, loadedTracks: sharedTracks, at: insertIndex)
+            let newIndex = currentSongIndex
             if let ov = targetOverride, needsKeyOrTempoOverride, newIndex >= 0 {
                 setKeyAndTempo(
                     semitones: ov.transposeSemitones,
@@ -2061,8 +2085,8 @@ extension MultitrackAudioEngine {
         // Progressive 2-stage load: add song card & metadata immediately, then download/decode stems in background.
         var song = fast.song
         applyOverrides(to: &song)
-        addSongToSetlist(song: song, loadedTracks: fast.stubTracks)
-        let newIndex = currentSetlist.songs.count - 1
+        addSongToSetlist(song: song, loadedTracks: fast.stubTracks, at: insertIndex)
+        let newIndex = currentSongIndex
         let targetSongId = (newIndex >= 0 && newIndex < currentSetlist.songs.count) ? currentSetlist.songs[newIndex].id : song.id
 
         let isCloudOrigin = LibraryBrowserManager.isURLInCloudLibrary(url)

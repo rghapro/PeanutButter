@@ -1364,7 +1364,9 @@ public final class PlaybackImporter {
             song.transitionType = transitionType
         }
         if let continuePad {
-            song.continuePad = continuePad
+            song.continuePad = Self.transitionSupportsContinuePad(song.transitionType) ? continuePad : false
+        } else if !Self.transitionSupportsContinuePad(song.transitionType) {
+            song.continuePad = false
         }
         if let endFadeOutEnabled {
             song.endFadeOutEnabled = endFadeOutEnabled
@@ -1911,13 +1913,20 @@ public final class PlaybackImporter {
         }
     }
     
+    public static func transitionSupportsContinuePad(_ transition: SongTransitionType) -> Bool {
+        switch transition {
+        case .cueNextSong, .stayInSong, .cueFirstSong: return true
+        case .autoLink, .overlap, .crossfade: return false
+        }
+    }
+
     public static func mapPlaybackTransition(_ storedTransition: Int, fallback: SongTransitionType = .cueNextSong) -> SongTransitionType {
         switch storedTransition {
         case 0: return .cueNextSong
-        case 1: return .stayInSong
+        case 1: return .autoLink
         case 2: return .overlap
         case 3: return .crossfade
-        case 4: return .autoLink
+        case 4: return .stayInSong
         case 5: return .cueFirstSong
         default: return fallback
         }
@@ -2298,6 +2307,9 @@ public final class PlaybackImporter {
                 TimeSignatureChange(audioTime: $0.time, numerator: $0.numerator, denominator: $0.denominator)
             }
             
+            let resolvedTransition = Self.mapPlaybackTransition(arrSettings?.storedTransition ?? 0, fallback: .cueNextSong)
+            let resolvedContinuePad = Self.transitionSupportsContinuePad(resolvedTransition) ? (arrSettings?.transitionContinuePad ?? false) : false
+
             let song = Song(
                 title: title,
                 artist: artist,
@@ -2318,8 +2330,8 @@ public final class PlaybackImporter {
                 automationPoints: automationPoints,
                 proPresenterPlaylist: (ppPlaylistRaw > 0 && ppPlaylistRaw <= 127) ? ppPlaylistRaw : nil,
                 proPresenterPlaylistItem: (ppItemRaw > 0 && ppItemRaw <= 127) ? ppItemRaw : nil,
-                transitionType: Self.mapPlaybackTransition(arrSettings?.storedTransition ?? 0, fallback: .cueNextSong),
-                continuePad: arrSettings?.transitionContinuePad ?? false,
+                transitionType: resolvedTransition,
+                continuePad: resolvedContinuePad,
                 endFadeOutEnabled: arrSettings?.endFade ?? false,
                 startPadWithSong: globalStartPad || (arrSettings?.includePad ?? false),
                 padPresetId: defaultPadPreset,
@@ -2448,7 +2460,7 @@ public final class PlaybackImporter {
             arrSettings?.storedTransition ?? 0,
             fallback: (arrSettings == nil && infiniteLoop) ? .stayInSong : .cueNextSong
         )
-        let resolvedContinuePad = arrSettings?.transitionContinuePad ?? ambientPadEnabled
+        let resolvedContinuePad = Self.transitionSupportsContinuePad(resolvedTransition) ? (arrSettings?.transitionContinuePad ?? ambientPadEnabled) : false
 
         let rawMidiCues = fetchMIDICues(db: db, songPK: songPK, sections: sections)
         let midiCues: [MIDICue] = rawMidiCues.map { cue in

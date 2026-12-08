@@ -9,6 +9,7 @@ public struct SongLibraryBrowserView: View {
     @ObservedObject var engine: MultitrackAudioEngine
     @ObservedObject private var library = LibraryBrowserManager.shared
 
+    let insertAtIndex: Int?
     let onImportFromFinder: () -> Void
     let onImportFromFolder: () -> Void
     let onBuildNewSong: () -> Void
@@ -27,6 +28,7 @@ public struct SongLibraryBrowserView: View {
 
     public init(
         engine: MultitrackAudioEngine,
+        insertAtIndex: Int? = nil,
         onImportFromFinder: @escaping () -> Void,
         onImportFromFolder: @escaping () -> Void = {},
         onBuildNewSong: @escaping () -> Void,
@@ -34,6 +36,7 @@ public struct SongLibraryBrowserView: View {
         onBack: (() -> Void)? = nil
     ) {
         self.engine = engine
+        self.insertAtIndex = insertAtIndex
         self.onImportFromFinder = onImportFromFinder
         self.onImportFromFolder = onImportFromFolder
         self.onBuildNewSong = onBuildNewSong
@@ -89,7 +92,7 @@ public struct SongLibraryBrowserView: View {
                     },
                     onConfirmAddToSetlist: { configuredSong in
                         do {
-                            try engine.importSongPackage(from: item.url, configuredWith: configuredSong)
+                            try engine.importSongPackage(from: item.url, configuredWith: configuredSong, at: insertAtIndex)
                             onDismiss()
                         } catch {
                             selectedLibraryItem = nil

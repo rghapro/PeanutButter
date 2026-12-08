@@ -9,10 +9,10 @@ struct PlaybackImporterAndClickRaceTests {
     @Test
     func mapPlaybackTransitionExactIdentityMapping() {
         #expect(PlaybackImporter.mapPlaybackTransition(0) == .cueNextSong)
-        #expect(PlaybackImporter.mapPlaybackTransition(1) == .stayInSong)
+        #expect(PlaybackImporter.mapPlaybackTransition(1) == .autoLink)
         #expect(PlaybackImporter.mapPlaybackTransition(2) == .overlap)
         #expect(PlaybackImporter.mapPlaybackTransition(3) == .crossfade)
-        #expect(PlaybackImporter.mapPlaybackTransition(4) == .autoLink)
+        #expect(PlaybackImporter.mapPlaybackTransition(4) == .stayInSong)
         #expect(PlaybackImporter.mapPlaybackTransition(5) == .cueFirstSong)
         #expect(PlaybackImporter.mapPlaybackTransition(99) == .cueNextSong)
         #expect(PlaybackImporter.mapPlaybackTransition(-1, fallback: .stayInSong) == .stayInSong)
@@ -773,13 +773,15 @@ struct PlaybackImporterAndClickRaceTests {
             targetKey: "D",
             targetBPM: 76.0,
             contentKey: "1:9999",
-            transitionType: .autoLink
+            transitionType: .autoLink,
+            continuePad: true
         )
 
         #expect(merged.song.title == "Goodness of God")
         #expect(merged.song.musicalKey == "C")
         #expect(merged.song.transposeSemitones == 2)
         #expect(merged.song.transitionType == .autoLink)
+        #expect(merged.song.continuePad == false)
         #expect(abs(merged.song.bpm - 76.0) < 0.01)
         #expect(abs(merged.song.originalBPM - 72.0) < 0.01)
         #expect(merged.song.sections.count == 1)

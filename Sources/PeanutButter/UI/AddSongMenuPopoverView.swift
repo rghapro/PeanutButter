@@ -8,6 +8,7 @@ public struct AddSongMenuPopoverView: View {
     @ObservedObject var engine: MultitrackAudioEngine
     @ObservedObject private var padManager = PadLibraryManager.shared
 
+    let insertAtIndex: Int?
     let onImportFromFinder: () -> Void
     let onImportFromFolder: () -> Void
     let onBuildNewSong: () -> Void
@@ -72,12 +73,14 @@ public struct AddSongMenuPopoverView: View {
 
     public init(
         engine: MultitrackAudioEngine,
+        insertAtIndex: Int? = nil,
         onImportFromFinder: @escaping () -> Void,
         onImportFromFolder: @escaping () -> Void = {},
         onBuildNewSong: @escaping () -> Void,
         onDismiss: @escaping () -> Void
     ) {
         self.engine = engine
+        self.insertAtIndex = insertAtIndex
         self.onImportFromFinder = onImportFromFinder
         self.onImportFromFolder = onImportFromFolder
         self.onBuildNewSong = onBuildNewSong
@@ -111,6 +114,7 @@ public struct AddSongMenuPopoverView: View {
             case .songs:
                 SongLibraryBrowserView(
                     engine: engine,
+                    insertAtIndex: insertAtIndex,
                     onImportFromFinder: onImportFromFinder,
                     onImportFromFolder: onImportFromFolder,
                     onBuildNewSong: onBuildNewSong,
@@ -1034,7 +1038,8 @@ public struct AddSongMenuPopoverView: View {
             padPresetId: selectedPadPackId,
             musicalKey: selectedKey,
             infiniteLoop: infiniteLoop,
-            measures: parsedMeasures
+            measures: parsedMeasures,
+            at: insertAtIndex
         )
         onDismiss()
     }

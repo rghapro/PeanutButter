@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 /// Channel strip for Sub-Mix Busses when the mixer is switched to BUSES mode (matching Playback)
 public struct BusChannelStripView: View {
@@ -8,6 +9,9 @@ public struct BusChannelStripView: View {
     var onToggleExpand: (() -> Void)? = nil
     let onParametersChanged: () -> Void
     
+    @State private var didCommandResetFader: Bool = false
+    @State private var isNormalDragFader: Bool = false
+
     // Fader calibration
     private let capHeight: CGFloat = 34
     private let capWidth: CGFloat = 42
@@ -200,6 +204,14 @@ public struct BusChannelStripView: View {
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
+                            if didCommandResetFader { return }
+                            if !isNormalDragFader && NSEvent.modifierFlags.contains(.command) {
+                                didCommandResetFader = true
+                                bus.volume = 0.80 // 0.0 dB unity
+                                onParametersChanged()
+                                return
+                            }
+                            isNormalDragFader = true
                             let clampedY = max(capHeight / 2, min(slotHeight - capHeight / 2, value.location.y))
                             let norm = 1.0 - Float((clampedY - capHeight / 2) / travel)
                             bus.volume = max(0.0, min(1.0, norm))
@@ -210,6 +222,11 @@ public struct BusChannelStripView: View {
                             }
                         }
                         .onEnded { _ in
+                            isNormalDragFader = false
+                            if didCommandResetFader {
+                                didCommandResetFader = false
+                                return
+                            }
                             onParametersChanged()
                         }
                 )

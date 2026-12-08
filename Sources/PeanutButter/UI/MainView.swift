@@ -16,6 +16,7 @@ public struct MainView: View {
     @State private var expandedBusIds: Set<UUID> = []
     @State private var activeSongCardMenuSongId: UUID? = nil
     @State private var activeTransitionSongIndex: Int? = nil
+    @State private var activeInsertSongIndex: Int? = nil
     @State private var isTopLeftMIDICuesMenuOpen: Bool = false
     @State private var isShowingDeleteAllMIDICuesAlert: Bool = false
     @State private var isTopLeftDirectionalCuesMenuOpen: Bool = false
@@ -43,6 +44,8 @@ public struct MainView: View {
     @State private var mixerScrollOffset: CGFloat = 0
     @State private var mixerContentWidth: CGFloat = 0
     @State private var mixerContainerWidth: CGFloat = 0
+    @State private var didCommandResetPadStrip: Bool = false
+    @State private var isNormalDragPadStrip: Bool = false
     @State private var mixerScrollView: NSScrollView?
     
     // Global Event Monitor for Reliable Keyboard Shortcuts
@@ -2304,7 +2307,7 @@ public struct MainView: View {
                             Color.clear
                                 .frame(width: max(0, leadingSpacer), height: badgeSize)
                             
-                            let isContinuePad = song.continuePad
+                            let isContinuePad = song.continuePad && (isLastSong || song.transitionType == .cueNextSong || song.transitionType == .stayInSong || song.transitionType == .cueFirstSong)
                             let isContinueClick = song.continueClick
                             let isCueNextSection = song.isCueNextSongSectionEffective(isLastSongInSetlist: isLastSong)
                             let greenColor = Color(red: 0.25, green: 0.88, blue: 0.45)
@@ -2383,6 +2386,70 @@ public struct MainView: View {
                         }
                     }
                     .padding(.top, 0)
+                }
+
+                // Layer 3: Between-Song "+" Insert Badges at Bottom Corners in Edit -> Setlist / Song Map
+                if isEditingSetlistSongMap && engine.currentSetlist.songs.count >= 2 {
+                    HStack(spacing: 0) {
+                        ForEach(0..<(engine.currentSetlist.songs.count - 1), id: \.self) { index in
+                            let insertIdx = index + 1
+                            let plusSize: CGFloat = 24.0
+                            let leadingSpacer: CGFloat = (index == 0)
+                                ? (cardWidth + (cardGap - plusSize) / 2.0)
+                                : (cardStride - plusSize)
+
+                            Color.clear
+                                .frame(width: max(0, leadingSpacer), height: plusSize)
+
+                            Button(action: {
+                                activeInsertSongIndex = insertIdx
+                            }) {
+                                ZStack {
+                                    Circle()
+                                        .fill(Color(red: 0.14, green: 0.15, blue: 0.17))
+                                        .frame(width: plusSize, height: plusSize)
+                                    Circle()
+                                        .stroke(Color.white.opacity(0.40), lineWidth: 1.0)
+                                        .frame(width: plusSize, height: plusSize)
+                                    Image(systemName: "plus")
+                                        .font(.system(size: 12, weight: .bold))
+                                        .foregroundColor(.white)
+                                }
+                                .frame(width: plusSize, height: plusSize)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help("Insert Song Between Songs")
+                            .popover(
+                                isPresented: Binding(
+                                    get: { activeInsertSongIndex == insertIdx },
+                                    set: { if !$0 { activeInsertSongIndex = nil } }
+                                ),
+                                arrowEdge: .bottom
+                            ) {
+                                AddSongMenuPopoverView(
+                                    engine: engine,
+                                    insertAtIndex: insertIdx,
+                                    onImportFromFinder: {
+                                        importSongDialog(insertAtIndex: insertIdx)
+                                    },
+                                    onImportFromFolder: {
+                                        importSongFromFolderDialog(insertAtIndex: insertIdx)
+                                    },
+                                    onBuildNewSong: {
+                                        previousSongIndexBeforeNewSong = engine.beginBuildingNewSong(at: insertIdx)
+                                        isCreatingNewSongInBuilder = true
+                                        pendingFolderImportForBuilder = nil
+                                        isSongBuilderPresented = true
+                                    },
+                                    onDismiss: {
+                                        activeInsertSongIndex = nil
+                                    }
+                                )
+                            }
+                        }
+                    }
+                    .padding(.top, 98)
                 }
             }
             .padding(.horizontal, horizontalOuterPadding)
@@ -2814,11 +2881,28 @@ public struct MainView: View {
                 .contentShape(Rectangle())
                 .gesture(
                     DragGesture(minimumDistance: 0).onChanged { value in
+                        if didCommandResetPadStrip { return }
+                        if !isNormalDragPadStrip && NSEvent.modifierFlags.contains(.command) {
+                            didCommandResetPadStrip = true
+                            engine.padChannelVolume = 0.80
+                            engine.updateMatrix()
+                            engine.markSessionChanged()
+                            if engine.isEditAutomationMode {
+                                engine.recordAutomationPadVolume(engine.padChannelVolume)
+                            }
+                            return
+                        }
+                        isNormalDragPadStrip = true
                         let clampedY = max(capHeight / 2, min(slotHeight - capHeight / 2, value.location.y))
                         let norm = 1.0 - Float((clampedY - capHeight / 2) / travel)
                         engine.padChannelVolume = max(0.0, min(1.0, norm))
                         engine.updateMatrix()
                     }.onEnded { _ in
+                        isNormalDragPadStrip = false
+                        if didCommandResetPadStrip {
+                            didCommandResetPadStrip = false
+                            return
+                        }
                         engine.markSessionChanged()
                         if engine.isEditAutomationMode {
                             engine.recordAutomationPadVolume(engine.padChannelVolume)
@@ -2964,7 +3048,7 @@ public struct MainView: View {
         }
     }
     
-    private func importSongDialog() {
+    private func importSongDialog(insertAtIndex: Int? = nil) {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
@@ -2981,9 +3065,9 @@ public struct MainView: View {
         panel.message = "Choose a Song Package (.pbsong or .multitrack)"
         panel.prompt = "Import Song"
         
-                if panel.runModal() == .OK, let url = panel.url {
+        if panel.runModal() == .OK, let url = panel.url {
             do {
-                try engine.importSongPackage(from: url)
+                try engine.importSongPackage(from: url, at: insertAtIndex)
                 showStatus("Imported song: \(url.deletingPathExtension().lastPathComponent)")
             } catch {
                 showStatus("Import error: \(error.localizedDescription)")
@@ -2991,7 +3075,7 @@ public struct MainView: View {
         }
     }
 
-    private func importSongFromFolderDialog() {
+    private func importSongFromFolderDialog(insertAtIndex: Int? = nil) {
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
@@ -3001,17 +3085,17 @@ public struct MainView: View {
         panel.prompt = "Import Folder"
 
         if panel.runModal() == .OK, let url = panel.url {
-            beginImportingSongFolder(at: url)
+            beginImportingSongFolder(at: url, insertAtIndex: insertAtIndex)
         }
     }
 
-    private func beginImportingSongFolder(at folderURL: URL) {
+    private func beginImportingSongFolder(at folderURL: URL, insertAtIndex: Int? = nil) {
         let scan = SongFolderImporter.scan(folderURL: folderURL)
         guard !scan.audioURLs.isEmpty else {
             showStatus("No supported audio stems found in \(folderURL.lastPathComponent)")
             return
         }
-        previousSongIndexBeforeNewSong = engine.beginBuildingNewSong()
+        previousSongIndexBeforeNewSong = engine.beginBuildingNewSong(at: insertAtIndex)
         isCreatingNewSongInBuilder = true
         pendingFolderImportForBuilder = scan
         isSongBuilderPresented = true

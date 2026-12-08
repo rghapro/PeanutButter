@@ -2262,13 +2262,14 @@ public final class RemoteControlServer: ObservableObject {
         let currentTime = engine.playbackOffsetSeconds
         let pos = engine.transportPosition
         let bpm = pos.currentBPM > 20 ? pos.currentBPM : song.bpm
+        let liveEffectiveKey = liveChartsEffectiveKey(for: song, arrangementTime: currentTime, engine: engine)
 
         let songChanged = ChartSyncEvent.songChanged(
             songIndex: engine.currentSongIndex,
             songId: song.id,
             sourceSongId: song.sourceSongId,
             title: song.title,
-            effectiveKey: song.currentTransposedKey,
+            effectiveKey: liveEffectiveKey,
             originalKey: song.musicalKey,
             transposeSemitones: song.transposeSemitones,
             bpm: bpm,
@@ -2383,11 +2384,12 @@ public final class RemoteControlServer: ObservableObject {
         let bpm = song.bpm > 20 ? song.bpm : 120.0
         let tsNum = max(1, song.timeSignatureNumerator)
         let tsDen = max(1, song.timeSignatureDenominator)
+        let liveEffectiveKey = liveChartsEffectiveKey(for: song, arrangementTime: currentTime, engine: engine)
 
         // Update tracking state first so the next chartsSyncTimer tick does not emit duplicates
         lastChartSongId = song.id
         lastChartQueuedSectionId = nil
-        lastChartKeySignature = "\(song.id.uuidString):\(song.musicalKey):\(song.transposeSemitones)"
+        lastChartKeySignature = "\(song.id.uuidString):\(song.musicalKey):\(song.transposeSemitones):\(liveEffectiveKey)"
         lastChartTempoSignature = String(format: "%.2f:%d/%d", bpm, tsNum, tsDen)
         lastChartIsPlaying = isPlaying
         lastChartBar = 1
@@ -2401,7 +2403,7 @@ public final class RemoteControlServer: ObservableObject {
             songId: song.id,
             sourceSongId: song.sourceSongId,
             title: song.title,
-            effectiveKey: song.currentTransposedKey,
+            effectiveKey: liveEffectiveKey,
             originalKey: song.musicalKey,
             transposeSemitones: song.transposeSemitones,
             bpm: bpm,
@@ -2448,6 +2450,20 @@ public final class RemoteControlServer: ObservableObject {
         ))
     }
 
+    internal func liveChartsEffectiveKey(for song: Song, arrangementTime: TimeInterval, engine: MultitrackAudioEngine?) -> String {
+        guard !song.keyChanges.isEmpty else { return song.currentTransposedKey }
+        let srcTime: TimeInterval
+        if let engine, engine.currentSong.id == song.id {
+            srcTime = engine.audioTime(forArrangementTime: arrangementTime)
+        } else if let sec = song.sections.first(where: { arrangementTime >= $0.startTime && arrangementTime < $0.endTime }) {
+            srcTime = sec.sourceAudioStartTime + (arrangementTime - sec.startTime)
+        } else {
+            srcTime = arrangementTime
+        }
+        let eff = song.effectiveKey(atSourceTime: srcTime).trimmingCharacters(in: .whitespacesAndNewlines)
+        return eff.isEmpty ? song.currentTransposedKey : eff
+    }
+
     private func broadcastChartsEventsIfNeeded() {
         guard isRunning, let engine = engine else { return }
         let chartsClients = webSocketClients.values.filter { $0.isAuthenticated && $0.role == .charts }
@@ -2459,6 +2475,7 @@ public final class RemoteControlServer: ObservableObject {
         let pos = engine.transportPosition
         let bpm = pos.currentBPM > 20 ? pos.currentBPM : song.bpm
         let isPlaying = engine.playbackState == .playing
+        let liveEffectiveKey = liveChartsEffectiveKey(for: song, arrangementTime: currentTime, engine: engine)
 
         // 1. Setlist structure / chart revisions changed
         let setlistSig = currentSetlistChartsSignature(for: engine)
@@ -2483,7 +2500,7 @@ public final class RemoteControlServer: ObservableObject {
                 songId: song.id,
                 sourceSongId: song.sourceSongId,
                 title: song.title,
-                effectiveKey: song.currentTransposedKey,
+                effectiveKey: liveEffectiveKey,
                 originalKey: song.musicalKey,
                 transposeSemitones: song.transposeSemitones,
                 bpm: bpm,
@@ -2494,12 +2511,12 @@ public final class RemoteControlServer: ObservableObject {
         }
 
         // 3. Key changed
-        let keySig = "\(song.id.uuidString):\(song.musicalKey):\(song.transposeSemitones)"
+        let keySig = "\(song.id.uuidString):\(song.musicalKey):\(song.transposeSemitones):\(liveEffectiveKey)"
         if !songChanged && keySig != lastChartKeySignature {
             sendChartsEventToAll(.keyChanged(
                 songId: song.id,
                 originalKey: song.musicalKey,
-                effectiveKey: song.currentTransposedKey,
+                effectiveKey: liveEffectiveKey,
                 transposeSemitones: song.transposeSemitones
             ))
         }

@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 /// Right-hand control sidebar and Master output strip from MultiTracks Playback
 public struct MasterMixerControlView: View {
@@ -9,6 +10,8 @@ public struct MasterMixerControlView: View {
     let onTogglePadPlayer: () -> Void
     
     @State private var dragMasterVolume: Float? = nil
+    @State private var didCommandResetMaster: Bool = false
+    @State private var isNormalDragMaster: Bool = false
     
     private let capHeight: CGFloat = 34
     private let capWidth: CGFloat = 42
@@ -278,6 +281,14 @@ public struct MasterMixerControlView: View {
                                             midiManager.selectTarget("master_fader")
                                         }
                                     } else {
+                                        if didCommandResetMaster { return }
+                                        if !isNormalDragMaster && NSEvent.modifierFlags.contains(.command) {
+                                            didCommandResetMaster = true
+                                            dragMasterVolume = nil
+                                            engine.masterVolume = 0.80 // 0 dB unity
+                                            return
+                                        }
+                                        isNormalDragMaster = true
                                         let clampedY = max(capHeight / 2, min(slotHeight - capHeight / 2, value.location.y))
                                         let norm = max(0.0, min(1.0, 1.0 - Float((clampedY - capHeight / 2) / travel)))
                                         dragMasterVolume = norm
@@ -285,6 +296,11 @@ public struct MasterMixerControlView: View {
                                     }
                                 }
                                 .onEnded { _ in
+                                    isNormalDragMaster = false
+                                    if didCommandResetMaster {
+                                        didCommandResetMaster = false
+                                        return
+                                    }
                                     if !isMasterMapping, let finalVol = dragMasterVolume {
                                         dragMasterVolume = nil
                                         engine.commitInteractiveMasterVolume(finalVol)

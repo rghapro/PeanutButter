@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 /// Channel strip for individual Guide sub-channels (Sections, Directions/Guide, Fallback),
 /// presented in the slide-out drawer directly beside the main Guide channel strip.
@@ -10,6 +11,8 @@ public struct GuideSubChannelStripView: View {
     private let capHeight: CGFloat = 34
     private let capWidth: CGFloat = 42
     @State private var draggingVolume: Float? = nil
+    @State private var didCommandResetFader: Bool = false
+    @State private var isNormalDragFader: Bool = false
 
     public init(channel: GuideSubChannel, engine: MultitrackAudioEngine) {
         self.channel = channel
@@ -160,12 +163,26 @@ public struct GuideSubChannelStripView: View {
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
+                            if didCommandResetFader { return }
+                            if !isNormalDragFader && NSEvent.modifierFlags.contains(.command) {
+                                didCommandResetFader = true
+                                let resetLevel: Float = (channel == .fallback) ? 0.80 : engine.defaultChannelFaderLevel
+                                draggingVolume = nil
+                                engine.setGuideSubChannelVolume(channel: channel, volume: resetLevel, commit: true)
+                                return
+                            }
+                            isNormalDragFader = true
                             let clampedY = max(capHeight / 2, min(slotHeight - capHeight / 2, value.location.y))
                             let norm = max(0.0, min(1.0, 1.0 - Float((clampedY - capHeight / 2) / travel)))
                             draggingVolume = norm
                             engine.setGuideSubChannelVolume(channel: channel, volume: norm, commit: false)
                         }
                         .onEnded { value in
+                            isNormalDragFader = false
+                            if didCommandResetFader {
+                                didCommandResetFader = false
+                                return
+                            }
                             let clampedY = max(capHeight / 2, min(slotHeight - capHeight / 2, value.location.y))
                             let norm = max(0.0, min(1.0, 1.0 - Float((clampedY - capHeight / 2) / travel)))
                             draggingVolume = nil

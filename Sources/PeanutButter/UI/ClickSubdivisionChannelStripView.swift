@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 /// Channel strip for individual Click Metronome subdivisions (Accent, 1/4, 1/8, 1/16),
 /// presented in the slide-out drawer directly beside the main Click channel strip
@@ -10,6 +11,8 @@ public struct ClickSubdivisionChannelStripView: View {
     private let capHeight: CGFloat = 34
     private let capWidth: CGFloat = 42
     @State private var draggingVolume: Float? = nil
+    @State private var didCommandResetFader: Bool = false
+    @State private var isNormalDragFader: Bool = false
     
     public init(subdivision: ClickSubdivision, engine: MultitrackAudioEngine) {
         self.subdivision = subdivision
@@ -160,12 +163,25 @@ public struct ClickSubdivisionChannelStripView: View {
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
+                            if didCommandResetFader { return }
+                            if !isNormalDragFader && NSEvent.modifierFlags.contains(.command) {
+                                didCommandResetFader = true
+                                draggingVolume = nil
+                                engine.setClickSubdivisionVolume(subdivision: subdivision, volume: engine.defaultChannelFaderLevel, commit: true)
+                                return
+                            }
+                            isNormalDragFader = true
                             let clampedY = max(capHeight / 2, min(slotHeight - capHeight / 2, value.location.y))
                             let norm = max(0.0, min(1.0, 1.0 - Float((clampedY - capHeight / 2) / travel)))
                             draggingVolume = norm
                             engine.setClickSubdivisionVolume(subdivision: subdivision, volume: norm, commit: false)
                         }
                         .onEnded { value in
+                            isNormalDragFader = false
+                            if didCommandResetFader {
+                                didCommandResetFader = false
+                                return
+                            }
                             let clampedY = max(capHeight / 2, min(slotHeight - capHeight / 2, value.location.y))
                             let norm = max(0.0, min(1.0, 1.0 - Float((clampedY - capHeight / 2) / travel)))
                             draggingVolume = nil
