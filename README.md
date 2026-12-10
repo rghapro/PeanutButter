@@ -1,11 +1,19 @@
-# PeanutButter
+<p align="center">
+  <img src="Sources/PeanutButter/Resources/AppIcon.iconset/icon_512x512.png" alt="PeanutButter App Icon" width="128" />
+</p>
 
-### A free, open-source macOS multitrack workstation for live worship and stage performance.
+<h1 align="center">PeanutButter</h1>
 
-![macOS 14+](https://img.shields.io/badge/macOS-14.0%2B-111827?style=for-the-badge&logo=apple)
-![Swift](https://img.shields.io/badge/Built%20With-Swift%20%26%20CoreAudio-0ea5e9?style=for-the-badge&logo=swift)
-![Offline Ready](https://img.shields.io/badge/Stage%20Mode-100%25%20Offline%20Ready-10b981?style=for-the-badge)
-![License GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-f59e0b?style=for-the-badge)
+<p align="center">
+  <strong>A free, open-source macOS multitrack workstation for live worship and stage performance.</strong>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/macOS-14.0%2B-111827?style=for-the-badge&logo=apple" alt="macOS 14+" />
+  <img src="https://img.shields.io/badge/Built%20With-Swift%20%26%20CoreAudio-0ea5e9?style=for-the-badge&logo=swift" alt="Swift" />
+  <img src="https://img.shields.io/badge/Stage%20Mode-100%25%20Offline%20Ready-10b981?style=for-the-badge" alt="Offline Ready" />
+  <img src="https://img.shields.io/badge/License-GPL--3.0-f59e0b?style=for-the-badge" alt="License GPL-3.0" />
+</p>
 
 PeanutButter is a native macOS multitrack playback app licensed under `GPL-3.0`. It includes multi-channel audio routing, 16 sub-mix buses, 8 MIDI automation buses, ProPresenter triggers, SMPTE LTC timecode, formant-preserving key and tempo shifting, a wireless browser remote, live **Jelly Charts** sync, optional team cloud sync, and offline rehearsal mix bouncing.
 
