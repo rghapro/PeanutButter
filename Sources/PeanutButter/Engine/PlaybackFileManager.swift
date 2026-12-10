@@ -159,6 +159,14 @@ public struct SongPackageMetadata: Codable, Sendable {
     public var timeSignatureDenominator: Int
     public var musicalKey: String
     public var transposeSemitones: Int = 0
+    public var effectiveMusicalKey: String {
+        let trimmed = musicalKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "—" {
+            return transposeSemitones == 0 ? "C" : MusicalKeyHelper.transposedKey(originalKey: "C", semitones: transposeSemitones)
+        }
+        guard transposeSemitones != 0 else { return trimmed }
+        return MusicalKeyHelper.transposedKey(originalKey: trimmed, semitones: transposeSemitones)
+    }
     public var preserveVocalFormants: Bool = true
     public var sections: [SongSection]
     public var defaultSections: [SongSection] = []

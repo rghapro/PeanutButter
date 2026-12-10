@@ -237,7 +237,7 @@ public struct SongLibraryBrowserView: View {
                 .background(Color.white.opacity(0.08))
 
             // Library List
-            if library.isScanningSongs {
+            if library.isScanningSongs && library.songs.isEmpty {
                 Spacer()
                 ProgressView()
                     .controlSize(.small)
@@ -291,7 +291,8 @@ public struct SongLibraryBrowserView: View {
                             HStack(spacing: 0) {
                                 Button(action: {
                                     do {
-                                        let metaSong = try PlaybackFileManager.shared.loadSongMetadataOnly(from: item.url)
+                                        var metaSong = try PlaybackFileManager.shared.loadSongMetadataOnly(from: item.url)
+                                        metaSong.resetToCleanLibraryDefault(preserveDefaultCues: true)
                                         withAnimation(.easeInOut(duration: 0.16)) {
                                             selectedLibraryItem = item
                                             stagedSong = metaSong

@@ -186,8 +186,8 @@ public struct MIDIMappingSongCardView: View {
                             .foregroundColor(Color(white: 0.90))
                             .lineLimit(1)
                             .truncationMode(.tail)
-                        if !s.musicalKey.isEmpty {
-                            Text("(\(s.musicalKey))")
+                        if !s.currentTransposedKey.isEmpty {
+                            Text("(\(s.currentTransposedKey))")
                                 .font(.system(size: 11, weight: .medium))
                                 .foregroundColor(Color(white: 0.90))
                                 .fixedSize(horizontal: true, vertical: false)

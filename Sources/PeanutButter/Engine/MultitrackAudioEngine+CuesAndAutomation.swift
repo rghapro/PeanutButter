@@ -384,13 +384,21 @@ extension MultitrackAudioEngine {
     
     /// Pulls the most recently saved MIDI cues (and ProPresenter MIDI playlist/item) from Cloud (for cloud songs) or Local `.pbsong`.
     @discardableResult
-    public func refreshMIDICuesFromLibrary(forSongIndex targetIndex: Int? = nil) -> String {
+    public func refreshMIDICuesFromLibrary(
+        forSongIndex targetIndex: Int? = nil,
+        libraryPackageURLOverride: URL? = nil
+    ) -> String {
         let idx = targetIndex ?? currentSongIndex
         var song: Song = (idx == currentSongIndex) ? currentSong : (
             (idx >= 0 && idx < currentSetlist.songs.count) ? currentSetlist.songs[idx] : currentSong
         )
         
-        guard let match = resolveSongLibraryPackageURL(for: song) else {
+        let match: (url: URL, isCloud: Bool)
+        if let overrideURL = libraryPackageURLOverride {
+            match = (overrideURL, LibraryBrowserManager.isURLInCloudLibrary(overrideURL))
+        } else if let resolved = resolveSongLibraryPackageURL(for: song) {
+            match = resolved
+        } else {
             return "No Saved Song Found"
         }
         let jsonURL = match.url.appendingPathComponent("song.json")
@@ -399,15 +407,87 @@ extension MultitrackAudioEngine {
             return "Failed to Read MIDI Cues"
         }
         
-        song.midiCues = meta.midiCues
-        song.defaultMidiCues = meta.defaultMidiCues ?? meta.midiCues
+        let libDefaultSections = !meta.defaultSections.isEmpty ? meta.defaultSections : meta.sections
+        let libDefaultMidi = meta.defaultMidiCues ?? meta.midiCues
+        song.defaultMidiCues = libDefaultMidi
+
+        let songBPM = song.originalBPM > 0 ? song.originalBPM : song.bpm
+        func sectionsMatch(_ lhs: [SongSection], _ rhs: [SongSection]) -> Bool {
+            guard lhs.count == rhs.count else { return false }
+            return zip(lhs, rhs).allSatisfy { a, b in
+                a.name.lowercased() == b.name.lowercased() &&
+                abs(a.baseAudioStartTime - b.baseAudioStartTime) < 0.1 &&
+                abs(a.duration - b.duration) < 0.05 &&
+                a.isTrimmed == b.isTrimmed
+            }
+        }
+
+        let refreshedMidiCues: [MIDICue]
+        if let activeId = song.activeArrangementId {
+            let activeName = song.savedArrangements
+                .first(where: { $0.id == activeId })?.name
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            let matchingLibArr = meta.savedArrangements.first(where: { arr in
+                arr.id == activeId || (activeName != nil && !activeName!.isEmpty &&
+                    arr.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == activeName)
+            })
+            if let libArr = matchingLibArr, libArr.usesCustomMIDICues, !libArr.midiCues.isEmpty {
+                if sectionsMatch(libArr.sections, song.sections) {
+                    refreshedMidiCues = libArr.midiCues
+                } else {
+                    refreshedMidiCues = projectCuesOntoSections(
+                        sourceSections: libArr.sections,
+                        sourceMidi: libArr.midiCues,
+                        sourceDirectional: [],
+                        sourceAutomation: [],
+                        targetSections: song.sections,
+                        bpm: songBPM,
+                        timeSignatureNumerator: song.timeSignatureNumerator,
+                        timeSignatureDenominator: song.timeSignatureDenominator
+                    ).0
+                }
+            } else {
+                refreshedMidiCues = projectCuesOntoSections(
+                    sourceSections: libDefaultSections,
+                    sourceMidi: libDefaultMidi,
+                    sourceDirectional: [],
+                    sourceAutomation: [],
+                    targetSections: song.sections,
+                    bpm: songBPM,
+                    timeSignatureNumerator: song.timeSignatureNumerator,
+                    timeSignatureDenominator: song.timeSignatureDenominator
+                ).0
+            }
+        } else if sectionsMatch(libDefaultSections, song.sections) {
+            refreshedMidiCues = libDefaultMidi
+        } else {
+            refreshedMidiCues = projectCuesOntoSections(
+                sourceSections: libDefaultSections,
+                sourceMidi: libDefaultMidi,
+                sourceDirectional: [],
+                sourceAutomation: [],
+                targetSections: song.sections,
+                bpm: songBPM,
+                timeSignatureNumerator: song.timeSignatureNumerator,
+                timeSignatureDenominator: song.timeSignatureDenominator
+            ).0
+        }
+
+        song.midiCues = refreshedMidiCues
         if let pp = meta.proPresenterPlaylist { song.proPresenterPlaylist = pp }
         if let ppi = meta.proPresenterPlaylistItem { song.proPresenterPlaylistItem = ppi }
         ensureCuesTaggedToSections(in: &song)
+
+        if let activeId = song.activeArrangementId,
+           let arrIdx = song.savedArrangements.firstIndex(where: { $0.id == activeId }) {
+            song.savedArrangements[arrIdx].midiCues = song.midiCues
+        }
         
         if idx == currentSongIndex {
             currentSong.midiCues = song.midiCues
             currentSong.defaultMidiCues = song.defaultMidiCues
+            currentSong.savedArrangements = song.savedArrangements
             currentSong.proPresenterPlaylist = song.proPresenterPlaylist
             currentSong.proPresenterPlaylistItem = song.proPresenterPlaylistItem
             selectedMIDICueId = nil
@@ -415,6 +495,7 @@ extension MultitrackAudioEngine {
         if idx >= 0 && idx < currentSetlist.songs.count {
             currentSetlist.songs[idx].midiCues = song.midiCues
             currentSetlist.songs[idx].defaultMidiCues = song.defaultMidiCues
+            currentSetlist.songs[idx].savedArrangements = song.savedArrangements
             currentSetlist.songs[idx].proPresenterPlaylist = song.proPresenterPlaylist
             currentSetlist.songs[idx].proPresenterPlaylistItem = song.proPresenterPlaylistItem
         }

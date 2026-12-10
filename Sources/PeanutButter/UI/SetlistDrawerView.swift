@@ -95,7 +95,7 @@ public struct SetlistDrawerView: View {
                                 
                                 // Key & Tempo Badges
                                 HStack(spacing: 4) {
-                                    Text(song.musicalKey)
+                                    Text(song.currentTransposedKey)
                                         .font(.system(size: 9, weight: .bold, design: .monospaced))
                                         .foregroundColor(Color(white: 0.8))
                                         .padding(.horizontal, 5)

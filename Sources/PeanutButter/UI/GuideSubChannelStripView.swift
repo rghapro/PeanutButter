@@ -151,11 +151,7 @@ public struct GuideSubChannelStripView: View {
                     }
                     .drawingGroup()
                     .position(x: slotWidth / 2, y: currentY)
-                    .onTapGesture(count: 2) {
-                        let resetLevel: Float = (channel == .fallback) ? 0.80 : engine.defaultChannelFaderLevel
-                        draggingVolume = nil
-                        engine.setGuideSubChannelVolume(channel: channel, volume: resetLevel, commit: true)
-                    }
+                    .allowsHitTesting(false)
                 }
                 .frame(width: slotWidth, height: slotHeight)
                 .position(x: faderGeo.size.width / 2, y: slotHeight / 2)
@@ -164,7 +160,7 @@ public struct GuideSubChannelStripView: View {
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
                             if didCommandResetFader { return }
-                            if !isNormalDragFader && NSEvent.modifierFlags.contains(.command) {
+                            if !isNormalDragFader && NSEvent.isCommandKeyDown {
                                 didCommandResetFader = true
                                 let resetLevel: Float = (channel == .fallback) ? 0.80 : engine.defaultChannelFaderLevel
                                 draggingVolume = nil
@@ -187,6 +183,24 @@ public struct GuideSubChannelStripView: View {
                             let norm = max(0.0, min(1.0, 1.0 - Float((clampedY - capHeight / 2) / travel)))
                             draggingVolume = nil
                             engine.setGuideSubChannelVolume(channel: channel, volume: norm, commit: true)
+                        }
+                )
+                .simultaneousGesture(
+                    TapGesture(count: 1)
+                        .onEnded {
+                            if NSEvent.isCommandKeyDown {
+                                let resetLevel: Float = (channel == .fallback) ? 0.80 : engine.defaultChannelFaderLevel
+                                draggingVolume = nil
+                                engine.setGuideSubChannelVolume(channel: channel, volume: resetLevel, commit: true)
+                            }
+                        }
+                )
+                .simultaneousGesture(
+                    TapGesture(count: 2)
+                        .onEnded {
+                            let resetLevel: Float = (channel == .fallback) ? 0.80 : engine.defaultChannelFaderLevel
+                            draggingVolume = nil
+                            engine.setGuideSubChannelVolume(channel: channel, volume: resetLevel, commit: true)
                         }
                 )
             }

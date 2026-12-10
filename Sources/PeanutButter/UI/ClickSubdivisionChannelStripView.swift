@@ -59,6 +59,19 @@ public struct ClickSubdivisionChannelStripView: View {
     private var isSoloed: Bool {
         engine.clickSoloedSubdivisions.contains(subdivision)
     }
+
+    private var defaultSubdivisionVolume: Float {
+        let defaults = Song.defaultClickSubdivisionSettings(
+            bpm: engine.currentSong.bpm,
+            timeSignatureDenominator: engine.currentSong.timeSignatureDenominator
+        )
+        switch subdivision {
+        case .accent: return defaults.accentVolume
+        case .quarter: return defaults.quarterVolume
+        case .eighth: return defaults.eighthVolume
+        case .sixteenth: return defaults.sixteenthVolume
+        }
+    }
     
     private var clickMeterModel: StereoMeterModel? {
         switch subdivision {
@@ -151,11 +164,7 @@ public struct ClickSubdivisionChannelStripView: View {
                     }
                     .drawingGroup()
                     .position(x: slotWidth / 2, y: currentY)
-                    .onTapGesture(count: 2) {
-                        // Double-click resets to default fader level
-                        draggingVolume = nil
-                        engine.setClickSubdivisionVolume(subdivision: subdivision, volume: engine.defaultChannelFaderLevel, commit: true)
-                    }
+                    .allowsHitTesting(false)
                 }
                 .frame(width: slotWidth, height: slotHeight)
                 .position(x: faderGeo.size.width / 2, y: slotHeight / 2)
@@ -164,10 +173,10 @@ public struct ClickSubdivisionChannelStripView: View {
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
                             if didCommandResetFader { return }
-                            if !isNormalDragFader && NSEvent.modifierFlags.contains(.command) {
+                            if !isNormalDragFader && NSEvent.isCommandKeyDown {
                                 didCommandResetFader = true
                                 draggingVolume = nil
-                                engine.setClickSubdivisionVolume(subdivision: subdivision, volume: engine.defaultChannelFaderLevel, commit: true)
+                                engine.setClickSubdivisionVolume(subdivision: subdivision, volume: defaultSubdivisionVolume, commit: true)
                                 return
                             }
                             isNormalDragFader = true
@@ -186,6 +195,22 @@ public struct ClickSubdivisionChannelStripView: View {
                             let norm = max(0.0, min(1.0, 1.0 - Float((clampedY - capHeight / 2) / travel)))
                             draggingVolume = nil
                             engine.setClickSubdivisionVolume(subdivision: subdivision, volume: norm, commit: true)
+                        }
+                )
+                .simultaneousGesture(
+                    TapGesture(count: 1)
+                        .onEnded {
+                            if NSEvent.isCommandKeyDown {
+                                draggingVolume = nil
+                                engine.setClickSubdivisionVolume(subdivision: subdivision, volume: defaultSubdivisionVolume, commit: true)
+                            }
+                        }
+                )
+                .simultaneousGesture(
+                    TapGesture(count: 2)
+                        .onEnded {
+                            draggingVolume = nil
+                            engine.setClickSubdivisionVolume(subdivision: subdivision, volume: defaultSubdivisionVolume, commit: true)
                         }
                 )
             }

@@ -57,6 +57,16 @@ public struct PlaybackImportWizardView: View {
     @State private var saveToCloudLibrary: Bool = LibraryBrowserManager.shared.isCloudConnected
     @State private var libraryCandidates: [LibrarySongCandidate] = []
     @State private var preMatchedLibraryCount: Int = 0
+
+    // Arrangement Recovery state
+    @State private var isRecoveryMode: Bool = false
+    @State private var isScanningRecovery: Bool = false
+    @State private var recoveryCandidates: [PlaybackArrangementRecoveryCandidate] = []
+    @State private var selectedRecoveryIds: Set<URL> = []
+    @State private var isApplyingRecovery: Bool = false
+    @State private var recoveryStatusText: String = ""
+    @State private var recoveryResult: PlaybackArrangementRecoveryResult? = nil
+    @State private var recoveryError: String? = nil
     
     private let bgDark = Color(red: 0.11, green: 0.12, blue: 0.13)
     private let cardBg = Color(red: 0.16, green: 0.17, blue: 0.19)
@@ -71,19 +81,25 @@ public struct PlaybackImportWizardView: View {
         VStack(spacing: 0) {
             headerBar
             Divider().background(Color.white.opacity(0.12))
-            stepIndicatorBar
-            Divider().background(Color.white.opacity(0.08))
+            if !isRecoveryMode {
+                stepIndicatorBar
+                Divider().background(Color.white.opacity(0.08))
+            }
             
             Group {
-                switch currentStep {
-                case .selectSetlists:
-                    step1SelectSetlists
-                case .audioFolder:
-                    step2AudioFolder
-                case .reviewMatches:
-                    step3ReviewMatches
-                case .importing:
-                    step4Importing
+                if isRecoveryMode {
+                    recoveryView
+                } else {
+                    switch currentStep {
+                    case .selectSetlists:
+                        step1SelectSetlists
+                    case .audioFolder:
+                        step2AudioFolder
+                    case .reviewMatches:
+                        step3ReviewMatches
+                    case .importing:
+                        step4Importing
+                    }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -111,13 +127,24 @@ public struct PlaybackImportWizardView: View {
                     .foregroundColor(Color(white: 0.6))
             }
             Spacer()
+            if currentStep == .selectSetlists && dbURL != nil && !isRecoveryMode {
+                Button {
+                    isRecoveryMode = true
+                    scanForRecoverableArrangements()
+                } label: {
+                    Label("Recover Arrangements", systemImage: "arrow.counterclockwise.circle")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .padding(.trailing, 8)
+            }
             Button(action: onDismiss) {
                 Image(systemName: "xmark.circle.fill")
                     .font(.system(size: 18))
                     .foregroundColor(Color(white: 0.45))
             }
             .buttonStyle(.plain)
-            .disabled(isImporting)
+            .disabled(isImporting || isApplyingRecovery)
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 14)
@@ -801,11 +828,244 @@ public struct PlaybackImportWizardView: View {
         .padding(20)
     }
     
+    // MARK: - Recovery View
+
+    private var selectedRecoverableArrangementsCount: Int {
+        recoveryCandidates
+            .filter { selectedRecoveryIds.contains($0.id) }
+            .reduce(0) { $0 + $1.recoverableArrangements.count }
+    }
+
+    private var recoveryView: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if isScanningRecovery {
+                Spacer()
+                HStack {
+                    Spacer()
+                    ProgressView("Scanning Playback database for missing arrangements...")
+                        .foregroundColor(.white)
+                    Spacer()
+                }
+                Spacer()
+            } else if isApplyingRecovery {
+                Spacer()
+                VStack(spacing: 12) {
+                    ProgressView()
+                        .scaleEffect(1.1)
+                    Text(recoveryStatusText.isEmpty ? "Restoring arrangements..." : recoveryStatusText)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(.white)
+                }
+                .frame(maxWidth: .infinity)
+                Spacer()
+            } else if let error = recoveryError {
+                Spacer()
+                VStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 36))
+                        .foregroundColor(.orange)
+                    Text("Arrangement Scan Failed")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(.white)
+                    Text(error)
+                        .font(.system(size: 12))
+                        .foregroundColor(Color(white: 0.65))
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 460)
+                    Button("Retry") {
+                        scanForRecoverableArrangements()
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                .frame(maxWidth: .infinity)
+                Spacer()
+            } else if let res = recoveryResult {
+                Spacer()
+                VStack(spacing: 12) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 40))
+                        .foregroundColor(.green)
+                    Text("Arrangements Restored")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundColor(.white)
+                    Text("Restored \(res.restoredArrangementsCount) \(res.restoredArrangementsCount == 1 ? "arrangement" : "arrangements") across \(res.updatedSongsCount) \(res.updatedSongsCount == 1 ? "song" : "songs").")
+                        .font(.system(size: 13))
+                        .foregroundColor(Color(white: 0.78))
+                    if !res.updatedSongTitles.isEmpty {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(res.updatedSongTitles, id: \.self) { title in
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "music.note")
+                                            .font(.system(size: 11))
+                                            .foregroundColor(accentBlue)
+                                        Text(title)
+                                            .font(.system(size: 12))
+                                            .foregroundColor(.white)
+                                    }
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(10)
+                        }
+                        .frame(maxWidth: 440, maxHeight: 160)
+                        .background(cardBg)
+                        .cornerRadius(8)
+                    }
+                    if !res.failedSongs.isEmpty {
+                        Text("\(res.failedSongs.count) song(s) could not be updated.")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(.orange)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                Spacer()
+            } else if recoveryCandidates.isEmpty {
+                Spacer()
+                VStack(spacing: 10) {
+                    Image(systemName: "checkmark.seal.fill")
+                        .font(.system(size: 36))
+                        .foregroundColor(.green)
+                    Text("No Missing Arrangements Found")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(.white)
+                    Text("All of your Local and Cloud Library songs already have every arrangement found in Playback.")
+                        .font(.system(size: 12))
+                        .foregroundColor(Color(white: 0.65))
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 460)
+                }
+                .frame(maxWidth: .infinity)
+                Spacer()
+            } else {
+                let totalArrs = recoveryCandidates.reduce(0) { $0 + $1.recoverableArrangements.count }
+                HStack {
+                    Text("Found \(totalArrs) missing \(totalArrs == 1 ? "arrangement" : "arrangements") across \(recoveryCandidates.count) library \(recoveryCandidates.count == 1 ? "song" : "songs")")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(Color(white: 0.85))
+                    Spacer()
+                    Button("Select All") {
+                        selectedRecoveryIds = Set(recoveryCandidates.map(\.id))
+                    }
+                    .buttonStyle(.bordered)
+                    Button("Clear") {
+                        selectedRecoveryIds.removeAll()
+                    }
+                    .buttonStyle(.bordered)
+                }
+
+                ScrollView {
+                    LazyVStack(spacing: 8) {
+                        ForEach(recoveryCandidates) { cand in
+                            let isSelected = selectedRecoveryIds.contains(cand.id)
+                            Button {
+                                if isSelected {
+                                    selectedRecoveryIds.remove(cand.id)
+                                } else {
+                                    selectedRecoveryIds.insert(cand.id)
+                                }
+                            } label: {
+                                HStack(alignment: .top, spacing: 10) {
+                                    Image(systemName: isSelected ? "checkmark.square.fill" : "square")
+                                        .font(.system(size: 16))
+                                        .foregroundColor(isSelected ? accentBlue : Color(white: 0.45))
+                                        .padding(.top, 2)
+
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        HStack(spacing: 6) {
+                                            Text(cand.librarySong.title)
+                                                .font(.system(size: 13, weight: .semibold))
+                                                .foregroundColor(.white)
+                                            if !cand.librarySong.artist.isEmpty {
+                                                Text(cand.librarySong.artist)
+                                                    .font(.system(size: 11.5))
+                                                    .foregroundColor(Color(white: 0.6))
+                                                    .lineLimit(1)
+                                            }
+                                            Spacer()
+                                            Text(cand.librarySong.source == .cloud ? "Cloud" : "Local")
+                                                .font(.system(size: 10.5, weight: .semibold))
+                                                .foregroundColor(cand.librarySong.source == .cloud ? accentBlue : .green)
+                                                .padding(.horizontal, 7)
+                                                .padding(.vertical, 2)
+                                                .background((cand.librarySong.source == .cloud ? accentBlue : Color.green).opacity(0.16))
+                                                .cornerRadius(4)
+                                        }
+
+                                        Text(cand.existingArrangementNames.isEmpty
+                                             ? "Currently: Default only"
+                                             : "Currently: \(cand.existingArrangementNames.count) saved")
+                                            .font(.system(size: 11))
+                                            .foregroundColor(Color(white: 0.55))
+
+                                        ScrollView(.horizontal, showsIndicators: false) {
+                                            HStack(spacing: 6) {
+                                                let enrichedSet = Set(cand.enrichedArrangementNames.map { $0.lowercased() })
+                                                ForEach(cand.recoverableArrangements) { arr in
+                                                    let isEnriched = enrichedSet.contains(arr.name.lowercased())
+                                                    Text(isEnriched
+                                                         ? "↻ \(arr.name) (mix/cues/labels)"
+                                                         : "+ \(arr.name) (\(arr.sections.count) sections)")
+                                                        .font(.system(size: 11, weight: .medium))
+                                                        .foregroundColor(.white)
+                                                        .padding(.horizontal, 8)
+                                                        .padding(.vertical, 3)
+                                                        .background((isEnriched ? Color.orange : accentBlue).opacity(0.24))
+                                                        .cornerRadius(5)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                .padding(10)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(cardBg)
+                                .cornerRadius(8)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .stroke(isSelected ? accentBlue.opacity(0.55) : Color.white.opacity(0.06), lineWidth: 1)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(18)
+    }
+
     // MARK: - Footer Navigation
     
     private var footerBar: some View {
         HStack {
-            if currentStep == .audioFolder || currentStep == .reviewMatches {
+            if isRecoveryMode {
+                if !isApplyingRecovery && recoveryResult == nil {
+                    Button("Back") {
+                        isRecoveryMode = false
+                        recoveryError = nil
+                    }
+                    .buttonStyle(.bordered)
+                }
+
+                Spacer()
+
+                if recoveryResult != nil {
+                    Button("Done") {
+                        onDismiss()
+                    }
+                    .buttonStyle(.borderedProminent)
+                } else {
+                    let songCount = selectedRecoveryIds.count
+                    let arrCount = selectedRecoverableArrangementsCount
+                    Button("Restore \(arrCount) \(arrCount == 1 ? "Arrangement" : "Arrangements") to \(songCount) \(songCount == 1 ? "Song" : "Songs")") {
+                        applySelectedRecoveries()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(selectedRecoveryIds.isEmpty || isScanningRecovery || isApplyingRecovery || recoveryCandidates.isEmpty)
+                }
+            } else {
+                if currentStep == .audioFolder || currentStep == .reviewMatches {
                 Button("Back") {
                     if currentStep == .reviewMatches {
                         currentStep = .audioFolder
@@ -886,6 +1146,7 @@ public struct PlaybackImportWizardView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(isImporting)
+            }
             }
         }
         .padding(.horizontal, 20)
@@ -1129,6 +1390,60 @@ public struct PlaybackImportWizardView: View {
                     self.importError = error.localizedDescription
                     self.isImporting = false
                 }
+            }
+        }
+    }
+
+    private func scanForRecoverableArrangements() {
+        guard let dbURL = dbURL else { return }
+        isScanningRecovery = true
+        recoveryError = nil
+        recoveryResult = nil
+        recoveryCandidates = []
+        selectedRecoveryIds = []
+
+        let localDir = LibraryBrowserManager.shared.songsDirectory
+        let cloudDir = LibraryBrowserManager.shared.cloudSongsDirectory
+
+        Task.detached(priority: .userInitiated) {
+            do {
+                let found = try PlaybackImporter.shared.scanRecoverableArrangements(
+                    dbURL: dbURL,
+                    localSongsDir: localDir,
+                    cloudSongsDir: cloudDir
+                )
+                await MainActor.run {
+                    self.recoveryCandidates = found
+                    self.selectedRecoveryIds = Set(found.map(\.id))
+                    self.isScanningRecovery = false
+                }
+            } catch {
+                await MainActor.run {
+                    self.recoveryError = error.localizedDescription
+                    self.isScanningRecovery = false
+                }
+            }
+        }
+    }
+
+    private func applySelectedRecoveries() {
+        let chosen = recoveryCandidates.filter { selectedRecoveryIds.contains($0.id) }
+        guard !chosen.isEmpty else { return }
+
+        isApplyingRecovery = true
+        recoveryStatusText = "Restoring arrangements..."
+
+        Task.detached(priority: .userInitiated) {
+            let result = PlaybackImporter.shared.applyRecoveredArrangements(chosen) { _, status in
+                DispatchQueue.main.async {
+                    self.recoveryStatusText = status
+                }
+            }
+            await MainActor.run {
+                LibraryBrowserManager.shared.refreshSongs()
+                engine.syncLibraryArrangementsForCurrentSetlist()
+                self.recoveryResult = result
+                self.isApplyingRecovery = false
             }
         }
     }

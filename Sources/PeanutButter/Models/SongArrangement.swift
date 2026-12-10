@@ -283,7 +283,142 @@ public struct SongSection: Identifiable, Hashable, Sendable, Codable {
     }
 }
 
-/// A user-saved song arrangement containing section layout and arrangement-specific cues
+public struct ArrangementTrackMixState: Hashable, Sendable, Codable {
+    public var trackId: UUID
+    public var trackName: String
+    public var volume: Float
+    public var pan: Float
+    public var isMuted: Bool
+    public var isSoloSafe: Bool
+
+    public init(
+        trackId: UUID,
+        trackName: String,
+        volume: Float,
+        pan: Float,
+        isMuted: Bool,
+        isSoloSafe: Bool = false
+    ) {
+        self.trackId = trackId
+        self.trackName = trackName
+        self.volume = volume
+        self.pan = pan
+        self.isMuted = isMuted
+        self.isSoloSafe = isSoloSafe
+    }
+}
+
+public struct ArrangementClickGuideState: Hashable, Sendable, Codable {
+    public var clickSource: ClickSource?
+    public var guideSource: GuideSource?
+    public var clickSound: ClickSoundType?
+    public var guideVoice: GuideVoice?
+    public var guideFallbackVoice: GuideVoice?
+    public var clickAccentEnabled: Bool
+    public var clickQuarterEnabled: Bool
+    public var clickEighthEnabled: Bool
+    public var clickSixteenthEnabled: Bool
+    public var clickAccentVolume: Float
+    public var clickQuarterVolume: Float
+    public var clickEighthVolume: Float
+    public var clickSixteenthVolume: Float
+    public var guideCountInEnabled: Bool
+    public var speakDirectionalCuesOnUploadedGuide: Bool
+    public var guideSectionsEnabled: Bool
+    public var guideSectionsVolume: Float
+    public var guideDirectionsEnabled: Bool
+    public var guideDirectionsVolume: Float
+    public var guideFallbackEnabled: Bool
+    public var guideFallbackVolume: Float
+
+    public init(
+        clickSource: ClickSource? = nil,
+        guideSource: GuideSource? = nil,
+        clickSound: ClickSoundType? = nil,
+        guideVoice: GuideVoice? = nil,
+        guideFallbackVoice: GuideVoice? = nil,
+        clickAccentEnabled: Bool = true,
+        clickQuarterEnabled: Bool = true,
+        clickEighthEnabled: Bool = false,
+        clickSixteenthEnabled: Bool = false,
+        clickAccentVolume: Float = 0.80,
+        clickQuarterVolume: Float = 0.72,
+        clickEighthVolume: Float = 0.38,
+        clickSixteenthVolume: Float = 0.25,
+        guideCountInEnabled: Bool = true,
+        speakDirectionalCuesOnUploadedGuide: Bool = false,
+        guideSectionsEnabled: Bool = true,
+        guideSectionsVolume: Float = 0.80,
+        guideDirectionsEnabled: Bool = true,
+        guideDirectionsVolume: Float = 0.80,
+        guideFallbackEnabled: Bool = true,
+        guideFallbackVolume: Float = 0.80
+    ) {
+        self.clickSource = clickSource
+        self.guideSource = guideSource
+        self.clickSound = clickSound
+        self.guideVoice = guideVoice
+        self.guideFallbackVoice = guideFallbackVoice
+        self.clickAccentEnabled = clickAccentEnabled
+        self.clickQuarterEnabled = clickQuarterEnabled
+        self.clickEighthEnabled = clickEighthEnabled
+        self.clickSixteenthEnabled = clickSixteenthEnabled
+        self.clickAccentVolume = clickAccentVolume
+        self.clickQuarterVolume = clickQuarterVolume
+        self.clickEighthVolume = clickEighthVolume
+        self.clickSixteenthVolume = clickSixteenthVolume
+        self.guideCountInEnabled = guideCountInEnabled
+        self.speakDirectionalCuesOnUploadedGuide = speakDirectionalCuesOnUploadedGuide
+        self.guideSectionsEnabled = guideSectionsEnabled
+        self.guideSectionsVolume = guideSectionsVolume
+        self.guideDirectionsEnabled = guideDirectionsEnabled
+        self.guideDirectionsVolume = guideDirectionsVolume
+        self.guideFallbackEnabled = guideFallbackEnabled
+        self.guideFallbackVolume = guideFallbackVolume
+    }
+}
+
+public struct ArrangementPadTransitionState: Hashable, Sendable, Codable {
+    public var startPadWithSong: Bool
+    public var padPresetId: String?
+    public var padIntroOutroOnly: Bool
+    public var continuePad: Bool
+    public var continueClick: Bool
+    public var transitionType: SongTransitionType
+    public var cueNextSongSection: Bool
+    public var announceSongEnabled: Bool
+    public var endFadeOutEnabled: Bool
+    public var fadeEndSectionEnabled: Bool
+    public var autoInfiniteLoop: Bool
+
+    public init(
+        startPadWithSong: Bool = false,
+        padPresetId: String? = nil,
+        padIntroOutroOnly: Bool = false,
+        continuePad: Bool = false,
+        continueClick: Bool = false,
+        transitionType: SongTransitionType = .cueNextSong,
+        cueNextSongSection: Bool = false,
+        announceSongEnabled: Bool = false,
+        endFadeOutEnabled: Bool = false,
+        fadeEndSectionEnabled: Bool = false,
+        autoInfiniteLoop: Bool = false
+    ) {
+        self.startPadWithSong = startPadWithSong
+        self.padPresetId = padPresetId
+        self.padIntroOutroOnly = padIntroOutroOnly
+        self.continuePad = continuePad
+        self.continueClick = continueClick
+        self.transitionType = transitionType
+        self.cueNextSongSection = cueNextSongSection
+        self.announceSongEnabled = announceSongEnabled
+        self.endFadeOutEnabled = endFadeOutEnabled
+        self.fadeEndSectionEnabled = fadeEndSectionEnabled
+        self.autoInfiniteLoop = autoInfiniteLoop
+    }
+}
+
+/// A user-saved song arrangement containing section layout, cues, mix, key/tempo, click/guide, and pad/transition state
 public struct SavedArrangement: Identifiable, Hashable, Sendable, Codable {
     public let id: UUID
     public var name: String
@@ -292,6 +427,15 @@ public struct SavedArrangement: Identifiable, Hashable, Sendable, Codable {
     public var directionalCues: [DirectionalCue]
     public var automationPoints: [AutomationPoint]
     public var smpteCue: SMPTECue?
+    public var trackMixStates: [ArrangementTrackMixState]?
+    public var transposeSemitones: Int?
+    public var bpm: Double?
+    public var preserveVocalFormants: Bool?
+    public var clickGuideState: ArrangementClickGuideState?
+    public var padTransitionState: ArrangementPadTransitionState?
+    public var hasCustomMIDICues: Bool?
+
+    public var usesCustomMIDICues: Bool { hasCustomMIDICues ?? false }
     
     public init(
         id: UUID = UUID(),
@@ -300,7 +444,14 @@ public struct SavedArrangement: Identifiable, Hashable, Sendable, Codable {
         midiCues: [MIDICue] = [],
         directionalCues: [DirectionalCue] = [],
         automationPoints: [AutomationPoint] = [],
-        smpteCue: SMPTECue? = nil
+        smpteCue: SMPTECue? = nil,
+        trackMixStates: [ArrangementTrackMixState]? = nil,
+        transposeSemitones: Int? = nil,
+        bpm: Double? = nil,
+        preserveVocalFormants: Bool? = nil,
+        clickGuideState: ArrangementClickGuideState? = nil,
+        padTransitionState: ArrangementPadTransitionState? = nil,
+        hasCustomMIDICues: Bool? = nil
     ) {
         self.id = id
         self.name = name
@@ -309,10 +460,19 @@ public struct SavedArrangement: Identifiable, Hashable, Sendable, Codable {
         self.directionalCues = directionalCues
         self.automationPoints = automationPoints
         self.smpteCue = smpteCue
+        self.trackMixStates = trackMixStates
+        self.transposeSemitones = transposeSemitones
+        self.bpm = bpm
+        self.preserveVocalFormants = preserveVocalFormants
+        self.clickGuideState = clickGuideState
+        self.padTransitionState = padTransitionState
+        self.hasCustomMIDICues = hasCustomMIDICues
     }
     
     enum CodingKeys: String, CodingKey {
         case id, name, sections, midiCues, directionalCues, automationPoints, smpteCue
+        case trackMixStates, transposeSemitones, bpm, preserveVocalFormants, clickGuideState, padTransitionState
+        case hasCustomMIDICues
     }
     
     public init(from decoder: Decoder) throws {
@@ -324,6 +484,13 @@ public struct SavedArrangement: Identifiable, Hashable, Sendable, Codable {
         self.directionalCues = try container.decodeIfPresent([DirectionalCue].self, forKey: .directionalCues) ?? []
         self.automationPoints = try container.decodeIfPresent([AutomationPoint].self, forKey: .automationPoints) ?? []
         self.smpteCue = try container.decodeIfPresent(SMPTECue.self, forKey: .smpteCue)
+        self.trackMixStates = try container.decodeIfPresent([ArrangementTrackMixState].self, forKey: .trackMixStates)
+        self.transposeSemitones = try container.decodeIfPresent(Int.self, forKey: .transposeSemitones)
+        self.bpm = try container.decodeIfPresent(Double.self, forKey: .bpm)
+        self.preserveVocalFormants = try container.decodeIfPresent(Bool.self, forKey: .preserveVocalFormants)
+        self.clickGuideState = try container.decodeIfPresent(ArrangementClickGuideState.self, forKey: .clickGuideState)
+        self.padTransitionState = try container.decodeIfPresent(ArrangementPadTransitionState.self, forKey: .padTransitionState)
+        self.hasCustomMIDICues = try container.decodeIfPresent(Bool.self, forKey: .hasCustomMIDICues)
     }
 }
 

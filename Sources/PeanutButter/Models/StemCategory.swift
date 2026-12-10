@@ -484,13 +484,12 @@ public enum StemCategory: Int, CaseIterable, Comparable, Sendable {
 
     /// Returns Playback's canonical sort order for a track, falling back to `StemCategory` order * 1000.
     public static func playbackOrder(for trackName: String, role: TrackRole? = nil) -> Int {
-        if role == .click { return 1 }
-        if role == .guide { return 12 }
+        if role == .click { return StemCategory.click.rawValue * 1000 + 1 }
+        if role == .guide { return StemCategory.guide.rawValue * 1000 + 12 }
+        let cat = category(for: trackName, role: role)
         let key = normalizedTrackLookupKey(trackName)
-        if let entry = playbackTrackTable[key] {
-            return entry.order
-        }
-        return category(for: trackName, role: role).rawValue * 1000
+        let withinCategory = playbackTrackTable[key]?.order ?? 999
+        return cat.rawValue * 1000 + withinCategory
     }
 
     /// Returns Playback's shortened track name for narrow mixer strips & menus (e.g. `Electric Guitar 1` -> `EG 1`, `Acoustic Guitar` -> `AG`).

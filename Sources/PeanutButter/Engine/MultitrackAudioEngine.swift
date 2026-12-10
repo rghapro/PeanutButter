@@ -343,6 +343,15 @@ public final class MultitrackAudioEngine: ObservableObject {
                 }
             }
         }
+        if !song.excludesClickAndGuide,
+           song.clickSource == .generated || song.guideSource == .generated,
+           currentSetlist.songs.contains(where: { $0.id == song.id }) {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                preGenerateClickAndGuide(forSongId: song.id, force: false) {
+                    continuation.resume()
+                }
+            }
+        }
         return tracksWithBuffersForBounce(song: song)
     }
     @Published public var isEditSMPTEMode: Bool = false
@@ -499,6 +508,7 @@ public final class MultitrackAudioEngine: ObservableObject {
 
     public func closeEditMode() {
         if isEditDrawerOpen || isEditingTempoCurve || isEditSectionsMode || isEditSongMapMode || isEditMIDICuesMode || isEditDirectionalCuesMode || isEditAutomationMode || isEditMIDIMappingMode || isEditKeyboardMappingMode || isEditSMPTEMode || trimmingSection != nil {
+            let wasEditAutomationMode = isEditAutomationMode
             isEditDrawerOpen = false
             isEditDrawerCollapsed = false
             isEditingTempoCurve = false
@@ -517,7 +527,9 @@ public final class MultitrackAudioEngine: ObservableObject {
             selectedAutomationPointId = nil
             MIDIMappingManager.shared.selectedTargetId = nil
             KeyboardMappingManager.shared.selectedTargetId = nil
-            restoreBaseMixSnapshot()
+            if wasEditAutomationMode {
+                restoreBaseMixSnapshot()
+            }
             trimmingSection = nil
             updateArrangementWaveform()
         }
@@ -660,6 +672,7 @@ public final class MultitrackAudioEngine: ObservableObject {
     @Published public var hasCloudSetlistUpdate: Bool = false
     var acknowledgedCloudRevisionIds: Set<UUID> = []
     var acknowledgedCloudModDatesByFileName: [String: Date] = [:]
+    var cloudUpdateDownloadGraceByPath: [String: Date] = [:]
     @Published public internal(set) var canUndo: Bool = false
     @Published public internal(set) var canRedo: Bool = false
     var undoStack: [SessionUndoSnapshot] = []
@@ -1030,6 +1043,7 @@ public final class MultitrackAudioEngine: ObservableObject {
     var sessionHydrationGeneration: Int = 0
     var isSessionHydrationActive: Bool = false
     @Published public var isLoadingSessionMetadata: Bool = false
+    @Published public var isUpdatingSetlistInPlace: Bool = false
     
     public init() {
         self.audioEngine = AVAudioEngine()

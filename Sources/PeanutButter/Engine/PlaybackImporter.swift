@@ -259,6 +259,51 @@ public struct PlaybackImportResult {
     }
 }
 
+public struct PlaybackArrangementRecoveryCandidate: Identifiable, Hashable {
+    public var id: URL { librarySong.url }
+    public let librarySong: LibrarySongCandidate
+    public let existingArrangementNames: [String]
+    public let recoverableArrangements: [SavedArrangement]
+    public let playbackContentKey: String
+    public let newArrangementNames: [String]
+    public let enrichedArrangementNames: [String]
+
+    public init(
+        librarySong: LibrarySongCandidate,
+        existingArrangementNames: [String],
+        recoverableArrangements: [SavedArrangement],
+        playbackContentKey: String,
+        newArrangementNames: [String] = [],
+        enrichedArrangementNames: [String] = []
+    ) {
+        self.librarySong = librarySong
+        self.existingArrangementNames = existingArrangementNames
+        self.recoverableArrangements = recoverableArrangements
+        self.playbackContentKey = playbackContentKey
+        self.newArrangementNames = newArrangementNames
+        self.enrichedArrangementNames = enrichedArrangementNames
+    }
+}
+
+public struct PlaybackArrangementRecoveryResult {
+    public let updatedSongsCount: Int
+    public let restoredArrangementsCount: Int
+    public let updatedSongTitles: [String]
+    public let failedSongs: [(title: String, error: String)]
+
+    public init(
+        updatedSongsCount: Int,
+        restoredArrangementsCount: Int,
+        updatedSongTitles: [String],
+        failedSongs: [(title: String, error: String)]
+    ) {
+        self.updatedSongsCount = updatedSongsCount
+        self.restoredArrangementsCount = restoredArrangementsCount
+        self.updatedSongTitles = updatedSongTitles
+        self.failedSongs = failedSongs
+    }
+}
+
 public enum PlaybackImporterError: LocalizedError {
     case databaseNotFound(String)
     case databaseOpenFailed(String)
@@ -1890,9 +1935,10 @@ public final class PlaybackImporter {
                             in: songsDir
                         )
                         let songDestURL = songsDir.appendingPathComponent(songFileName)
+                        let libExport = Self.sanitizedForLibraryExport(song: item.song, tracks: item.tracks)
                         try PlaybackFileManager.shared.exportSongPackage(
-                            song: item.song,
-                            tracks: item.tracks,
+                            song: libExport.song,
+                            tracks: libExport.tracks,
                             buffers: item.buffers,
                             to: songDestURL,
                             asDirectoryPackage: true
@@ -1948,6 +1994,7 @@ public final class PlaybackImporter {
             let sectionMetaMap = loadSectionMetadataMap(db: db)
             let timeSigMap = loadTimeSignatureMetadataMap(db: db)
             let padTitleMap = loadPadTitleMap(db: db)
+            let allArrangementsByKey = fetchAllSavedArrangementsByContentKey(db: db, sectionMetaMap: sectionMetaMap)
             
             var importedSongURLs: [URL] = []
             var totalAudioFilesLinked = 0
@@ -1980,7 +2027,7 @@ public final class PlaybackImporter {
                 sqlite3_bind_int64(stmt, 1, uniqueSong.representativeSongPK)
                 
                 guard sqlite3_step(stmt) == SQLITE_ROW else { continue }
-                let item = buildSongFromRow(
+                var item = buildSongFromRow(
                     db: db,
                     stmt: stmt,
                     songsDirURL: songsDirURL,
@@ -1990,13 +2037,29 @@ public final class PlaybackImporter {
                     padTitleMap: padTitleMap,
                     matchByContentKey: matchByContentKey
                 )
+
+                if let ck = item.song.playbackContentKey,
+                   let extraArrs = allArrangementsByKey[ck]?.arrangements,
+                   !extraArrs.isEmpty {
+                    var existingNames = Set(item.song.savedArrangements.map {
+                        $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    })
+                    for arr in extraArrs where !arr.sections.isEmpty {
+                        let key = arr.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        if !existingNames.contains(key) {
+                            item.song.savedArrangements.append(arr)
+                            existingNames.insert(key)
+                        }
+                    }
+                }
                 
                 let fileName = uniquePackageFilename(baseName: item.song.title, ext: "pbsong", fallbackName: "Imported Song", in: destinationSongsDir)
                 let destURL = destinationSongsDir.appendingPathComponent(fileName)
+                let libExport = Self.sanitizedForLibraryExport(song: item.song, tracks: item.tracks)
                 
                 try PlaybackFileManager.shared.exportSongPackage(
-                    song: item.song,
-                    tracks: item.tracks,
+                    song: libExport.song,
+                    tracks: libExport.tracks,
                     buffers: item.buffers,
                     to: destURL,
                     asDirectoryPackage: true
@@ -2171,8 +2234,10 @@ public final class PlaybackImporter {
             }
             
             let sections = arrPK.map { fetchSections(db: db, arrangementPK: $0, sectionMetaMap: sectionMetaMap, bpm: bpm) } ?? []
+            let timeSignatures = parseTimeSignaturesJSON(timeSignaturesData)
+            let initialTS = timeSignatures.first ?? PlaybackTimeSigEntry(time: 0.0, numerator: 4, denominator: 4)
             
-            let (defaultSections, savedArrangements, activeArrangementId) = buildArrangements(
+            let (defaultSections, rawSavedArrangements, activeArrangementId, arrTrackNamesById) = buildArrangements(
                 db: db,
                 songPK: songPK,
                 workingArrPK: arrPK,
@@ -2180,7 +2245,12 @@ public final class PlaybackImporter {
                 workingSections: sections,
                 snapshotsData: arrangementSnapshotsData,
                 sectionMetaMap: sectionMetaMap,
-                bpm: bpm
+                bpm: bpm,
+                timeSigDen: initialTS.denominator,
+                songsDirURL: songsDirURL,
+                contentTypeId: contentTypeId,
+                contentId: contentId,
+                padTitleMap: padTitleMap
             )
             
             let usesPlaybackM4A = trackSlots.contains { $0.localM4AURL != nil }
@@ -2215,8 +2285,10 @@ public final class PlaybackImporter {
                     continue
                 }
                 
-                // Playback stores 0..1 fader positions with 0.80 = 0 dB unity (matching our fader scale)
-                let normalizedFader = min(1.0, max(0.0, slot.volume))
+                // Playback stores 0..1 fader positions with 0.80 = 0 dB unity; when on Default arrangement, normalize to PeanutButter defaults
+                let isDefaultArrangement = (activeArrangementId == nil)
+                let normalizedFader: Float = isDefaultArrangement ? 0.80 : min(1.0, max(0.0, slot.volume))
+                let normalizedMuted: Bool = isDefaultArrangement ? false : slot.isMuted
                 let trackDisplayName = (role == .click) ? "Click" : slot.title
                 if role == .click && stemTracks.contains(where: { $0.role == .click }) {
                     continue
@@ -2227,7 +2299,7 @@ public final class PlaybackImporter {
                     fileURL: resolvedURL,
                     sourceFileURL: resolvedURL,
                     volume: normalizedFader,
-                    isMuted: slot.isMuted
+                    isMuted: normalizedMuted
                 )
                 if !slot.storedUUID.isEmpty {
                     trackUUIDByPlaybackUUID[slot.storedUUID] = stemTrack.id
@@ -2238,7 +2310,8 @@ public final class PlaybackImporter {
                 stemTracks.append(stemTrack)
             }
             
-            let midiCues = fetchMIDICues(db: db, songPK: songPK, sections: sections)
+            let defaultMidiCues = fetchMIDICues(db: db, songPK: songPK, sections: defaultSections)
+            let midiCues = (activeArrangementId == nil) ? defaultMidiCues : fetchMIDICues(db: db, songPK: songPK, sections: sections)
             let automationPoints = arrPK.map {
                 fetchAutomationCues(
                     db: db,
@@ -2248,14 +2321,28 @@ public final class PlaybackImporter {
                     trackOrderMap: trackIDByOrderBy
                 )
             } ?? []
+            let targetTrackTuples = stemTracks.map { (id: $0.id, name: $0.name, role: $0.role) }
+            let savedArrangements = rawSavedArrangements.map { arr in
+                Self.remapArrangementTrackIDs(
+                    arr,
+                    sourceTrackNamesById: arrTrackNamesById,
+                    targetTracks: targetTrackTuples
+                )
+            }
             
-            let timeSignatures = parseTimeSignaturesJSON(timeSignaturesData)
-            let initialTS = timeSignatures.first ?? PlaybackTimeSigEntry(time: 0.0, numerator: 4, denominator: 4)
-            let subdivisions = parseClickSubdivisions(
-                from: trackSlots,
-                bpm: bpm,
-                timeSignatureDenominator: initialTS.denominator
-            )
+            let subdivisions: ParsedClickSubdivisions = {
+                if activeArrangementId == nil {
+                    return ParsedClickSubdivisions(
+                        bpm: bpm,
+                        timeSignatureDenominator: initialTS.denominator
+                    )
+                }
+                return parseClickSubdivisions(
+                    from: trackSlots,
+                    bpm: bpm,
+                    timeSignatureDenominator: initialTS.denominator
+                )
+            }()
             let tempoPoints = fetchTempoPoints(db: db, songPK: songPK)
             let songClicks = fetchSongClickTimestamps(db: db, songPK: songPK)
             let totalEndTime = max(sections.last?.endTime ?? 0.0, defaultSections.last?.endTime ?? 0.0)
@@ -2323,6 +2410,7 @@ public final class PlaybackImporter {
                 defaultSections: defaultSections,
                 savedArrangements: savedArrangements,
                 activeArrangementId: activeArrangementId,
+                defaultMidiCues: defaultMidiCues,
                 stemURLs: stemTracks.compactMap { $0.fileURL },
                 timeSignatureChanges: tsChanges,
                 beatGrid: beatGrid,
@@ -2525,6 +2613,362 @@ public final class PlaybackImporter {
         let storedPadPK: Int64
     }
     
+    private struct PlaybackArrangementRichData {
+        let sections: [SongSection]
+        let midiCues: [MIDICue]
+        let trackMixStates: [ArrangementTrackMixState]
+        let automationPoints: [AutomationPoint]
+        let trackNamesById: [UUID: String]
+        let clickGuideState: ArrangementClickGuideState?
+        let padTransitionState: ArrangementPadTransitionState?
+    }
+
+    private func fetchRichArrangementData(
+        db: OpaquePointer,
+        arrangementPK: Int64,
+        sections: [SongSection],
+        bpm: Double,
+        timeSigDen: Int,
+        songsDirURL: URL?,
+        contentTypeId: Int64,
+        contentId: Int64,
+        padTitleMap: [Int64: String]
+    ) -> PlaybackArrangementRichData {
+        let resolvedSongsDir = songsDirURL ?? Self.defaultSongsDirectoryURL
+        let slots = fetchTrackSlots(
+            db: db,
+            arrangementPK: arrangementPK,
+            songsDirURL: resolvedSongsDir,
+            contentTypeId: contentTypeId,
+            contentId: contentId
+        )
+
+        var mixStates: [ArrangementTrackMixState] = []
+        var localTrackMap: [String: UUID] = [:]
+        var localOrderMap: [Int: UUID] = [:]
+        var trackNamesById: [UUID: String] = [:]
+        var seenClick = false
+
+        for slot in slots {
+            if slot.isGeneratedClickSubdivision { continue }
+            let role: TrackRole = slot.isClickOrGuide
+                ? (slot.title.lowercased().contains("guide") ? .guide : .click)
+                : StemTrack.autoDetectRole(for: slot.title)
+            let displayName = (role == .click) ? "Click" : slot.title
+            if role == .click {
+                if seenClick { continue }
+                seenClick = true
+            }
+
+            let tempId = UUID()
+            let vol = min(1.0, max(0.0, slot.volume))
+            mixStates.append(ArrangementTrackMixState(
+                trackId: tempId,
+                trackName: displayName,
+                volume: vol,
+                pan: 0.0,
+                isMuted: slot.isMuted,
+                isSoloSafe: false
+            ))
+            trackNamesById[tempId] = displayName
+            if !slot.storedUUID.isEmpty {
+                localTrackMap[slot.storedUUID] = tempId
+            }
+            if slot.partId > 0 {
+                localOrderMap[slot.partId] = tempId
+            }
+        }
+
+        let automationPoints = fetchAutomationCues(
+            db: db,
+            arrangementPK: arrangementPK,
+            sections: sections,
+            trackMap: localTrackMap,
+            trackOrderMap: localOrderMap
+        )
+
+        let subdivisions = parseClickSubdivisions(
+            from: slots,
+            bpm: bpm,
+            timeSignatureDenominator: timeSigDen
+        )
+        let hasClickSlots = slots.contains { $0.isGeneratedClickSubdivision }
+        let clickGuideState: ArrangementClickGuideState? = hasClickSlots ? ArrangementClickGuideState(
+            clickAccentEnabled: subdivisions.accentOn,
+            clickQuarterEnabled: subdivisions.quarterOn,
+            clickEighthEnabled: subdivisions.eighthOn,
+            clickSixteenthEnabled: subdivisions.sixteenthOn,
+            clickAccentVolume: subdivisions.accentVol,
+            clickQuarterVolume: subdivisions.quarterVol,
+            clickEighthVolume: subdivisions.eighthVol,
+            clickSixteenthVolume: subdivisions.sixteenthVol
+        ) : nil
+
+        let arrSettings = fetchArrangementSettings(db: db, arrangementPK: arrangementPK)
+        let padTransitionState: ArrangementPadTransitionState? = arrSettings.map { settings in
+            let transition = Self.mapPlaybackTransition(settings.storedTransition, fallback: .cueNextSong)
+            let continuePad = Self.transitionSupportsContinuePad(transition) ? settings.transitionContinuePad : false
+            let presetId: String? = {
+                if settings.storedPadPK > 0, let padTitle = padTitleMap[settings.storedPadPK],
+                   let pack = PadLibraryManager.shared.availablePacks.first(where: { $0.name.caseInsensitiveCompare(padTitle) == .orderedSame }) {
+                    return pack.id
+                }
+                return nil
+            }()
+            return ArrangementPadTransitionState(
+                startPadWithSong: settings.includePad,
+                padPresetId: presetId,
+                padIntroOutroOnly: settings.padIntroOutroOnly,
+                continuePad: continuePad,
+                transitionType: transition,
+                endFadeOutEnabled: settings.endFade
+            )
+        }
+
+        let midiCues = fetchArrangementMIDICues(db: db, arrangementPK: arrangementPK, sections: sections)
+
+        return PlaybackArrangementRichData(
+            sections: sections,
+            midiCues: midiCues,
+            trackMixStates: mixStates,
+            automationPoints: automationPoints,
+            trackNamesById: trackNamesById,
+            clickGuideState: clickGuideState,
+            padTransitionState: padTransitionState
+        )
+    }
+
+    private func fetchArrangementMIDICues(
+        db: OpaquePointer,
+        arrangementPK: Int64,
+        sections: [SongSection]
+    ) -> [MIDICue] {
+        var bankId: Int64 = 0
+        var bankStmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "SELECT COALESCE(ZMIDIBANKID, 0) FROM ZSONGARRANGEMENT WHERE Z_PK = ?", -1, &bankStmt, nil) == SQLITE_OK {
+            sqlite3_bind_int64(bankStmt, 1, arrangementPK)
+            if sqlite3_step(bankStmt) == SQLITE_ROW {
+                bankId = sqlite3_column_int64(bankStmt, 0)
+            }
+        }
+        sqlite3_finalize(bankStmt)
+        guard bankId > 0 else { return [] }
+
+        var cues: [MIDICue] = []
+        var stmt: OpaquePointer?
+        let joinedSQL = """
+        SELECT COALESCE(e.ZSTOREDTYPE, 0), COALESCE(e.ZNOTE, 0), COALESCE(e.ZVELOCITY, 127),
+               COALESCE(e.ZDISABLELOOP, 0), COALESCE(e.ZBUSID, 1),
+               COALESCE(e.ZSEQUENCETIMECODE, e.ZSAMPLETIMECODE, 0.0),
+               COALESCE(e.ZEVENTDESCRIPTION, '')
+        FROM ZMIDIEVENT e
+        LEFT JOIN ZMIDIBANK b ON e.ZBANK = b.Z_PK
+        WHERE e.ZBANKID = ? OR b.ZID = ?
+        ORDER BY COALESCE(e.ZSEQUENCETIMECODE, e.ZSAMPLETIMECODE, 0.0)
+        """
+        let fallbackSQL = """
+        SELECT COALESCE(ZSTOREDTYPE, 0), COALESCE(ZNOTE, 0), COALESCE(ZVELOCITY, 127),
+               COALESCE(ZDISABLELOOP, 0), COALESCE(ZBUSID, 1),
+               COALESCE(ZSEQUENCETIMECODE, ZSAMPLETIMECODE, 0.0),
+               COALESCE(ZEVENTDESCRIPTION, '')
+        FROM ZMIDIEVENT
+        WHERE ZBANKID = ?
+        ORDER BY COALESCE(ZSEQUENCETIMECODE, ZSAMPLETIMECODE, 0.0)
+        """
+        let preparedJoined = sqlite3_prepare_v2(db, joinedSQL, -1, &stmt, nil) == SQLITE_OK
+        if preparedJoined {
+            sqlite3_bind_int64(stmt, 1, bankId)
+            sqlite3_bind_int64(stmt, 2, bankId)
+        } else {
+            sqlite3_finalize(stmt)
+            stmt = nil
+            guard sqlite3_prepare_v2(db, fallbackSQL, -1, &stmt, nil) == SQLITE_OK else { return [] }
+            sqlite3_bind_int64(stmt, 1, bankId)
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let storedType = Int(sqlite3_column_int64(stmt, 0))
+            let note = Int(sqlite3_column_int64(stmt, 1))
+            let velocity = Int(sqlite3_column_int64(stmt, 2))
+            let disableLoop = sqlite3_column_int64(stmt, 3) != 0
+            let busId = Int(sqlite3_column_int64(stmt, 4))
+            let time = max(0.0, sqlite3_column_double(stmt, 5))
+            let desc = columnString(stmt, 6) ?? ""
+
+            let msgType: MIDIMessageType
+            switch storedType {
+            case 3: msgType = .controlChange
+            case 4: msgType = .programChange
+            default: msgType = .note
+            }
+            let busIndex = max(0, min(MIDIBus.allCases.count - 1, busId - 1))
+            let bus = MIDIBus.allCases[busIndex]
+            let sectionId = sections.first(where: { time >= $0.startTime - 0.015 && time < $0.endTime - 0.015 })?.id
+                ?? sections.last(where: { time >= $0.startTime - 0.015 })?.id
+
+            cues.append(MIDICue(
+                time: time,
+                sectionId: sectionId,
+                bus: bus,
+                messageType: msgType,
+                primaryValue: note,
+                secondaryValue: velocity,
+                disableLoop: disableLoop,
+                cueDescription: desc
+            ))
+        }
+        return cues
+    }
+
+    public static func remapArrangementTrackIDs(
+        _ arrangement: SavedArrangement,
+        sourceTrackNamesById: [UUID: String],
+        targetTracks: [(id: UUID, name: String, role: TrackRole)]
+    ) -> SavedArrangement {
+        var copy = arrangement
+        guard !targetTracks.isEmpty else { return copy }
+
+        var targetByName: [String: UUID] = [:]
+        var clickTargetId: UUID? = nil
+        var guideTargetId: UUID? = nil
+        for trk in targetTracks {
+            let norm = trk.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !norm.isEmpty && targetByName[norm] == nil {
+                targetByName[norm] = trk.id
+            }
+            if trk.role == .click && clickTargetId == nil {
+                clickTargetId = trk.id
+            } else if trk.role == .guide && guideTargetId == nil {
+                guideTargetId = trk.id
+            }
+        }
+
+        func resolveTargetId(forSourceId srcId: UUID, fallbackName: String?) -> UUID? {
+            if targetTracks.contains(where: { $0.id == srcId }) {
+                return srcId
+            }
+            let rawName = fallbackName ?? sourceTrackNamesById[srcId] ?? ""
+            let norm = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if let exact = targetByName[norm] {
+                return exact
+            }
+            if norm == "click" || norm.contains("click") {
+                return clickTargetId
+            }
+            if norm == "guide" || norm.contains("guide") {
+                return guideTargetId
+            }
+            return nil
+        }
+
+        var idMap: [UUID: UUID] = [:]
+        if let mixStates = copy.trackMixStates {
+            var seenTrackIds: Set<UUID> = []
+            var deduped: [ArrangementTrackMixState] = []
+            deduped.reserveCapacity(mixStates.count)
+            for var state in mixStates {
+                let oldId = state.trackId
+                if let mapped = resolveTargetId(forSourceId: oldId, fallbackName: state.trackName) {
+                    idMap[oldId] = mapped
+                    state.trackId = mapped
+                }
+                if seenTrackIds.insert(state.trackId).inserted {
+                    deduped.append(state)
+                }
+            }
+            copy.trackMixStates = deduped
+        }
+
+        for i in copy.automationPoints.indices {
+            if !copy.automationPoints[i].trackFaders.isEmpty {
+                var newFaders: [UUID: Float] = [:]
+                for (oldId, val) in copy.automationPoints[i].trackFaders {
+                    let mapped = idMap[oldId] ?? resolveTargetId(forSourceId: oldId, fallbackName: nil) ?? oldId
+                    newFaders[mapped] = val
+                }
+                copy.automationPoints[i].trackFaders = newFaders
+            }
+            if !copy.automationPoints[i].trackMutes.isEmpty {
+                var newMutes: [UUID: Bool] = [:]
+                for (oldId, val) in copy.automationPoints[i].trackMutes {
+                    let mapped = idMap[oldId] ?? resolveTargetId(forSourceId: oldId, fallbackName: nil) ?? oldId
+                    newMutes[mapped] = val
+                }
+                copy.automationPoints[i].trackMutes = newMutes
+            }
+        }
+
+        return copy
+    }
+
+    private static func hasNonDefaultMix(_ mixStates: [ArrangementTrackMixState]?) -> Bool {
+        guard let mixStates, !mixStates.isEmpty else { return false }
+        if mixStates.contains(where: { $0.isMuted }) { return true }
+        let allNearUnity = mixStates.allSatisfy { abs($0.volume - 0.80) <= 0.02 }
+        let allNearFull = mixStates.allSatisfy { abs($0.volume - 1.0) <= 0.02 }
+        return !(allNearUnity || allNearFull)
+    }
+
+    private static func sanitizedForLibraryExport(song: Song, tracks: [StemTrack]) -> (song: Song, tracks: [StemTrack]) {
+        var libSong = song
+        libSong.resetToCleanLibraryDefault(preserveDefaultCues: true)
+        let libTracks: [StemTrack] = tracks.map { trk in
+            let copy = StemTrack(
+                id: trk.id,
+                name: trk.name,
+                role: trk.role,
+                fileURL: trk.fileURL,
+                sourceFileURL: trk.sourceFileURL,
+                volume: 0.80,
+                pan: 0.0,
+                isMuted: false,
+                isSoloed: false,
+                isSoloSafe: false,
+                routing: trk.routing,
+                assignedBusName: trk.assignedBusName,
+                includeInWaveform: trk.includeInWaveform
+            )
+            copy.duration = trk.duration
+            copy.waveformPeaks = trk.waveformPeaks
+            return copy
+        }
+        return (libSong, libTracks)
+    }
+
+    private static func arrangementRichness(_ arr: SavedArrangement) -> Int {
+        var score = arr.sections.count
+        if let mix = arr.trackMixStates, !mix.isEmpty { score += 100 }
+        if !arr.automationPoints.isEmpty { score += 50 }
+        if !arr.midiCues.isEmpty { score += 40 }
+        if arr.padTransitionState != nil { score += 10 }
+        if arr.clickGuideState != nil { score += 10 }
+        return score
+    }
+
+    private static func hasMissingMIDICues(from source: [MIDICue], in existing: [MIDICue]) -> Bool {
+        guard !source.isEmpty else { return false }
+        return source.contains { src in
+            !existing.contains { ex in
+                abs(ex.time - src.time) < 0.05 &&
+                ex.bus == src.bus &&
+                ex.primaryValue == src.primaryValue &&
+                ex.secondaryValue == src.secondaryValue
+            }
+        }
+    }
+
+    private static func hasUpdatedSectionLabels(from source: [SongSection], in existing: [SongSection]) -> Bool {
+        guard source.count == existing.count, !source.isEmpty else { return false }
+        for (src, ex) in zip(source, existing) {
+            if abs(src.baseAudioStartTime - ex.baseAudioStartTime) < 0.1 &&
+               src.name.caseInsensitiveCompare(ex.name) != .orderedSame {
+                return true
+            }
+        }
+        return false
+    }
+
     private func buildArrangements(
         db: OpaquePointer,
         songPK: Int64,
@@ -2533,9 +2977,21 @@ public final class PlaybackImporter {
         workingSections: [SongSection],
         snapshotsData: Data?,
         sectionMetaMap: [Int64: (title: String, abbr: String)],
-        bpm: Double
-    ) -> (defaultSections: [SongSection], savedArrangements: [SavedArrangement], activeArrangementId: UUID?) {
-        // 1. Load ZSONGARRANGEMENT rows (ZID == 0 is Default; workingArrPK is the active working copy)
+        bpm: Double,
+        timeSigDen: Int = 4,
+        songsDirURL: URL? = nil,
+        contentTypeId: Int64 = 0,
+        contentId: Int64 = 0,
+        padTitleMap: [Int64: String] = [:]
+    ) -> (defaultSections: [SongSection], savedArrangements: [SavedArrangement], activeArrangementId: UUID?, trackNamesById: [UUID: String]) {
+        struct ArrangementRowRecord {
+            let pk: Int64
+            let zid: Int64
+            let title: String
+            let rich: PlaybackArrangementRichData
+        }
+
+        // 1. Load ALL ZSONGARRANGEMENT rows (ZID == 0 is Default; non-zero rows hold saved/working arrangements)
         var stmt: OpaquePointer?
         let sql = """
         SELECT Z_PK, COALESCE(ZID, 0), COALESCE(ZTITLE, 'Default')
@@ -2545,34 +3001,63 @@ public final class PlaybackImporter {
         """
         var defaultSecsFromTable: [SongSection]? = nil
         var workingTitleFromTable: String = "Default"
+        var nonDefaultRows: [ArrangementRowRecord] = []
+        var rowsByZID: [Int64: ArrangementRowRecord] = [:]
+        var combinedTrackNamesById: [UUID: String] = [:]
+
         if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
             sqlite3_bind_int64(stmt, 1, songPK)
             while sqlite3_step(stmt) == SQLITE_ROW {
                 let pk = sqlite3_column_int64(stmt, 0)
                 let zid = sqlite3_column_int64(stmt, 1)
-                let rawTitle = columnString(stmt, 2) ?? "Default"
+                let rawTitle = (columnString(stmt, 2) ?? "Default").trimmingCharacters(in: .whitespacesAndNewlines)
+                let secs = (pk == workingArrPK && !workingSections.isEmpty)
+                    ? workingSections
+                    : fetchSections(db: db, arrangementPK: pk, sectionMetaMap: sectionMetaMap, bpm: bpm)
+
                 if zid == 0 && defaultSecsFromTable == nil {
-                    defaultSecsFromTable = (pk == workingArrPK)
-                        ? workingSections
-                        : fetchSections(db: db, arrangementPK: pk, sectionMetaMap: sectionMetaMap, bpm: bpm)
+                    defaultSecsFromTable = secs
                 }
                 if pk == workingArrPK {
                     workingTitleFromTable = rawTitle
                 }
+
+                if zid != 0 {
+                    let rich = fetchRichArrangementData(
+                        db: db,
+                        arrangementPK: pk,
+                        sections: secs,
+                        bpm: bpm,
+                        timeSigDen: timeSigDen,
+                        songsDirURL: songsDirURL,
+                        contentTypeId: contentTypeId,
+                        contentId: contentId,
+                        padTitleMap: padTitleMap
+                    )
+                    for (tid, tname) in rich.trackNamesById {
+                        combinedTrackNamesById[tid] = tname
+                    }
+                    let rec = ArrangementRowRecord(pk: pk, zid: zid, title: rawTitle, rich: rich)
+                    nonDefaultRows.append(rec)
+                    if rowsByZID[zid] == nil || pk == workingArrPK {
+                        rowsByZID[zid] = rec
+                    }
+                }
             }
         }
         sqlite3_finalize(stmt)
-        
-        // 2. Parse ZSTOREDARRANGEMENTSNAPSHOTS JSON for ALL saved arrangements and their real names
+
+        // 2. Parse ZSTOREDARRANGEMENTSNAPSHOTS JSON and enrich any snapshot that has a ZSONGARRANGEMENT row
         var snapshotDefaultSecs: [SongSection]? = nil
         var saved: [SavedArrangement] = []
         var activeId: UUID? = nil
         var workingIsExplicitDefault = false
-        
+        var matchedRowPKs: Set<Int64> = []
+        var matchedTitles: Set<String> = []
+
         if let data = snapshotsData,
            let snapshots = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
            !snapshots.isEmpty {
-            // Build lookup of original section durations from ZID=0 Default sections (or Default snapshot)
             var durationByAudioStart: [Int: TimeInterval] = [:]
             if let defSecs = defaultSecsFromTable {
                 for sec in defSecs {
@@ -2593,16 +3078,19 @@ public final class PlaybackImporter {
                     }
                 }
             }
-            
+
             let secPerBar = (60.0 / max(20.0, bpm)) * 4.0
             for snap in snapshots {
                 let snapId = (snap["id"] as? NSNumber)?.int64Value ?? 0
                 let isDef = (snap["isDefault"] as? Bool) ?? false
                 let snapTitle = (snap["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Default"
                 let customTitle = (snap["customTitle"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                
+
+                let matchingRow = (snapId != 0) ? rowsByZID[snapId] : nil
                 let parsedSections: [SongSection]
-                if snapId != 0 && snapId == workingArrId && !workingSections.isEmpty {
+                if let row = matchingRow, !row.rich.sections.isEmpty {
+                    parsedSections = row.rich.sections
+                } else if snapId != 0 && snapId == workingArrId && !workingSections.isEmpty {
                     parsedSections = workingSections
                 } else if isDef, let defFromTable = defaultSecsFromTable, !defFromTable.isEmpty {
                     parsedSections = defFromTable
@@ -2613,7 +3101,12 @@ public final class PlaybackImporter {
                     var built: [SongSection] = []
                     for idx in 0..<rawSecs.count {
                         let raw = rawSecs[idx]
-                        let partId = (raw["partID"] as? NSNumber)?.int64Value ?? 0
+                        let editedPartId = (raw["editedPartID"] as? NSNumber)?.int64Value
+                            ?? (raw["editedSectionTypeID"] as? NSNumber)?.int64Value
+                            ?? (raw["editedPartId"] as? NSNumber)?.int64Value
+                            ?? 0
+                        let rawPartId = (raw["partID"] as? NSNumber)?.int64Value ?? 0
+                        let partId = editedPartId > 0 ? editedPartId : rawPartId
                         let origStart = (raw["startTime"] as? Double) ?? 0.0
                         let trimStart = max(0.0, (raw["startTimeTrimOffset"] as? Double) ?? 0.0)
                         let trimEnd = max(0.0, (raw["endTimeTrimOffset"] as? Double) ?? 0.0)
@@ -2644,7 +3137,7 @@ public final class PlaybackImporter {
                 } else {
                     parsedSections = []
                 }
-                
+
                 if isDef && snapTitle == "Default" && (customTitle == nil || customTitle?.isEmpty == true) {
                     if snapshotDefaultSecs == nil && !parsedSections.isEmpty {
                         snapshotDefaultSecs = parsedSections
@@ -2653,21 +3146,110 @@ public final class PlaybackImporter {
                         workingIsExplicitDefault = true
                     }
                 } else {
+                    let hasCustomTitle = (snapTitle != "Default" && !snapTitle.isEmpty) || (customTitle?.isEmpty == false)
+                    if !hasCustomTitle {
+                        let refDef = defaultSecsFromTable ?? snapshotDefaultSecs
+                        let sectionsDiffer = refDef.map { defSecs in
+                            parsedSections.count != defSecs.count ||
+                            zip(parsedSections, defSecs).contains {
+                                $0.name != $1.name || abs($0.duration - $1.duration) >= 0.05 || $0.isTrimmed != $1.isTrimmed
+                            }
+                        } ?? false
+                        let hasMixOrAuto = Self.hasNonDefaultMix(matchingRow?.rich.trackMixStates)
+                            || !(matchingRow?.rich.automationPoints.isEmpty ?? true)
+                        if !sectionsDiffer && !hasMixOrAuto {
+                            if let row = matchingRow {
+                                matchedRowPKs.insert(row.pk)
+                            }
+                            if snapId == workingArrId {
+                                workingIsExplicitDefault = true
+                            }
+                            continue
+                        }
+                    }
                     let displayName = (snapTitle != "Default" && !snapTitle.isEmpty)
                         ? snapTitle
                         : ((customTitle?.isEmpty == false) ? customTitle! : "Playback Arrangement")
-                    let arr = SavedArrangement(name: displayName, sections: parsedSections)
+                    let snapMidi = matchingRow?.rich.midiCues ?? []
+                    let arr = SavedArrangement(
+                        name: displayName,
+                        sections: parsedSections,
+                        midiCues: snapMidi,
+                        automationPoints: matchingRow?.rich.automationPoints ?? [],
+                        trackMixStates: matchingRow?.rich.trackMixStates,
+                        clickGuideState: matchingRow?.rich.clickGuideState,
+                        padTransitionState: matchingRow?.rich.padTransitionState,
+                        hasCustomMIDICues: !snapMidi.isEmpty ? true : nil
+                    )
                     saved.append(arr)
+                    if let row = matchingRow {
+                        matchedRowPKs.insert(row.pk)
+                    }
+                    matchedTitles.insert(displayName.lowercased())
                     if snapId != 0 && snapId == workingArrId {
                         activeId = arr.id
                     }
                 }
             }
         }
-        
+
         let resolvedDefault = defaultSecsFromTable ?? snapshotDefaultSecs ?? workingSections
-        
-        // Fallback if working arrangement wasn't in snapshots and wasn't explicitly Default
+
+        // 3. Add any non-default ZSONGARRANGEMENT rows not already represented in snapshots
+        for row in nonDefaultRows where !matchedRowPKs.contains(row.pk) {
+            let rowName = (row.title != "Default" && !row.title.isEmpty) ? row.title : "Playback Arrangement"
+            let normName = rowName.lowercased()
+            let differsFromDefault = row.rich.sections.count != resolvedDefault.count ||
+                zip(row.rich.sections, resolvedDefault).contains {
+                    $0.name != $1.name || abs($0.duration - $1.duration) >= 0.05 || $0.isTrimmed != $1.isTrimmed
+                }
+            let hasNonDefaultMix = Self.hasNonDefaultMix(row.rich.trackMixStates)
+            let hasRichMixOrAuto = hasNonDefaultMix || !row.rich.automationPoints.isEmpty
+            if matchedTitles.contains(normName) {
+                if let idx = saved.firstIndex(where: { $0.name.lowercased() == normName }) {
+                    if (saved[idx].trackMixStates ?? []).isEmpty && !row.rich.trackMixStates.isEmpty {
+                        saved[idx].trackMixStates = row.rich.trackMixStates
+                    }
+                    if saved[idx].midiCues.isEmpty && !row.rich.midiCues.isEmpty {
+                        saved[idx].midiCues = row.rich.midiCues
+                        saved[idx].hasCustomMIDICues = true
+                    }
+                    if saved[idx].automationPoints.isEmpty && !row.rich.automationPoints.isEmpty {
+                        saved[idx].automationPoints = row.rich.automationPoints
+                    }
+                    if saved[idx].clickGuideState == nil {
+                        saved[idx].clickGuideState = row.rich.clickGuideState
+                    }
+                    if saved[idx].padTransitionState == nil {
+                        saved[idx].padTransitionState = row.rich.padTransitionState
+                    }
+                    if row.pk == workingArrPK || row.zid == workingArrId {
+                        activeId = saved[idx].id
+                    }
+                }
+                continue
+            }
+            guard !row.rich.sections.isEmpty && (row.title != "Default" || differsFromDefault || hasRichMixOrAuto) else {
+                continue
+            }
+            let arr = SavedArrangement(
+                name: rowName,
+                sections: row.rich.sections,
+                midiCues: row.rich.midiCues,
+                automationPoints: row.rich.automationPoints,
+                trackMixStates: row.rich.trackMixStates.isEmpty ? nil : row.rich.trackMixStates,
+                clickGuideState: row.rich.clickGuideState,
+                padTransitionState: row.rich.padTransitionState,
+                hasCustomMIDICues: !row.rich.midiCues.isEmpty ? true : nil
+            )
+            saved.append(arr)
+            matchedTitles.insert(normName)
+            if row.pk == workingArrPK || row.zid == workingArrId {
+                activeId = arr.id
+            }
+        }
+
+        // Fallback if working arrangement wasn't in snapshots/rows and wasn't explicitly Default
         if activeId == nil && !workingIsExplicitDefault && workingArrId != 0 {
             let differs = workingSections.count != resolvedDefault.count ||
                 zip(workingSections, resolvedDefault).contains {
@@ -2677,13 +3259,382 @@ public final class PlaybackImporter {
                 let fallbackName = (workingTitleFromTable != "Default" && !workingTitleFromTable.isEmpty)
                     ? workingTitleFromTable
                     : "Playback Arrangement"
-                let arr = SavedArrangement(name: fallbackName, sections: workingSections)
+                let rich = workingArrPK.map {
+                    fetchRichArrangementData(
+                        db: db,
+                        arrangementPK: $0,
+                        sections: workingSections,
+                        bpm: bpm,
+                        timeSigDen: timeSigDen,
+                        songsDirURL: songsDirURL,
+                        contentTypeId: contentTypeId,
+                        contentId: contentId,
+                        padTitleMap: padTitleMap
+                    )
+                }
+                if let rich {
+                    for (tid, tname) in rich.trackNamesById {
+                        combinedTrackNamesById[tid] = tname
+                    }
+                }
+                let fallbackMidi = rich?.midiCues ?? []
+                let arr = SavedArrangement(
+                    name: fallbackName,
+                    sections: workingSections,
+                    midiCues: fallbackMidi,
+                    automationPoints: rich?.automationPoints ?? [],
+                    trackMixStates: (rich?.trackMixStates.isEmpty == false) ? rich?.trackMixStates : nil,
+                    clickGuideState: rich?.clickGuideState,
+                    padTransitionState: rich?.padTransitionState,
+                    hasCustomMIDICues: !fallbackMidi.isEmpty ? true : nil
+                )
                 saved.insert(arr, at: 0)
                 activeId = arr.id
             }
         }
-        
-        return (resolvedDefault, saved, activeId)
+
+        return (resolvedDefault, saved, activeId, combinedTrackNamesById)
+    }
+
+    // MARK: - Recover Saved Arrangements Across All ZSONG Rows
+
+    private func fetchAllSavedArrangementsByContentKey(
+        db: OpaquePointer,
+        sectionMetaMap: [Int64: (title: String, abbr: String)],
+        songsDirURL: URL? = nil,
+        padTitleMap: [Int64: String] = [:]
+    ) -> [String: (song: PlaybackUniqueSong, arrangements: [SavedArrangement], trackNamesById: [UUID: String])] {
+        let sql = """
+        SELECT Z_PK, COALESCE(ZTITLE, ''), COALESCE(ZARTISTNAME, ''),
+               COALESCE(ZCONTENTID, 0), COALESCE(ZCONTENTTYPEID, 0),
+               COALESCE(ZBPM, 120.0), COALESCE(ZWORKINGCOPYARRANGEMENTID, 0),
+               ZSTOREDARRANGEMENTSNAPSHOTS, COALESCE(ZSTOREDBEHAVIORTYPE, 0)
+        FROM ZSONG
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [:] }
+        defer { sqlite3_finalize(stmt) }
+
+        var grouped: [String: (song: PlaybackUniqueSong, arrangementsByName: [String: SavedArrangement], order: [String], trackNamesById: [UUID: String])] = [:]
+
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let songPK = sqlite3_column_int64(stmt, 0)
+            let title = columnString(stmt, 1) ?? ""
+            let artist = columnString(stmt, 2) ?? ""
+            let contentId = sqlite3_column_int64(stmt, 3)
+            let contentTypeId = sqlite3_column_int64(stmt, 4)
+            let bpmRaw = sqlite3_column_double(stmt, 5)
+            let workingArrId = sqlite3_column_int64(stmt, 6)
+            let snapshotsData = columnData(stmt, 7)
+            let behaviorType = sqlite3_column_int64(stmt, 8)
+
+            if Self.isClickAndPadSong(contentTypeId: contentTypeId, storedBehaviorType: behaviorType) {
+                continue
+            }
+
+            let bpm = bpmRaw > 0 ? bpmRaw : 120.0
+            let contentKey = Self.makeContentKey(contentTypeId: contentTypeId, contentId: contentId, title: title, artist: artist)
+            let arrPK = resolveWorkingArrangementPK(db: db, songPK: songPK, workingArrId: workingArrId)
+            let sections = arrPK.map { fetchSections(db: db, arrangementPK: $0, sectionMetaMap: sectionMetaMap, bpm: bpm) } ?? []
+            let (_, savedArrangements, _, arrTrackNames) = buildArrangements(
+                db: db,
+                songPK: songPK,
+                workingArrPK: arrPK,
+                workingArrId: workingArrId,
+                workingSections: sections,
+                snapshotsData: snapshotsData,
+                sectionMetaMap: sectionMetaMap,
+                bpm: bpm,
+                songsDirURL: songsDirURL,
+                contentTypeId: contentTypeId,
+                contentId: contentId,
+                padTitleMap: padTitleMap
+            )
+
+            var entry = grouped[contentKey] ?? (
+                song: PlaybackUniqueSong(
+                    id: contentKey,
+                    representativeSongPK: songPK,
+                    title: title,
+                    artist: artist,
+                    contentId: contentId,
+                    contentTypeId: contentTypeId,
+                    bpm: bpm,
+                    musicalKey: "",
+                    artworkData: nil,
+                    tracks: []
+                ),
+                arrangementsByName: [:],
+                order: [],
+                trackNamesById: [:]
+            )
+
+            for (tid, tname) in arrTrackNames {
+                entry.trackNamesById[tid] = tname
+            }
+
+            for arr in savedArrangements where !arr.sections.isEmpty {
+                let normName = arr.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard !normName.isEmpty else { continue }
+                if let existing = entry.arrangementsByName[normName] {
+                    if Self.arrangementRichness(arr) > Self.arrangementRichness(existing) {
+                        entry.arrangementsByName[normName] = arr
+                    }
+                } else {
+                    entry.arrangementsByName[normName] = arr
+                    entry.order.append(normName)
+                }
+            }
+
+            grouped[contentKey] = entry
+        }
+
+        var result: [String: (song: PlaybackUniqueSong, arrangements: [SavedArrangement], trackNamesById: [UUID: String])] = [:]
+        for (key, value) in grouped {
+            let ordered = value.order.compactMap { value.arrangementsByName[$0] }
+            result[key] = (song: value.song, arrangements: ordered, trackNamesById: value.trackNamesById)
+        }
+        return result
+    }
+
+    public func scanRecoverableArrangements(
+        dbURL: URL,
+        localSongsDir: URL?,
+        cloudSongsDir: URL?
+    ) throws -> [PlaybackArrangementRecoveryCandidate] {
+        var libraryCandidates: [LibrarySongCandidate] = []
+        if let cloudDir = cloudSongsDir {
+            libraryCandidates.append(contentsOf: scanLibrarySongCandidates(in: cloudDir, source: .cloud))
+        }
+        if let localDir = localSongsDir {
+            libraryCandidates.append(contentsOf: scanLibrarySongCandidates(in: localDir, source: .local))
+        }
+        guard !libraryCandidates.isEmpty else { return [] }
+
+        let groupsByKey: [String: (song: PlaybackUniqueSong, arrangements: [SavedArrangement], trackNamesById: [UUID: String])] = try withReadOnlySnapshot(dbURL: dbURL) { db in
+            let sectionMetaMap = loadSectionMetadataMap(db: db)
+            let padTitleMap = loadPadTitleMap(db: db)
+            return fetchAllSavedArrangementsByContentKey(db: db, sectionMetaMap: sectionMetaMap, padTitleMap: padTitleMap)
+        }
+
+        let nonEmptyGroups = groupsByKey.values.filter { !$0.arrangements.isEmpty }
+        guard !nonEmptyGroups.isEmpty else { return [] }
+
+        let fm = FileManager.default
+        var results: [PlaybackArrangementRecoveryCandidate] = []
+
+        for candidate in libraryCandidates {
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: candidate.url.path, isDirectory: &isDir), isDir.boolValue else {
+                continue
+            }
+            let jsonURL = candidate.url.appendingPathComponent("song.json")
+            guard fm.isReadableFile(atPath: jsonURL.path),
+                  let data = try? Data(contentsOf: jsonURL),
+                  let meta = try? JSONDecoder().decode(SongPackageMetadata.self, from: data) else {
+                continue
+            }
+
+            var bestGroup: (song: PlaybackUniqueSong, arrangements: [SavedArrangement], trackNamesById: [UUID: String])? = nil
+            var bestScore: Double = 0
+            for group in nonEmptyGroups {
+                let matchScore = scoreLibraryCandidate(candidate, for: group.song)
+                let qualifies = matchScore.isExactContentKey || (matchScore.titleMatches && matchScore.score >= 60.0)
+                if qualifies && matchScore.score > bestScore {
+                    bestScore = matchScore.score
+                    bestGroup = group
+                }
+            }
+
+            guard let matchedGroup = bestGroup else { continue }
+
+            let targetTracks = meta.tracks.map { (id: $0.id, name: $0.name, role: $0.role) }
+            let existingByName = Dictionary(
+                meta.savedArrangements.map { ($0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+
+            var recoverable: [SavedArrangement] = []
+            var newNames: [String] = []
+            var enrichedNames: [String] = []
+
+            for rawArr in matchedGroup.arrangements where !rawArr.sections.isEmpty {
+                let norm = rawArr.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard !norm.isEmpty else { continue }
+                let remapped = Self.remapArrangementTrackIDs(
+                    rawArr,
+                    sourceTrackNamesById: matchedGroup.trackNamesById,
+                    targetTracks: targetTracks
+                )
+
+                if let existing = existingByName[norm] {
+                    let needsMix = (existing.trackMixStates ?? []).isEmpty && !(remapped.trackMixStates ?? []).isEmpty
+                    let needsAuto = existing.automationPoints.isEmpty && !remapped.automationPoints.isEmpty
+                    let needsMidi = Self.hasMissingMIDICues(from: remapped.midiCues, in: existing.midiCues)
+                    let needsLabels = !(remapped.trackMixStates ?? []).isEmpty &&
+                        Self.hasUpdatedSectionLabels(from: remapped.sections, in: existing.sections)
+                    if needsMix || needsAuto || needsMidi || needsLabels {
+                        recoverable.append(remapped)
+                        enrichedNames.append(remapped.name)
+                    }
+                } else {
+                    recoverable.append(remapped)
+                    newNames.append(remapped.name)
+                }
+            }
+            guard !recoverable.isEmpty else { continue }
+
+            results.append(PlaybackArrangementRecoveryCandidate(
+                librarySong: candidate,
+                existingArrangementNames: meta.savedArrangements.map { $0.name },
+                recoverableArrangements: recoverable,
+                playbackContentKey: matchedGroup.song.id,
+                newArrangementNames: newNames,
+                enrichedArrangementNames: enrichedNames
+            ))
+        }
+
+        return results.sorted {
+            $0.librarySong.title.localizedCaseInsensitiveCompare($1.librarySong.title) == .orderedAscending
+        }
+    }
+
+    public func applyRecoveredArrangements(
+        _ candidates: [PlaybackArrangementRecoveryCandidate],
+        progressHandler: ((Double, String) -> Void)? = nil
+    ) -> PlaybackArrangementRecoveryResult {
+        var updatedCount = 0
+        var restoredArrangementsCount = 0
+        var updatedTitles: [String] = []
+        var failedSongs: [(title: String, error: String)] = []
+
+        let fm = FileManager.default
+        let decoder = JSONDecoder()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted]
+
+        let total = max(1, candidates.count)
+        for (idx, cand) in candidates.enumerated() {
+            progressHandler?(Double(idx) / Double(total), "Restoring \(cand.librarySong.title)...")
+            let jsonURL = cand.librarySong.url.appendingPathComponent("song.json")
+            guard fm.fileExists(atPath: jsonURL.path) else {
+                failedSongs.append((cand.librarySong.title, "song.json not found"))
+                continue
+            }
+
+            do {
+                let data = try Data(contentsOf: jsonURL)
+                var meta = try decoder.decode(SongPackageMetadata.self, from: data)
+                let targetTracks = meta.tracks.map { (id: $0.id, name: $0.name, role: $0.role) }
+
+                var addedOrUpdatedForSong = 0
+                for rawArr in cand.recoverableArrangements where !rawArr.sections.isEmpty {
+                    let norm = rawArr.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    guard !norm.isEmpty else { continue }
+                    let arr = Self.remapArrangementTrackIDs(
+                        rawArr,
+                        sourceTrackNamesById: [:],
+                        targetTracks: targetTracks
+                    )
+
+                    if let existingIdx = meta.savedArrangements.firstIndex(where: {
+                        $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == norm
+                    }) {
+                        var updatedExisting = false
+                        if (meta.savedArrangements[existingIdx].trackMixStates ?? []).isEmpty,
+                           let newMix = arr.trackMixStates, !newMix.isEmpty {
+                            meta.savedArrangements[existingIdx].trackMixStates = newMix
+                            updatedExisting = true
+                        }
+                        if meta.savedArrangements[existingIdx].automationPoints.isEmpty,
+                           !arr.automationPoints.isEmpty {
+                            meta.savedArrangements[existingIdx].automationPoints = arr.automationPoints
+                            updatedExisting = true
+                        }
+                        if meta.savedArrangements[existingIdx].clickGuideState == nil,
+                           let newCG = arr.clickGuideState {
+                            meta.savedArrangements[existingIdx].clickGuideState = newCG
+                            updatedExisting = true
+                        }
+                        if meta.savedArrangements[existingIdx].padTransitionState == nil,
+                           let newPT = arr.padTransitionState {
+                            meta.savedArrangements[existingIdx].padTransitionState = newPT
+                            updatedExisting = true
+                        }
+                        if Self.hasMissingMIDICues(from: arr.midiCues, in: meta.savedArrangements[existingIdx].midiCues) {
+                            let targetSections = meta.savedArrangements[existingIdx].sections
+                            for cue in arr.midiCues {
+                                let alreadyPresent = meta.savedArrangements[existingIdx].midiCues.contains { ex in
+                                    abs(ex.time - cue.time) < 0.05 &&
+                                    ex.bus == cue.bus &&
+                                    ex.primaryValue == cue.primaryValue &&
+                                    ex.secondaryValue == cue.secondaryValue
+                                }
+                                guard !alreadyPresent else { continue }
+                                let secId = targetSections.first(where: {
+                                    cue.time >= $0.startTime - 0.015 && cue.time < $0.endTime - 0.015
+                                })?.id ?? targetSections.last(where: { cue.time >= $0.startTime - 0.015 })?.id
+                                meta.savedArrangements[existingIdx].midiCues.append(MIDICue(
+                                    id: UUID(),
+                                    time: cue.time,
+                                    sectionId: secId,
+                                    bus: cue.bus,
+                                    messageType: cue.messageType,
+                                    primaryValue: cue.primaryValue,
+                                    secondaryValue: cue.secondaryValue,
+                                    disableLoop: cue.disableLoop,
+                                    cueDescription: cue.cueDescription
+                                ))
+                                updatedExisting = true
+                            }
+                            meta.savedArrangements[existingIdx].midiCues.sort { $0.time < $1.time }
+                            meta.savedArrangements[existingIdx].hasCustomMIDICues = true
+                        }
+                        if !(arr.trackMixStates ?? []).isEmpty &&
+                           arr.sections.count == meta.savedArrangements[existingIdx].sections.count {
+                            for sIdx in meta.savedArrangements[existingIdx].sections.indices {
+                                let srcSec = arr.sections[sIdx]
+                                let exSec = meta.savedArrangements[existingIdx].sections[sIdx]
+                                if abs(srcSec.baseAudioStartTime - exSec.baseAudioStartTime) < 0.1 &&
+                                   srcSec.name.caseInsensitiveCompare(exSec.name) != .orderedSame {
+                                    meta.savedArrangements[existingIdx].sections[sIdx].name = srcSec.name
+                                    meta.savedArrangements[existingIdx].sections[sIdx].abbreviation = srcSec.abbreviation
+                                    updatedExisting = true
+                                }
+                            }
+                        }
+                        if updatedExisting {
+                            addedOrUpdatedForSong += 1
+                        }
+                    } else {
+                        meta.savedArrangements.append(arr)
+                        addedOrUpdatedForSong += 1
+                    }
+                }
+
+                if meta.playbackContentKey == nil || meta.playbackContentKey?.isEmpty == true {
+                    meta.playbackContentKey = cand.playbackContentKey
+                }
+
+                if addedOrUpdatedForSong > 0 {
+                    let encoded = try encoder.encode(meta)
+                    try encoded.write(to: jsonURL, options: .atomic)
+                    updatedCount += 1
+                    restoredArrangementsCount += addedOrUpdatedForSong
+                    updatedTitles.append(cand.librarySong.title)
+                }
+            } catch {
+                failedSongs.append((cand.librarySong.title, error.localizedDescription))
+            }
+        }
+
+        progressHandler?(1.0, "Finished restoring arrangements.")
+        return PlaybackArrangementRecoveryResult(
+            updatedSongsCount: updatedCount,
+            restoredArrangementsCount: restoredArrangementsCount,
+            updatedSongTitles: updatedTitles,
+            failedSongs: failedSongs
+        )
     }
     
     private func fetchArrangementSettings(db: OpaquePointer, arrangementPK: Int64) -> ArrangementSettings? {

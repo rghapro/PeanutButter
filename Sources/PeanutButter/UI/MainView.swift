@@ -338,6 +338,26 @@ public struct MainView: View {
                 .padding(.top, 12)
                 .allowsHitTesting(false)
                 .transition(.move(edge: .top).combined(with: .opacity))
+            } else if engine.isUpdatingSetlistInPlace {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Updating setlist...")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.white)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Color(white: 0.10).opacity(0.95))
+                .cornerRadius(8)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(Color.cyan.opacity(0.45), lineWidth: 1)
+                )
+                .shadow(color: .black.opacity(0.55), radius: 10, x: 0, y: 4)
+                .padding(.top, 12)
+                .allowsHitTesting(false)
+                .transition(.move(edge: .top).combined(with: .opacity))
             } else if updateManager.shouldShowTopBanner && engine.playbackState != .playing {
                 AppUpdateTopBannerView(updateManager: updateManager)
                     .padding(.top, 12)
@@ -2867,14 +2887,7 @@ public struct MainView: View {
                             .frame(width: capWidth - 6, height: 2)
                     }
                     .position(x: slotWidth / 2, y: currentY)
-                    .onTapGesture(count: 2) {
-                        engine.padChannelVolume = 0.80
-                        engine.updateMatrix()
-                        engine.markSessionChanged()
-                        if engine.isEditAutomationMode {
-                            engine.recordAutomationPadVolume(engine.padChannelVolume)
-                        }
-                    }
+                    .allowsHitTesting(false)
                 }
                 .frame(width: slotWidth, height: slotHeight)
                 .position(x: faderGeo.size.width / 2, y: slotHeight / 2)
@@ -2882,7 +2895,7 @@ public struct MainView: View {
                 .gesture(
                     DragGesture(minimumDistance: 0).onChanged { value in
                         if didCommandResetPadStrip { return }
-                        if !isNormalDragPadStrip && NSEvent.modifierFlags.contains(.command) {
+                        if !isNormalDragPadStrip && NSEvent.isCommandKeyDown {
                             didCommandResetPadStrip = true
                             engine.padChannelVolume = 0.80
                             engine.updateMatrix()
@@ -2908,6 +2921,30 @@ public struct MainView: View {
                             engine.recordAutomationPadVolume(engine.padChannelVolume)
                         }
                     }
+                )
+                .simultaneousGesture(
+                    TapGesture(count: 1)
+                        .onEnded {
+                            if NSEvent.isCommandKeyDown {
+                                engine.padChannelVolume = 0.80
+                                engine.updateMatrix()
+                                engine.markSessionChanged()
+                                if engine.isEditAutomationMode {
+                                    engine.recordAutomationPadVolume(engine.padChannelVolume)
+                                }
+                            }
+                        }
+                )
+                .simultaneousGesture(
+                    TapGesture(count: 2)
+                        .onEnded {
+                            engine.padChannelVolume = 0.80
+                            engine.updateMatrix()
+                            engine.markSessionChanged()
+                            if engine.isEditAutomationMode {
+                                engine.recordAutomationPadVolume(engine.padChannelVolume)
+                            }
+                        }
                 )
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)

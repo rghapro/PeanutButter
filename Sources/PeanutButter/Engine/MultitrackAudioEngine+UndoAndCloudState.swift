@@ -567,6 +567,19 @@ extension MultitrackAudioEngine {
             return item.hasCloudUpdate
         }
 
+        if isUpdatingSetlistInPlace || isLoadingSessionMetadata {
+            return false
+        }
+
+        let stdPath = item.url.standardizedFileURL.path
+        let inDownloadGrace = cloudUpdateDownloadGraceByPath[stdPath].map { Date() < $0 } ?? false
+        if inDownloadGrace {
+            if let itemRev = item.lastSavedRevisionId {
+                return itemRev != currentSessionLoadedRevisionId && !acknowledgedCloudRevisionIds.contains(itemRev)
+            }
+            return false
+        }
+
         if !item.hasUnresolvedServerUpdate {
             if let itemRev = item.lastSavedRevisionId {
                 if itemRev == currentSessionLoadedRevisionId || acknowledgedCloudRevisionIds.contains(itemRev) {
@@ -640,6 +653,44 @@ extension MultitrackAudioEngine {
             urls: targetURLs,
             setlistName: currentSetlist.name,
             revisionId: revisionId
+        )
+    }
+
+    /// Immediately clears the Setlist Menu cyan cloud-update dot and updates the cached library item
+    /// when initiating or completing a cloud update download, without waiting for a library rescan.
+    @MainActor
+    public func clearCloudUpdateIndicator(for url: URL, revisionId: UUID? = nil, modifiedDate: Date? = nil) {
+        let stdTarget = url.standardizedFileURL
+        cloudUpdateDownloadGraceByPath[stdTarget.path] = Date().addingTimeInterval(5.0)
+        if currentSessionURL?.standardizedFileURL == stdTarget {
+            hasCloudSetlistUpdate = false
+            if let rev = revisionId {
+                currentSessionLoadedRevisionId = rev
+            }
+        }
+        if let rev = revisionId {
+            acknowledgedCloudRevisionIds.insert(rev)
+        }
+        let fileKey = url.lastPathComponent.lowercased()
+        let prevAck = acknowledgedCloudModDatesByFileName[fileKey] ?? .distantPast
+        if let modDate = modifiedDate {
+            acknowledgedCloudModDatesByFileName[fileKey] = max(prevAck, modDate)
+        }
+
+        for item in LibraryBrowserManager.shared.setlists where item.source == .cloud {
+            if item.url.standardizedFileURL == stdTarget {
+                if let itemRev = item.lastSavedRevisionId {
+                    acknowledgedCloudRevisionIds.insert(itemRev)
+                }
+                let itemPrevAck = acknowledgedCloudModDatesByFileName[fileKey] ?? .distantPast
+                acknowledgedCloudModDatesByFileName[fileKey] = max(itemPrevAck, item.modifiedDate)
+            }
+        }
+
+        LibraryBrowserManager.shared.markSetlistSyncedFromCloud(
+            url: url,
+            revisionId: revisionId,
+            modifiedDate: modifiedDate
         )
     }
     

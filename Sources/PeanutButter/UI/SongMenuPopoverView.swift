@@ -185,6 +185,11 @@ public struct SongMenuPopoverView: View {
             RoundedRectangle(cornerRadius: 12)
                 .stroke(Color.white.opacity(0.12), lineWidth: 1)
         )
+        .onAppear {
+            if !isPreAddMode {
+                engine.syncLibraryArrangements(forSongIndex: songIndex)
+            }
+        }
         .onChange(of: targetSong.id) { _ in
             playlistText = targetSong.proPresenterPlaylist.map { "\($0)" } ?? ""
             playlistItemText = targetSong.proPresenterPlaylistItem.map { "\($0)" } ?? ""
@@ -219,8 +224,18 @@ public struct SongMenuPopoverView: View {
             if let arrId = pendingArrangementId,
                let arr = staged.savedArrangements.first(where: { $0.id == arrId }) {
                 staged.sections = arr.sections
-            } else if pendingArrangementId == nil && !staged.defaultSections.isEmpty {
-                staged.sections = staged.defaultSections
+                staged.midiCues = arr.midiCues
+                staged.directionalCues = arr.directionalCues
+                staged.automationPoints = arr.automationPoints
+                staged.smpteCue = arr.smpteCue
+                if let cg = arr.clickGuideState {
+                    engine.applyClickGuideState(cg, to: &staged)
+                }
+                if let pt = arr.padTransitionState {
+                    engine.applyPadTransitionState(pt, to: &staged)
+                }
+            } else if pendingArrangementId == nil {
+                staged.resetToCleanLibraryDefault(preserveDefaultCues: true)
             }
             staged.transposeSemitones = pendingTransposeSemitones
             staged.preserveVocalFormants = pendingPreserveVocalFormants
@@ -1526,6 +1541,12 @@ public struct SongMenuPopoverView: View {
                 Button(action: {
                     withAnimation(.easeInOut(duration: 0.15)) {
                         pendingArrangementId = nil
+                        if isPreAddMode {
+                            let origBPM = targetSong.originalBPM > 0 ? targetSong.originalBPM : targetSong.bpm
+                            pendingTransposeSemitones = 0
+                            pendingTempoBPM = origBPM
+                            tempoInputText = Self.formatBPM(origBPM, minDecimals: Song.tempoDecimalPrecision(for: origBPM))
+                        }
                     }
                 }) {
                     HStack {
@@ -1555,6 +1576,19 @@ public struct SongMenuPopoverView: View {
                     Button(action: {
                         withAnimation(.easeInOut(duration: 0.15)) {
                             pendingArrangementId = arrangement.id
+                            if isPreAddMode {
+                                if let t = arrangement.transposeSemitones {
+                                    pendingTransposeSemitones = t
+                                }
+                                if let f = arrangement.preserveVocalFormants {
+                                    pendingPreserveVocalFormants = f
+                                }
+                                if let b = arrangement.bpm, b > 0 {
+                                    let origBPM = targetSong.originalBPM > 0 ? targetSong.originalBPM : targetSong.bpm
+                                    pendingTempoBPM = b
+                                    tempoInputText = Self.formatBPM(b, minDecimals: Song.tempoDecimalPrecision(for: origBPM))
+                                }
+                            }
                         }
                     }) {
                         HStack {

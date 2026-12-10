@@ -2268,6 +2268,47 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
             )
         }
     }
+
+    /// Resets song state to the clean library Default (uncut `defaultSections`, original key & tempo,
+    /// default click subdivision levels, and optionally `defaultMidiCues` / `defaultDirectionalCues` / etc.).
+    public mutating func resetToCleanLibraryDefault(preserveDefaultCues: Bool = true) {
+        activeArrangementId = nil
+        if !defaultSections.isEmpty {
+            sections = defaultSections
+        }
+        let origBPM = originalBPM > 0 ? originalBPM : bpm
+        originalBPM = origBPM
+        bpm = origBPM
+        transposeSemitones = 0
+
+        if preserveDefaultCues {
+            let hasAnyDefaultCue = !defaultMidiCues.isEmpty || !defaultDirectionalCues.isEmpty || !defaultAutomationPoints.isEmpty || defaultSmpteCue != nil
+            if hasAnyDefaultCue {
+                midiCues = defaultMidiCues
+                directionalCues = defaultDirectionalCues
+                automationPoints = defaultAutomationPoints
+                smpteCue = defaultSmpteCue
+            } else {
+                defaultMidiCues = midiCues
+                defaultDirectionalCues = directionalCues
+                defaultAutomationPoints = automationPoints
+                defaultSmpteCue = smpteCue
+            }
+        }
+
+        let clickDefaults = Self.defaultClickSubdivisionSettings(
+            bpm: origBPM,
+            timeSignatureDenominator: timeSignatureDenominator
+        )
+        clickAccentEnabled = clickDefaults.accentEnabled
+        clickQuarterEnabled = clickDefaults.quarterEnabled
+        clickEighthEnabled = clickDefaults.eighthEnabled
+        clickSixteenthEnabled = clickDefaults.sixteenthEnabled
+        clickAccentVolume = clickDefaults.accentVolume
+        clickQuarterVolume = clickDefaults.quarterVolume
+        clickEighthVolume = clickDefaults.eighthVolume
+        clickSixteenthVolume = clickDefaults.sixteenthVolume
+    }
 }
 
 /// A setlist containing an ordered collection of songs

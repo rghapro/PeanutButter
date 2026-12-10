@@ -1056,6 +1056,7 @@ public final class RemoteControlServer: ObservableObject {
             return
         }
         let parts = requestLine.split(separator: " ")
+        let method = parts.first.map { String($0).uppercased() } ?? "GET"
         let rawPath = parts.count >= 2 ? String(parts[1]) : "/"
         let path = rawPath.split(separator: "?", maxSplits: 1).first.map(String.init) ?? rawPath
 
@@ -1108,8 +1109,8 @@ public final class RemoteControlServer: ObservableObject {
             return
         }
 
-        if path == "/api/charts/setlist" || path.hasPrefix("/api/charts/song/") {
-            await handleChartsHTTPRequest(path: path, headers: headers, on: connection)
+        if path == "/api/charts/setlist" || path.hasPrefix("/api/charts/song/") || path.hasPrefix("/api/charts/practice/") {
+            await handleChartsHTTPRequest(method: method, path: path, headers: headers, on: connection)
             return
         }
 
@@ -2004,6 +2005,7 @@ public final class RemoteControlServer: ObservableObject {
     }
 
     private func handleChartsHTTPRequest(
+        method: String,
         path: String,
         headers: [String: String],
         on connection: NWConnection
@@ -2045,6 +2047,81 @@ public final class RemoteControlServer: ObservableObject {
                     return
                 }
             }
+        }
+
+        if path == "/api/charts/practice/prepare" {
+            guard method == "POST" else {
+                sendHTTPResponse(status: "405 Method Not Allowed", contentType: "text/plain", body: Data("Method Not Allowed".utf8), on: connection)
+                return
+            }
+            guard let engine else {
+                sendHTTPResponse(status: "503 Service Unavailable", contentType: "text/plain", body: Data("Engine unavailable".utf8), on: connection)
+                return
+            }
+            let status: PracticePrepareStatus = await MainActor.run {
+                let bouncer = PracticeAudioBouncer.shared
+                bouncer.startPreparingIfNeeded(engine: engine)
+                return bouncer.currentStatus
+            }
+            if let json = try? PracticeManifestJSON.encoder.encode(status) {
+                sendHTTPResponse(status: "200 OK", contentType: "application/json; charset=utf-8", body: json, on: connection)
+            } else {
+                sendHTTPResponse(status: "500 Internal Server Error", contentType: "text/plain", body: Data("Encoding error".utf8), on: connection)
+            }
+            return
+        }
+
+        if path == "/api/charts/practice/manifest" {
+            guard let engine else {
+                sendHTTPResponse(status: "503 Service Unavailable", contentType: "text/plain", body: Data("Engine unavailable".utf8), on: connection)
+                return
+            }
+            let outcome: (manifest: PracticeSetManifest?, status: PracticePrepareStatus) = await MainActor.run {
+                let bouncer = PracticeAudioBouncer.shared
+                bouncer.startPreparingIfNeeded(engine: engine)
+                let sig = bouncer.setlistSignature(for: engine.currentSetlist, engine: engine)
+                if bouncer.currentStatus.status == "ready",
+                   bouncer.preparedSetlistSignature == sig,
+                   let manifest = bouncer.preparedManifest {
+                    return (manifest, bouncer.currentStatus)
+                }
+                return (nil, bouncer.currentStatus)
+            }
+            if let manifest = outcome.manifest,
+               let json = try? PracticeManifestJSON.encoder.encode(manifest) {
+                sendHTTPResponse(status: "200 OK", contentType: "application/json; charset=utf-8", body: json, on: connection)
+            } else if let json = try? PracticeManifestJSON.encoder.encode(outcome.status) {
+                sendHTTPResponse(status: "202 Accepted", contentType: "application/json; charset=utf-8", body: json, on: connection)
+            } else {
+                sendHTTPResponse(status: "500 Internal Server Error", contentType: "text/plain", body: Data("Encoding error".utf8), on: connection)
+            }
+            return
+        }
+
+        if path.hasPrefix("/api/charts/practice/song/") {
+            let suffix = String(path.dropFirst("/api/charts/practice/song/".count))
+            let parts = suffix.split(separator: "/", omittingEmptySubsequences: true)
+            guard parts.count == 3,
+                  parts[1] == "stem",
+                  let songId = UUID(uuidString: String(parts[0])) else {
+                sendHTTPResponse(status: "400 Bad Request", contentType: "text/plain", body: Data("Invalid practice stem path".utf8), on: connection)
+                return
+            }
+            let rawStemId = String(parts[2])
+            let stemId = rawStemId.removingPercentEncoding ?? rawStemId
+            guard !stemId.isEmpty, !stemId.contains(".."), !stemId.contains("/") else {
+                sendHTTPResponse(status: "400 Bad Request", contentType: "text/plain", body: Data("Invalid stem ID".utf8), on: connection)
+                return
+            }
+            let fileURL: URL? = await MainActor.run {
+                PracticeAudioBouncer.shared.stemFileURL(songId: songId, stemId: stemId)
+            }
+            if let fileURL, let data = try? Data(contentsOf: fileURL) {
+                sendHTTPResponse(status: "200 OK", contentType: "audio/mp4", body: data, on: connection)
+            } else {
+                sendHTTPResponse(status: "404 Not Found", contentType: "text/plain", body: Data("Practice stem not found".utf8), on: connection)
+            }
+            return
         }
 
         if path == "/api/charts/setlist" {

@@ -261,7 +261,7 @@ public struct TransportBarView: View {
             HStack(spacing: 6) {
                 Button(action: onOpenSongBuilder) {
                     HStack(spacing: 6) {
-                        Text("KEY: \(song.musicalKey)")
+                        Text("KEY: \(song.currentTransposedKey)")
                             .font(.system(size: 11, weight: .black, design: .monospaced))
                             .foregroundColor(.white)
                         

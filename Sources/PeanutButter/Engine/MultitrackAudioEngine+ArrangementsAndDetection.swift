@@ -1251,26 +1251,36 @@ extension MultitrackAudioEngine {
         sourceMidi: [MIDICue],
         sourceDirectional: [DirectionalCue],
         sourceAutomation: [AutomationPoint],
-        targetSections: [SongSection]
+        targetSections: [SongSection],
+        bpm: Double = 120.0,
+        timeSignatureNumerator: Int = 4,
+        timeSignatureDenominator: Int = 4
     ) -> ([MIDICue], [DirectionalCue], [AutomationPoint]) {
         var projectedMidi: [MIDICue] = []
         var projectedDir: [DirectionalCue] = []
         var projectedAuto: [AutomationPoint] = []
         var usedAutoSourceIds: Set<UUID> = []
+
+        let secPerBar = (60.0 / max(20.0, bpm)) * (4.0 / Double(max(1, timeSignatureDenominator))) * Double(max(1, timeSignatureNumerator))
+        let validSourceIds = Set(sourceSections.map(\.id))
+        var matchedSourceIndices: [Int?] = Array(repeating: nil, count: targetSections.count)
         
-        for targetSec in targetSections {
-            guard let matchedSource = sourceSections.first(where: { $0.id == targetSec.id }) ??
-                    sourceSections.first(where: {
+        for (tIdx, targetSec) in targetSections.enumerated() {
+            guard let matchedSourceIdx = sourceSections.firstIndex(where: { $0.id == targetSec.id }) ??
+                    sourceSections.firstIndex(where: {
                         $0.name.lowercased() == targetSec.name.lowercased() &&
                         abs($0.baseAudioStartTime - targetSec.baseAudioStartTime) < 0.1
                     }) ??
-                    sourceSections.first(where: { $0.name.lowercased() == targetSec.name.lowercased() }) else {
+                    sourceSections.firstIndex(where: { $0.name.lowercased() == targetSec.name.lowercased() }) else {
                 continue
             }
+            matchedSourceIndices[tIdx] = matchedSourceIdx
+            let matchedSource = sourceSections[matchedSourceIdx]
             
             let secMidi = sourceMidi.filter {
-                $0.sectionId == matchedSource.id ||
-                ($0.sectionId == nil && $0.time >= matchedSource.startTime - 0.005 && $0.time < matchedSource.endTime - 0.005)
+                let hasValidTag = $0.sectionId.map { validSourceIds.contains($0) } ?? false
+                return $0.sectionId == matchedSource.id ||
+                    (!hasValidTag && $0.time >= matchedSource.startTime - 0.005 && $0.time < matchedSource.endTime - 0.005)
             }
             for cue in secMidi {
                 let untrimmedOffset = (cue.time - matchedSource.startTime) + matchedSource.leadingTrimDuration
@@ -1291,8 +1301,9 @@ extension MultitrackAudioEngine {
             }
             
             let secDir = sourceDirectional.filter {
-                $0.sectionId == matchedSource.id ||
-                ($0.sectionId == nil && $0.time >= matchedSource.startTime - 0.005 && $0.time < matchedSource.endTime - 0.005)
+                let hasValidTag = $0.sectionId.map { validSourceIds.contains($0) } ?? false
+                return $0.sectionId == matchedSource.id ||
+                    (!hasValidTag && $0.time >= matchedSource.startTime - 0.005 && $0.time < matchedSource.endTime - 0.005)
             }
             for cue in secDir {
                 let untrimmedOffset = (cue.time - matchedSource.startTime) + matchedSource.leadingTrimDuration
@@ -1320,8 +1331,9 @@ extension MultitrackAudioEngine {
             if let autoSource = matchedAutoSource {
                 usedAutoSourceIds.insert(autoSource.id)
                 let secAuto = sourceAutomation.filter {
-                    $0.sectionId == autoSource.id ||
-                    ($0.sectionId == nil && $0.time >= autoSource.startTime - 0.005 && $0.time < autoSource.endTime - 0.005)
+                    let hasValidTag = $0.sectionId.map { validSourceIds.contains($0) } ?? false
+                    return $0.sectionId == autoSource.id ||
+                        (!hasValidTag && $0.time >= autoSource.startTime - 0.005 && $0.time < autoSource.endTime - 0.005)
                 }
                 for pt in secAuto {
                     let untrimmedOffset = (pt.time - autoSource.startTime) + autoSource.leadingTrimDuration
@@ -1346,6 +1358,44 @@ extension MultitrackAudioEngine {
                 }
             }
         }
+
+        // Preserve 1-bar lead-in MIDI cues when a kept section's preceding section was cut or replaced
+        for tIdx in 1..<targetSections.count {
+            guard let matchedSourceIdx = matchedSourceIndices[tIdx], matchedSourceIdx > 0 else { continue }
+            let targetSec = targetSections[tIdx]
+            let matchedSource = sourceSections[matchedSourceIdx]
+            let prevSource = sourceSections[matchedSourceIdx - 1]
+            let prevTarget = targetSections[tIdx - 1]
+            guard abs(prevSource.baseAudioStartTime - prevTarget.baseAudioStartTime) >= 0.1 else { continue }
+
+            for cue in sourceMidi {
+                if cue.time >= matchedSource.startTime - secPerBar - 0.01 &&
+                   cue.time < matchedSource.startTime - 0.01 {
+                    let lead = matchedSource.startTime - cue.time
+                    let targetTime = targetSec.startTime - lead
+                    guard targetTime >= prevTarget.startTime - 0.01 else { continue }
+                    let alreadyPresent = projectedMidi.contains { existing in
+                        abs(existing.time - targetTime) < 0.05 &&
+                        existing.bus == cue.bus &&
+                        existing.primaryValue == cue.primaryValue &&
+                        existing.secondaryValue == cue.secondaryValue
+                    }
+                    if !alreadyPresent {
+                        projectedMidi.append(MIDICue(
+                            id: UUID(),
+                            time: targetTime,
+                            sectionId: prevTarget.id,
+                            bus: cue.bus,
+                            messageType: cue.messageType,
+                            primaryValue: cue.primaryValue,
+                            secondaryValue: cue.secondaryValue,
+                            disableLoop: cue.disableLoop,
+                            cueDescription: cue.cueDescription
+                        ))
+                    }
+                }
+            }
+        }
         
         projectedMidi.sort { $0.time < $1.time }
         projectedDir.sort { $0.time < $1.time }
@@ -1353,6 +1403,144 @@ extension MultitrackAudioEngine {
         return (projectedMidi, projectedDir, projectedAuto)
     }
     
+    // MARK: - Full-State Arrangement Snapshot Helpers
+
+    internal func captureTrackMixStates(for song: Song, isActiveSong: Bool) -> [ArrangementTrackMixState] {
+        let sourceTracks: [StemTrack] = isActiveSong
+            ? tracks
+            : (songBuffersCache[song.id]?.map { $0.track } ?? [])
+        return sourceTracks.map { trk in
+            ArrangementTrackMixState(
+                trackId: trk.id,
+                trackName: trk.name,
+                volume: trk.volume,
+                pan: trk.pan,
+                isMuted: trk.isMuted,
+                isSoloSafe: trk.isSoloSafe
+            )
+        }
+    }
+
+    internal func applyTrackMixStates(
+        _ states: [ArrangementTrackMixState]?,
+        to song: Song,
+        isActiveSong: Bool,
+        resetToDefaultIfNil: Bool
+    ) {
+        let targetTracks: [StemTrack] = isActiveSong
+            ? tracks
+            : (songBuffersCache[song.id]?.map { $0.track } ?? [])
+        guard !targetTracks.isEmpty else { return }
+
+        if let states, !states.isEmpty {
+            let byId = Dictionary(states.map { ($0.trackId, $0) }, uniquingKeysWith: { first, _ in first })
+            let byName = Dictionary(states.map { ($0.trackName.lowercased(), $0) }, uniquingKeysWith: { first, _ in first })
+            for trk in targetTracks {
+                if let match = byId[trk.id] ?? byName[trk.name.lowercased()] {
+                    trk.volume = match.volume
+                    trk.pan = match.pan
+                    trk.isMuted = match.isMuted
+                    trk.isSoloSafe = match.isSoloSafe
+                    trk.isSoloed = false
+                } else {
+                    trk.volume = 0.80
+                    trk.pan = 0.0
+                    trk.isMuted = false
+                    trk.isSoloed = false
+                    trk.isSoloSafe = false
+                }
+            }
+        } else if resetToDefaultIfNil {
+            for trk in targetTracks {
+                trk.volume = 0.80
+                trk.pan = 0.0
+                trk.isMuted = false
+                trk.isSoloed = false
+                trk.isSoloSafe = false
+            }
+        }
+    }
+
+    internal func captureClickGuideState(from song: Song) -> ArrangementClickGuideState {
+        ArrangementClickGuideState(
+            clickSource: song.clickSource,
+            guideSource: song.guideSource,
+            clickSound: song.clickSound,
+            guideVoice: song.guideVoice,
+            guideFallbackVoice: song.guideFallbackVoice,
+            clickAccentEnabled: song.clickAccentEnabled,
+            clickQuarterEnabled: song.clickQuarterEnabled,
+            clickEighthEnabled: song.clickEighthEnabled,
+            clickSixteenthEnabled: song.clickSixteenthEnabled,
+            clickAccentVolume: song.clickAccentVolume,
+            clickQuarterVolume: song.clickQuarterVolume,
+            clickEighthVolume: song.clickEighthVolume,
+            clickSixteenthVolume: song.clickSixteenthVolume,
+            guideCountInEnabled: song.guideCountInEnabled,
+            speakDirectionalCuesOnUploadedGuide: song.speakDirectionalCuesOnUploadedGuide,
+            guideSectionsEnabled: song.guideSectionsEnabled,
+            guideSectionsVolume: song.guideSectionsVolume,
+            guideDirectionsEnabled: song.guideDirectionsEnabled,
+            guideDirectionsVolume: song.guideDirectionsVolume,
+            guideFallbackEnabled: song.guideFallbackEnabled,
+            guideFallbackVolume: song.guideFallbackVolume
+        )
+    }
+
+    internal func applyClickGuideState(_ state: ArrangementClickGuideState, to song: inout Song) {
+        if let cs = state.clickSource { song.clickSource = cs }
+        if let gs = state.guideSource { song.guideSource = gs }
+        if let csnd = state.clickSound { song.clickSound = csnd }
+        if let gv = state.guideVoice { song.guideVoice = gv }
+        if let gfv = state.guideFallbackVoice { song.guideFallbackVoice = gfv }
+        song.clickAccentEnabled = state.clickAccentEnabled
+        song.clickQuarterEnabled = state.clickQuarterEnabled
+        song.clickEighthEnabled = state.clickEighthEnabled
+        song.clickSixteenthEnabled = state.clickSixteenthEnabled
+        song.clickAccentVolume = state.clickAccentVolume
+        song.clickQuarterVolume = state.clickQuarterVolume
+        song.clickEighthVolume = state.clickEighthVolume
+        song.clickSixteenthVolume = state.clickSixteenthVolume
+        song.guideCountInEnabled = state.guideCountInEnabled
+        song.speakDirectionalCuesOnUploadedGuide = state.speakDirectionalCuesOnUploadedGuide
+        song.guideSectionsEnabled = state.guideSectionsEnabled
+        song.guideSectionsVolume = state.guideSectionsVolume
+        song.guideDirectionsEnabled = state.guideDirectionsEnabled
+        song.guideDirectionsVolume = state.guideDirectionsVolume
+        song.guideFallbackEnabled = state.guideFallbackEnabled
+        song.guideFallbackVolume = state.guideFallbackVolume
+    }
+
+    internal func capturePadTransitionState(from song: Song) -> ArrangementPadTransitionState {
+        ArrangementPadTransitionState(
+            startPadWithSong: song.startPadWithSong,
+            padPresetId: song.padPresetId,
+            padIntroOutroOnly: song.padIntroOutroOnly,
+            continuePad: song.continuePad,
+            continueClick: song.continueClick,
+            transitionType: song.transitionType,
+            cueNextSongSection: song.cueNextSongSection,
+            announceSongEnabled: song.announceSongEnabled,
+            endFadeOutEnabled: song.endFadeOutEnabled,
+            fadeEndSectionEnabled: song.fadeEndSectionEnabled,
+            autoInfiniteLoop: song.autoInfiniteLoop
+        )
+    }
+
+    internal func applyPadTransitionState(_ state: ArrangementPadTransitionState, to song: inout Song) {
+        song.startPadWithSong = state.startPadWithSong
+        song.padPresetId = state.padPresetId
+        song.padIntroOutroOnly = state.padIntroOutroOnly
+        song.continuePad = state.continuePad
+        song.continueClick = state.continueClick
+        song.transitionType = state.transitionType
+        song.cueNextSongSection = state.cueNextSongSection
+        song.announceSongEnabled = state.announceSongEnabled
+        song.endFadeOutEnabled = state.endFadeOutEnabled
+        song.fadeEndSectionEnabled = state.fadeEndSectionEnabled
+        song.autoInfiniteLoop = state.autoInfiniteLoop
+    }
+
     /// Switches the target song to the specified arrangement (`nil` for "Default", or a `SavedArrangement.id`).
     public func selectArrangement(id: UUID?, forSongIndex targetIndex: Int? = nil) {
         let idx = targetIndex ?? currentSongIndex
@@ -1372,6 +1560,10 @@ extension MultitrackAudioEngine {
             song.defaultAutomationPoints = song.automationPoints
             song.defaultSmpteCue = song.smpteCue
         }
+
+        var targetTranspose = song.transposeSemitones
+        var targetBPM = song.bpm
+        var targetFormants = song.preserveVocalFormants
         
         if let targetId = id,
            let arrIdx = song.savedArrangements.firstIndex(where: { $0.id == targetId }) {
@@ -1383,9 +1575,14 @@ extension MultitrackAudioEngine {
                 sourceMidi: !song.defaultMidiCues.isEmpty ? song.defaultMidiCues : song.midiCues,
                 sourceDirectional: !song.defaultDirectionalCues.isEmpty ? song.defaultDirectionalCues : song.directionalCues,
                 sourceAutomation: !song.defaultAutomationPoints.isEmpty ? song.defaultAutomationPoints : song.automationPoints,
-                targetSections: arr.sections
+                targetSections: arr.sections,
+                bpm: song.originalBPM > 0 ? song.originalBPM : song.bpm,
+                timeSignatureNumerator: song.timeSignatureNumerator,
+                timeSignatureDenominator: song.timeSignatureDenominator
             )
-            if arr.midiCues.isEmpty && !projMidi.isEmpty {
+            if !arr.usesCustomMIDICues && !projMidi.isEmpty {
+                arr.midiCues = projMidi
+            } else if arr.usesCustomMIDICues && arr.midiCues.isEmpty && !projMidi.isEmpty {
                 arr.midiCues = projMidi
             }
             if arr.directionalCues.isEmpty && !projDir.isEmpty {
@@ -1405,14 +1602,27 @@ extension MultitrackAudioEngine {
             song.directionalCues = arr.directionalCues
             song.automationPoints = arr.automationPoints
             song.smpteCue = arr.smpteCue
+            if let cg = arr.clickGuideState {
+                applyClickGuideState(cg, to: &song)
+            }
+            if let pt = arr.padTransitionState {
+                applyPadTransitionState(pt, to: &song)
+            }
+            applyTrackMixStates(arr.trackMixStates, to: song, isActiveSong: idx == currentSongIndex, resetToDefaultIfNil: true)
+            if let t = arr.transposeSemitones { targetTranspose = t }
+            if let b = arr.bpm, b > 0 { targetBPM = b }
+            if let f = arr.preserveVocalFormants { targetFormants = f }
         } else {
-            // Switching to "Default"
+            // Switching to "Default" restores clean Default state
             let (projMidi, projDir, projAuto) = projectCuesOntoSections(
                 sourceSections: song.sections,
                 sourceMidi: song.midiCues,
                 sourceDirectional: song.directionalCues,
                 sourceAutomation: song.automationPoints,
-                targetSections: song.defaultSections
+                targetSections: song.defaultSections,
+                bpm: song.originalBPM > 0 ? song.originalBPM : song.bpm,
+                timeSignatureNumerator: song.timeSignatureNumerator,
+                timeSignatureDenominator: song.timeSignatureDenominator
             )
             if song.defaultMidiCues.isEmpty && !projMidi.isEmpty {
                 song.defaultMidiCues = projMidi
@@ -1426,13 +1636,16 @@ extension MultitrackAudioEngine {
             if song.defaultSmpteCue == nil {
                 song.defaultSmpteCue = song.smpteCue
             }
-            
-            song.activeArrangementId = nil
-            song.sections = song.defaultSections
-            song.midiCues = song.defaultMidiCues
-            song.directionalCues = song.defaultDirectionalCues
-            song.automationPoints = song.defaultAutomationPoints
-            song.smpteCue = song.defaultSmpteCue
+
+            let prevTranspose = song.transposeSemitones
+            let prevBPM = song.bpm
+            song.resetToCleanLibraryDefault(preserveDefaultCues: true)
+            // Keep prev values on `song` temporarily so `setKeyAndTempo` detects the delta below
+            targetTranspose = 0
+            targetBPM = song.originalBPM > 0 ? song.originalBPM : song.bpm
+            song.transposeSemitones = prevTranspose
+            song.bpm = prevBPM
+            applyTrackMixStates(nil, to: song, isActiveSong: idx == currentSongIndex, resetToDefaultIfNil: true)
         }
         
         if idx == currentSongIndex {
@@ -1448,7 +1661,10 @@ extension MultitrackAudioEngine {
             regenerateGuideTrack()
             regenerateClickTrack()
             updateSMPTEState(persistDevicePreset: false)
+            updateMatrix()
             syncMixState()
+            rebuildCachedActiveAutomation()
+            captureBaseMixSnapshot()
             if playbackOffsetSeconds > currentSongDuration {
                 seek(to: 0.0)
             }
@@ -1459,13 +1675,26 @@ extension MultitrackAudioEngine {
                 syncMixState()
             }
         }
+
+        let needsKeyOrTempoUpdate = (targetTranspose != song.transposeSemitones)
+            || (abs(targetBPM - song.bpm) > 0.005)
+            || (targetFormants != song.preserveVocalFormants)
+        if needsKeyOrTempoUpdate && idx >= 0 && idx < currentSetlist.songs.count {
+            setKeyAndTempo(
+                semitones: targetTranspose,
+                preserveVocalFormants: targetFormants,
+                tempoBPM: targetBPM,
+                forSongIndex: idx
+            )
+        }
+
         markSessionChanged()
         objectWillChange.send()
     }
     
     
-    /// Creates a new custom arrangement from the song's current state (sections + cues) and makes it active.
-    /// Never overwrites the Default arrangement.
+    /// Creates a new custom arrangement from the song's full current state and makes it active.
+    /// Never overwrites the Default arrangement, and syncs to the Song Library if present.
     @discardableResult
     public func saveAsNewArrangement(name: String, forSongIndex targetIndex: Int? = nil) -> UUID {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1483,6 +1712,7 @@ extension MultitrackAudioEngine {
             (idx >= 0 && idx < currentSetlist.songs.count) ? currentSetlist.songs[idx] : currentSong
         )
         ensureCuesTaggedToSections(in: &song)
+        let isCustomMidi = midiCuesDifferFromProjectedDefault(for: song, targetSections: song.sections)
         
         let newArr = SavedArrangement(
             id: UUID(),
@@ -1491,7 +1721,14 @@ extension MultitrackAudioEngine {
             midiCues: song.midiCues,
             directionalCues: song.directionalCues,
             automationPoints: song.automationPoints,
-            smpteCue: song.smpteCue
+            smpteCue: song.smpteCue,
+            trackMixStates: captureTrackMixStates(for: song, isActiveSong: idx == currentSongIndex),
+            transposeSemitones: song.transposeSemitones,
+            bpm: song.bpm,
+            preserveVocalFormants: song.preserveVocalFormants,
+            clickGuideState: captureClickGuideState(from: song),
+            padTransitionState: capturePadTransitionState(from: song),
+            hasCustomMIDICues: isCustomMidi
         )
         
         song.savedArrangements.append(newArr)
@@ -1502,6 +1739,7 @@ extension MultitrackAudioEngine {
         }
         if idx >= 0 && idx < currentSetlist.songs.count {
             currentSetlist.songs[idx] = song
+            _ = try? LibraryBrowserManager.shared.saveSongChangesToExistingLibraries(engine: self, songIndex: idx)
         }
         markSessionChanged()
         if currentSessionURL != nil {
@@ -1530,15 +1768,26 @@ extension MultitrackAudioEngine {
         
         song.savedArrangements[arrIdx].sections = song.sections
         song.savedArrangements[arrIdx].midiCues = song.midiCues
+        if song.savedArrangements[arrIdx].usesCustomMIDICues ||
+           midiCuesDifferFromProjectedDefault(for: song, targetSections: song.sections) {
+            song.savedArrangements[arrIdx].hasCustomMIDICues = true
+        }
         song.savedArrangements[arrIdx].directionalCues = song.directionalCues
         song.savedArrangements[arrIdx].automationPoints = song.automationPoints
         song.savedArrangements[arrIdx].smpteCue = song.smpteCue
+        song.savedArrangements[arrIdx].trackMixStates = captureTrackMixStates(for: song, isActiveSong: idx == currentSongIndex)
+        song.savedArrangements[arrIdx].transposeSemitones = song.transposeSemitones
+        song.savedArrangements[arrIdx].bpm = song.bpm
+        song.savedArrangements[arrIdx].preserveVocalFormants = song.preserveVocalFormants
+        song.savedArrangements[arrIdx].clickGuideState = captureClickGuideState(from: song)
+        song.savedArrangements[arrIdx].padTransitionState = capturePadTransitionState(from: song)
         
         if idx == currentSongIndex {
             currentSong = song
         }
         if idx >= 0 && idx < currentSetlist.songs.count {
             currentSetlist.songs[idx] = song
+            _ = try? LibraryBrowserManager.shared.saveSongChangesToExistingLibraries(engine: self, songIndex: idx)
         }
         markSessionChanged()
         if currentSessionURL != nil {
@@ -1554,14 +1803,43 @@ extension MultitrackAudioEngine {
             (idx >= 0 && idx < currentSetlist.songs.count) ? currentSetlist.songs[idx] : currentSong
         )
         
+        var targetTranspose = song.transposeSemitones
+        var targetBPM = song.bpm
+        var targetFormants = song.preserveVocalFormants
+
         if let activeId = song.activeArrangementId,
            let saved = song.savedArrangements.first(where: { $0.id == activeId }) {
             song.sections = saved.sections
-            song.midiCues = saved.midiCues
+            if !saved.usesCustomMIDICues && !song.defaultMidiCues.isEmpty {
+                song.midiCues = projectCuesOntoSections(
+                    sourceSections: !song.defaultSections.isEmpty ? song.defaultSections : song.sections,
+                    sourceMidi: song.defaultMidiCues,
+                    sourceDirectional: [],
+                    sourceAutomation: [],
+                    targetSections: saved.sections,
+                    bpm: song.originalBPM > 0 ? song.originalBPM : song.bpm,
+                    timeSignatureNumerator: song.timeSignatureNumerator,
+                    timeSignatureDenominator: song.timeSignatureDenominator
+                ).0
+            } else {
+                song.midiCues = saved.midiCues
+            }
             song.directionalCues = saved.directionalCues
             song.automationPoints = saved.automationPoints
             song.smpteCue = saved.smpteCue
+            if let cg = saved.clickGuideState {
+                applyClickGuideState(cg, to: &song)
+            }
+            if let pt = saved.padTransitionState {
+                applyPadTransitionState(pt, to: &song)
+            }
+            applyTrackMixStates(saved.trackMixStates, to: song, isActiveSong: idx == currentSongIndex, resetToDefaultIfNil: true)
+            if let t = saved.transposeSemitones { targetTranspose = t }
+            if let b = saved.bpm, b > 0 { targetBPM = b }
+            if let f = saved.preserveVocalFormants { targetFormants = f }
         } else {
+            let prevTranspose = song.transposeSemitones
+            let prevBPM = song.bpm
             if !song.defaultSections.isEmpty {
                 let restored = Song.restoredDefaultSectionsPreservingLabels(
                     defaultSections: song.defaultSections,
@@ -1570,10 +1848,12 @@ extension MultitrackAudioEngine {
                 song.defaultSections = restored
                 song.sections = restored
             }
-            song.midiCues = song.defaultMidiCues
-            song.directionalCues = song.defaultDirectionalCues
-            song.automationPoints = song.defaultAutomationPoints
-            song.smpteCue = song.defaultSmpteCue
+            song.resetToCleanLibraryDefault(preserveDefaultCues: true)
+            targetTranspose = 0
+            targetBPM = song.originalBPM > 0 ? song.originalBPM : song.bpm
+            song.transposeSemitones = prevTranspose
+            song.bpm = prevBPM
+            applyTrackMixStates(nil, to: song, isActiveSong: idx == currentSongIndex, resetToDefaultIfNil: true)
         }
         
         if idx == currentSongIndex {
@@ -1586,7 +1866,10 @@ extension MultitrackAudioEngine {
             regenerateGuideTrack()
             regenerateClickTrack()
             updateSMPTEState(persistDevicePreset: false)
+            updateMatrix()
             syncMixState()
+            rebuildCachedActiveAutomation()
+            captureBaseMixSnapshot()
             if playbackOffsetSeconds > currentSongDuration {
                 seek(to: 0.0)
             }
@@ -1597,6 +1880,19 @@ extension MultitrackAudioEngine {
                 syncMixState()
             }
         }
+
+        let needsKeyOrTempoUpdate = (targetTranspose != song.transposeSemitones)
+            || (abs(targetBPM - song.bpm) > 0.005)
+            || (targetFormants != song.preserveVocalFormants)
+        if needsKeyOrTempoUpdate && idx >= 0 && idx < currentSetlist.songs.count {
+            setKeyAndTempo(
+                semitones: targetTranspose,
+                preserveVocalFormants: targetFormants,
+                tempoBPM: targetBPM,
+                forSongIndex: idx
+            )
+        }
+
         markSessionChanged()
         objectWillChange.send()
     }
@@ -1615,12 +1911,226 @@ extension MultitrackAudioEngine {
         }
         if idx >= 0 && idx < currentSetlist.songs.count {
             currentSetlist.songs[idx].savedArrangements = song.savedArrangements
+            _ = try? LibraryBrowserManager.shared.saveSongChangesToExistingLibraries(
+                engine: self,
+                songIndex: idx,
+                preserveExistingLibraryArrangements: false
+            )
         }
         if wasActive {
             selectArrangement(id: nil, forSongIndex: idx)
         } else {
             markSessionChanged()
             objectWillChange.send()
+        }
+    }
+
+    // MARK: - Library -> Setlist Arrangement Sync
+
+    @MainActor
+    public func syncLibraryArrangementsForCurrentSetlist(
+        cloudSongsDirOverride: URL? = nil,
+        localSongsDirOverride: URL? = nil
+    ) {
+        for idx in currentSetlist.songs.indices {
+            syncLibraryArrangements(
+                forSongIndex: idx,
+                cloudSongsDirOverride: cloudSongsDirOverride,
+                localSongsDirOverride: localSongsDirOverride
+            )
+        }
+    }
+
+    @MainActor
+    public func syncLibraryArrangements(
+        forSongIndex targetIndex: Int? = nil,
+        cloudSongsDirOverride: URL? = nil,
+        localSongsDirOverride: URL? = nil
+    ) {
+        let idx = targetIndex ?? currentSongIndex
+        guard idx >= 0 && idx < currentSetlist.songs.count else { return }
+        var song = currentSetlist.songs[idx]
+
+        guard let pkgURL = resolveLibrarySongPackageURL(
+            for: song,
+            cloudSongsDirOverride: cloudSongsDirOverride,
+            localSongsDirOverride: localSongsDirOverride
+        ) else {
+            return
+        }
+
+        let jsonURL = pkgURL.appendingPathComponent("song.json")
+        guard FileManager.default.isReadableFile(atPath: jsonURL.path),
+              let data = try? Data(contentsOf: jsonURL),
+              let meta = try? JSONDecoder().decode(SongPackageMetadata.self, from: data),
+              !meta.savedArrangements.isEmpty else {
+            return
+        }
+
+        let targetTracks: [(id: UUID, name: String, role: TrackRole)]
+        if idx == currentSongIndex && !tracks.isEmpty {
+            targetTracks = tracks.map { (id: $0.id, name: $0.name, role: $0.role) }
+        } else if let cached = songBuffersCache[song.id], !cached.isEmpty {
+            targetTracks = cached.map { (id: $0.track.id, name: $0.track.name, role: $0.track.role) }
+        } else {
+            targetTracks = []
+        }
+        let sourceTrackNamesById = Dictionary(
+            meta.tracks.map { ($0.id, $0.name) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        var changed = false
+        for rawLibArr in meta.savedArrangements where !rawLibArr.sections.isEmpty {
+            let normName = rawLibArr.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let libArr = PlaybackImporter.remapArrangementTrackIDs(
+                rawLibArr,
+                sourceTrackNamesById: sourceTrackNamesById,
+                targetTracks: targetTracks
+            )
+
+            if let existingIdx = song.savedArrangements.firstIndex(where: {
+                $0.id == libArr.id || (!normName.isEmpty && $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normName)
+            }) {
+                if (song.savedArrangements[existingIdx].trackMixStates ?? []).isEmpty,
+                   let mix = libArr.trackMixStates, !mix.isEmpty {
+                    song.savedArrangements[existingIdx].trackMixStates = mix
+                    changed = true
+                }
+                if song.savedArrangements[existingIdx].automationPoints.isEmpty,
+                   !libArr.automationPoints.isEmpty {
+                    song.savedArrangements[existingIdx].automationPoints = libArr.automationPoints
+                    changed = true
+                }
+                if song.savedArrangements[existingIdx].clickGuideState == nil,
+                   let cg = libArr.clickGuideState {
+                    song.savedArrangements[existingIdx].clickGuideState = cg
+                    changed = true
+                }
+                if song.savedArrangements[existingIdx].padTransitionState == nil,
+                   let pt = libArr.padTransitionState {
+                    song.savedArrangements[existingIdx].padTransitionState = pt
+                    changed = true
+                }
+                if !libArr.midiCues.isEmpty {
+                    let targetSections = song.savedArrangements[existingIdx].sections
+                    var addedMidi = false
+                    for cue in libArr.midiCues {
+                        let alreadyPresent = song.savedArrangements[existingIdx].midiCues.contains { ex in
+                            abs(ex.time - cue.time) < 0.05 &&
+                            ex.bus == cue.bus &&
+                            ex.primaryValue == cue.primaryValue &&
+                            ex.secondaryValue == cue.secondaryValue
+                        }
+                        guard !alreadyPresent else { continue }
+                        let secId = targetSections.first(where: {
+                            cue.time >= $0.startTime - 0.015 && cue.time < $0.endTime - 0.015
+                        })?.id ?? targetSections.last(where: { cue.time >= $0.startTime - 0.015 })?.id
+                        song.savedArrangements[existingIdx].midiCues.append(MIDICue(
+                            id: UUID(),
+                            time: cue.time,
+                            sectionId: secId,
+                            bus: cue.bus,
+                            messageType: cue.messageType,
+                            primaryValue: cue.primaryValue,
+                            secondaryValue: cue.secondaryValue,
+                            disableLoop: cue.disableLoop,
+                            cueDescription: cue.cueDescription
+                        ))
+                        addedMidi = true
+                    }
+                    if addedMidi {
+                        song.savedArrangements[existingIdx].midiCues.sort { $0.time < $1.time }
+                        if libArr.usesCustomMIDICues {
+                            song.savedArrangements[existingIdx].hasCustomMIDICues = true
+                        }
+                        changed = true
+                    }
+                }
+                if !(libArr.trackMixStates ?? []).isEmpty &&
+                   libArr.sections.count == song.savedArrangements[existingIdx].sections.count {
+                    for sIdx in song.savedArrangements[existingIdx].sections.indices {
+                        let srcSec = libArr.sections[sIdx]
+                        let exSec = song.savedArrangements[existingIdx].sections[sIdx]
+                        if abs(srcSec.baseAudioStartTime - exSec.baseAudioStartTime) < 0.1 &&
+                           srcSec.name.caseInsensitiveCompare(exSec.name) != .orderedSame {
+                            song.savedArrangements[existingIdx].sections[sIdx].name = srcSec.name
+                            song.savedArrangements[existingIdx].sections[sIdx].abbreviation = srcSec.abbreviation
+                            changed = true
+                        }
+                    }
+                }
+            } else {
+                song.savedArrangements.append(libArr)
+                changed = true
+            }
+        }
+
+        if changed {
+            currentSetlist.songs[idx].savedArrangements = song.savedArrangements
+            if idx == currentSongIndex {
+                currentSong.savedArrangements = song.savedArrangements
+            }
+            objectWillChange.send()
+        }
+    }
+
+    @MainActor
+    private func resolveLibrarySongPackageURL(
+        for song: Song,
+        cloudSongsDirOverride: URL?,
+        localSongsDirOverride: URL?
+    ) -> URL? {
+        let fm = FileManager.default
+        let rawTitle = song.title.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if cloudSongsDirOverride == nil && localSongsDirOverride == nil, !rawTitle.isEmpty {
+            let librarySongs = LibraryBrowserManager.shared.songs
+            if let cloudMatch = librarySongs.first(where: { $0.source == .cloud && $0.title.caseInsensitiveCompare(rawTitle) == .orderedSame && $0.isDownloaded }) {
+                return cloudMatch.url
+            }
+            if let localMatch = librarySongs.first(where: { $0.source == .local && $0.title.caseInsensitiveCompare(rawTitle) == .orderedSame && $0.isDownloaded }) {
+                return localMatch.url
+            }
+        }
+
+        guard !rawTitle.isEmpty else { return nil }
+        let fileName = LibraryBrowserManager.sanitizedPackageFilename(rawTitle, ext: "pbsong")
+        if let cloudDir = cloudSongsDirOverride ?? LibraryBrowserManager.shared.cloudSongsDirectory {
+            let candidate = cloudDir.appendingPathComponent(fileName)
+            if fm.fileExists(atPath: candidate.appendingPathComponent("song.json").path) {
+                return candidate
+            }
+        }
+        let localDir = localSongsDirOverride ?? LibraryBrowserManager.shared.songsDirectory
+        let localCandidate = localDir.appendingPathComponent(fileName)
+        if fm.fileExists(atPath: localCandidate.appendingPathComponent("song.json").path) {
+            return localCandidate
+        }
+        return nil
+    }
+
+    private func midiCuesDifferFromProjectedDefault(for song: Song, targetSections: [SongSection]) -> Bool {
+        let sourceSections = !song.defaultSections.isEmpty ? song.defaultSections : song.sections
+        let sourceMidi = !song.defaultMidiCues.isEmpty ? song.defaultMidiCues : song.midiCues
+        let projected = projectCuesOntoSections(
+            sourceSections: sourceSections,
+            sourceMidi: sourceMidi,
+            sourceDirectional: [],
+            sourceAutomation: [],
+            targetSections: targetSections,
+            bpm: song.originalBPM > 0 ? song.originalBPM : song.bpm,
+            timeSignatureNumerator: song.timeSignatureNumerator,
+            timeSignatureDenominator: song.timeSignatureDenominator
+        ).0
+        let currentSorted = song.midiCues.sorted { $0.time < $1.time }
+        guard currentSorted.count == projected.count else { return true }
+        return zip(currentSorted, projected).contains { a, b in
+            abs(a.time - b.time) >= 0.05 ||
+            a.bus != b.bus ||
+            a.messageType != b.messageType ||
+            a.primaryValue != b.primaryValue ||
+            a.secondaryValue != b.secondaryValue
         }
     }
     
@@ -1658,9 +2168,9 @@ extension MultitrackAudioEngine {
         let bpm = currentSong.bpm
         let timeSigNum = currentSong.timeSignatureNumerator
         let timeSigDen = currentSong.timeSignatureDenominator
-        let activeBeatGrid = currentSong.beatGrid
         let masterDuration = tracks.map { $0.duration }.max() ?? currentSongDuration
         let totalDuration = max(masterDuration, Double(guideBuffer.frameLength) / guideBuffer.format.sampleRate)
+        let activeBeatGrid = currentSong.effectiveBeatGrid(totalDuration: totalDuration)
         
         isAutoLabelingSections = true
         autoLabelProgress = 0.0

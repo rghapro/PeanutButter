@@ -54,9 +54,17 @@ public struct SetlistMenuPopoverView: View {
     @State private var isReferenceBouncePresented: Bool = false
     @State private var showSaveNotesAlert: Bool = false
     @State private var saveNotesText: String = ""
+    private struct CloudUpdateAlertPayload {
+        let item: SetlistLibraryItem
+        let changeDescription: String?
+    }
+
     @State private var pendingSaveTarget: PendingSaveTarget? = nil
-    @State private var pendingCloudUpdateItem: SetlistLibraryItem? = nil
+    @State private var pendingCloudUpdateAlert: CloudUpdateAlertPayload? = nil
     @State private var showCloudUpdateConfirmAlert: Bool = false
+    @State private var isFetchingCloudUpdateAlert: Bool = false
+    @State private var isPreparingPracticeExport: Bool = false
+    @State private var practiceExportStatus: PracticePrepareStatus? = nil
     
     public init(engine: MultitrackAudioEngine, onDismiss: @escaping () -> Void) {
         self.engine = engine
@@ -93,6 +101,64 @@ public struct SetlistMenuPopoverView: View {
         }
         .frame(width: 325, height: 460)
         .background(Color(red: 0.12, green: 0.13, blue: 0.14))
+        .overlay {
+            if isPreparingPracticeExport {
+                ZStack {
+                    Color.black.opacity(0.60)
+                    VStack(spacing: 10) {
+                        ProgressView(
+                            value: Double(practiceExportStatus?.completedSongs ?? 0),
+                            total: Double(max(1, practiceExportStatus?.totalSongs ?? 1))
+                        )
+                        .progressViewStyle(.linear)
+                        .tint(Color(red: 0.30, green: 0.88, blue: 0.98))
+                        Text("Preparing Practice Bundle...")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundColor(.white)
+                        if let songTitle = practiceExportStatus?.currentSongTitle, !songTitle.isEmpty {
+                            Text(songTitle)
+                                .font(.system(size: 11.5))
+                                .foregroundColor(Color(white: 0.72))
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(18)
+                    .frame(width: 260)
+                    .background(Color(red: 0.16, green: 0.17, blue: 0.19))
+                    .cornerRadius(10)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10)
+                            .stroke(Color.white.opacity(0.12), lineWidth: 1)
+                    )
+                }
+            }
+        }
+        .background(
+            Color.clear
+                .alert("Cloud Update Available", isPresented: $showCloudUpdateConfirmAlert, presenting: pendingCloudUpdateAlert) { payload in
+                    Button("Cancel", role: .cancel) {
+                        pendingCloudUpdateAlert = nil
+                    }
+                    Button("Download Update") {
+                        let item = payload.item
+                        let isUpdatingActive = (engine.currentSessionURL?.standardizedFileURL == item.url.standardizedFileURL) && !engine.currentSetlist.songs.isEmpty
+                        pendingCloudUpdateAlert = nil
+                        engine.clearCloudUpdateIndicator(
+                            for: item.url,
+                            revisionId: item.lastSavedRevisionId,
+                            modifiedDate: item.modifiedDate
+                        )
+                        try? FileManager.default.startDownloadingUbiquitousItem(at: item.url)
+                        loadSetlistAsync(from: item.url, refreshLibraryAfter: true, errorPrefix: "Update error", inPlace: isUpdatingActive)
+                    }
+                } message: { payload in
+                    if let desc = payload.changeDescription?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty {
+                        Text("Changes:\n\(desc)\n\nWould you like to download and load this update?")
+                    } else {
+                        Text("A newer version of \"\(payload.item.name)\" is available in the cloud. Would you like to download and load this update?")
+                    }
+                }
+        )
         .onAppear {
             library.refreshSetlists()
         }
@@ -127,22 +193,6 @@ public struct SetlistMenuPopoverView: View {
                     ? "Moves this setlist to Cloud Setlists and removes the local copy. Add an optional note below."
                     : "Add an optional note describing your changes."
             )
-        }
-        .alert("Cloud Update Available", isPresented: $showCloudUpdateConfirmAlert, presenting: pendingCloudUpdateItem) { item in
-            Button("Cancel", role: .cancel) {
-                pendingCloudUpdateItem = nil
-            }
-            Button("Download Update") {
-                pendingCloudUpdateItem = nil
-                try? FileManager.default.startDownloadingUbiquitousItem(at: item.url)
-                loadSetlistAsync(from: item.url, refreshLibraryAfter: true, errorPrefix: "Update error")
-            }
-        } message: { item in
-            if let desc = item.changeDescription?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty {
-                Text("Changes:\n\(desc)\n\nWould you like to download and load this update?")
-            } else {
-                Text("A newer version of \"\(item.name)\" is available in the cloud. Would you like to download and load this update?")
-            }
         }
     }
     
@@ -341,8 +391,7 @@ public struct SetlistMenuPopoverView: View {
                     VStack(spacing: 0) {
                         if let cloudUpdateItem = currentSetlistCloudUpdateItem {
                             Button(action: {
-                                pendingCloudUpdateItem = cloudUpdateItem
-                                showCloudUpdateConfirmAlert = true
+                                presentCloudUpdateDialog(for: cloudUpdateItem)
                             }) {
                                 HStack {
                                     Text("Update Available")
@@ -436,6 +485,12 @@ public struct SetlistMenuPopoverView: View {
                             withAnimation(.easeInOut(duration: 0.18)) {
                                 currentScreen = .exportReference
                             }
+                        }
+
+                        rowDivider
+
+                        menuRow(title: "Export Practice Bundle (.jellypractice)...", showChevron: false) {
+                            startPracticeBundleExport()
                         }
                     }
                     .background(Color(red: 0.16, green: 0.17, blue: 0.18))
@@ -1548,8 +1603,7 @@ public struct SetlistMenuPopoverView: View {
 
                     Button(action: {
                         if setlistHasCloudUpdate(item) {
-                            pendingCloudUpdateItem = item
-                            showCloudUpdateConfirmAlert = true
+                            presentCloudUpdateDialog(for: item)
                         } else {
                             loadSetlistAsync(from: item.url, errorPrefix: "Open error")
                         }
@@ -1626,8 +1680,7 @@ public struct SetlistMenuPopoverView: View {
                                     .foregroundColor(.white)
                                 Spacer()
                                 Button(action: {
-                                    pendingCloudUpdateItem = item
-                                    showCloudUpdateConfirmAlert = true
+                                    presentCloudUpdateDialog(for: item)
                                 }) {
                                     Text(engine.currentSessionURL == item.url ? "Reload Update" : "Download & Load")
                                         .font(.system(size: 11, weight: .bold))
@@ -1985,10 +2038,79 @@ public struct SetlistMenuPopoverView: View {
         }
     }
     
-    private func loadSetlistAsync(from url: URL, refreshLibraryAfter: Bool = false, errorPrefix: String = "Open error") {
+    private func presentCloudUpdateDialog(for item: SetlistLibraryItem) {
+        guard !isFetchingCloudUpdateAlert else { return }
+        isFetchingCloudUpdateAlert = true
+        Task { @MainActor in
+            defer { isFetchingCloudUpdateAlert = false }
+            let fetched = (item.source == .cloud)
+                ? await LibraryBrowserManager.fetchLatestChangeDescription(for: item.url)
+                : nil
+            let cached = item.changeDescription?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let finalDesc = (fetched?.isEmpty == false ? fetched : nil)
+                ?? (cached?.isEmpty == false ? cached : nil)
+            pendingCloudUpdateAlert = CloudUpdateAlertPayload(item: item, changeDescription: finalDesc)
+            showCloudUpdateConfirmAlert = true
+        }
+    }
+
+    private func startPracticeBundleExport() {
+        guard !isPreparingPracticeExport else { return }
+        guard !engine.currentSetlist.songs.isEmpty else {
+            statusMessage = "Add at least one song before exporting a Practice Bundle."
+            return
+        }
+        statusMessage = nil
+        isPreparingPracticeExport = true
+        practiceExportStatus = PracticePrepareStatus(
+            status: "preparing",
+            completedSongs: 0,
+            totalSongs: engine.currentSetlist.songs.count,
+            currentSongTitle: engine.currentSetlist.songs.first?.title
+        )
+
+        Task { @MainActor in
+            do {
+                let manifest = try await PracticeAudioBouncer.shared.prepareSetlist(engine: engine) { st in
+                    Task { @MainActor in
+                        practiceExportStatus = st
+                    }
+                }
+                let setlistSnapshot = engine.currentSetlist
+                let stemMap = PracticeAudioBouncer.shared.stemURLsBySong()
+                isPreparingPracticeExport = false
+                practiceExportStatus = nil
+
+                let panel = NSSavePanel()
+                let baseName = setlistSnapshot.name.isEmpty ? "Practice Setlist" : setlistSnapshot.name
+                panel.nameFieldStringValue = LibraryBrowserManager.sanitizedPackageFilename(baseName, ext: "jellypractice")
+                panel.allowedContentTypes = [UTType(filenameExtension: "jellypractice") ?? .zip]
+                panel.message = "Export Practice Bundle for Jelly"
+
+                let response = panel.runModal()
+                guard response == .OK, let destURL = panel.url else { return }
+
+                try await Task.detached(priority: .userInitiated) {
+                    try PracticeAudioBouncer.writePracticeBundle(
+                        setlist: setlistSnapshot,
+                        manifest: manifest,
+                        stemURLsBySong: stemMap,
+                        to: destURL
+                    )
+                }.value
+                onDismiss()
+            } catch {
+                isPreparingPracticeExport = false
+                practiceExportStatus = nil
+                statusMessage = "Practice export failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func loadSetlistAsync(from url: URL, refreshLibraryAfter: Bool = false, errorPrefix: String = "Open error", inPlace: Bool = false) {
         guard !isLoadingSetlist else { return }
         isLoadingSetlist = true
-        engine.openSessionInBackground(from: url, refreshLibraryAfter: refreshLibraryAfter)
+        engine.openSessionInBackground(from: url, refreshLibraryAfter: refreshLibraryAfter, inPlace: inPlace)
         isLoadingSetlist = false
         onDismiss()
     }

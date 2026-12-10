@@ -1319,7 +1319,10 @@ extension MultitrackAudioEngine {
     /// Pre-renders generated Click and Guide buffers in the background for a non-active setlist song
     /// (such as `nextSong` queued for an overlap/crossfade/auto-link transition).
     public func preGenerateClickAndGuide(forSongId songId: UUID, force: Bool = false, completion: (() -> Void)? = nil) {
-        guard let songIdx = currentSetlist.songs.firstIndex(where: { $0.id == songId }) else { return }
+        guard let songIdx = currentSetlist.songs.firstIndex(where: { $0.id == songId }) else {
+            completion?()
+            return
+        }
         let song = currentSetlist.songs[songIdx]
         guard !song.excludesClickAndGuide else {
             completion?()
@@ -1973,7 +1976,81 @@ extension MultitrackAudioEngine {
         }
     }
 
-    public func saveCurrentSongPackage(to url: URL, asDirectoryPackage: Bool = true) throws {
+    private func sanitizedTracksForLibraryMaster(_ rawTracks: [StemTrack]) -> [StemTrack] {
+        rawTracks.map { trk in
+            let copy = StemTrack(
+                id: trk.id,
+                name: trk.name,
+                role: trk.role,
+                fileURL: trk.fileURL,
+                sourceFileURL: trk.sourceFileURL,
+                volume: 0.80,
+                pan: 0.0,
+                isMuted: false,
+                isSoloed: false,
+                isSoloSafe: false,
+                routing: trk.routing,
+                assignedBusName: trk.assignedBusName,
+                includeInWaveform: trk.includeInWaveform
+            )
+            copy.duration = trk.duration
+            copy.waveformPeaks = trk.waveformPeaks
+            return copy
+        }
+    }
+
+    private func sanitizedSongForLibraryMaster(_ song: Song) -> Song {
+        var exportSong = song
+        if song.activeArrangementId == nil {
+            exportSong.defaultMidiCues = song.midiCues
+            exportSong.defaultDirectionalCues = song.directionalCues
+            exportSong.defaultAutomationPoints = song.automationPoints
+            exportSong.defaultSmpteCue = song.smpteCue
+        }
+        exportSong.resetToCleanLibraryDefault(preserveDefaultCues: true)
+        return exportSong
+    }
+
+    private func mergeExistingLibraryArrangements(into exportSong: inout Song, existingPackageURL url: URL) {
+        let jsonURL = url.appendingPathComponent("song.json")
+        guard FileManager.default.fileExists(atPath: jsonURL.path),
+              let data = try? Data(contentsOf: jsonURL),
+              let existingMeta = try? JSONDecoder().decode(SongPackageMetadata.self, from: data),
+              !existingMeta.savedArrangements.isEmpty else {
+            return
+        }
+
+        for diskArr in existingMeta.savedArrangements {
+            let normName = diskArr.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if let idx = exportSong.savedArrangements.firstIndex(where: {
+                $0.id == diskArr.id || (!normName.isEmpty && $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normName)
+            }) {
+                if (exportSong.savedArrangements[idx].trackMixStates ?? []).isEmpty,
+                   let mix = diskArr.trackMixStates, !mix.isEmpty {
+                    exportSong.savedArrangements[idx].trackMixStates = mix
+                }
+                if exportSong.savedArrangements[idx].automationPoints.isEmpty,
+                   !diskArr.automationPoints.isEmpty {
+                    exportSong.savedArrangements[idx].automationPoints = diskArr.automationPoints
+                }
+                if exportSong.savedArrangements[idx].clickGuideState == nil {
+                    exportSong.savedArrangements[idx].clickGuideState = diskArr.clickGuideState
+                }
+                if exportSong.savedArrangements[idx].padTransitionState == nil {
+                    exportSong.savedArrangements[idx].padTransitionState = diskArr.padTransitionState
+                }
+            } else {
+                exportSong.savedArrangements.append(diskArr)
+            }
+        }
+    }
+
+    public func saveCurrentSongPackage(
+        to url: URL,
+        asDirectoryPackage: Bool = true,
+        sanitizeForLibraryMaster: Bool = false,
+        preserveExistingLibraryArrangements: Bool = true
+    ) throws {
         var buffers: [UUID: AVAudioPCMBuffer] = [:]
         for track in tracks {
             if Self.isClickTrack(track), let upClick = uploadedClickBuffers[currentSong.id], upClick.frameLength > 100 {
@@ -1984,10 +2061,16 @@ extension MultitrackAudioEngine {
                 buffers[track.id] = buf
             }
         }
-        let saveTracks = tracksForSavingSong(currentSong, rawTracks: tracks)
-        let transposedBuffers = cachedTransformedBuffers(for: currentSong)
+        var exportSong = sanitizeForLibraryMaster ? sanitizedSongForLibraryMaster(currentSong) : currentSong
+        if sanitizeForLibraryMaster && preserveExistingLibraryArrangements {
+            mergeExistingLibraryArrangements(into: &exportSong, existingPackageURL: url)
+        }
+        let saveTracks = sanitizeForLibraryMaster
+            ? sanitizedTracksForLibraryMaster(tracks)
+            : tracksForSavingSong(exportSong, rawTracks: tracks)
+        let transposedBuffers = sanitizeForLibraryMaster ? nil : cachedTransformedBuffers(for: currentSong)
         try PlaybackFileManager.shared.exportSongPackage(
-            song: currentSong,
+            song: exportSong,
             tracks: saveTracks,
             buffers: buffers,
             transposedBuffers: transposedBuffers,
@@ -1996,10 +2079,21 @@ extension MultitrackAudioEngine {
         )
     }
     
-    public func exportSongPackage(forSongIndex index: Int?, to url: URL, asDirectoryPackage: Bool = true) throws {
+    public func exportSongPackage(
+        forSongIndex index: Int?,
+        to url: URL,
+        asDirectoryPackage: Bool = true,
+        sanitizeForLibraryMaster: Bool = false,
+        preserveExistingLibraryArrangements: Bool = true
+    ) throws {
         let s = (index != nil && index! >= 0 && index! < currentSetlist.songs.count) ? currentSetlist.songs[index!] : currentSong
         if s.id == currentSong.id && !tracks.isEmpty {
-            try saveCurrentSongPackage(to: url, asDirectoryPackage: asDirectoryPackage)
+            try saveCurrentSongPackage(
+                to: url,
+                asDirectoryPackage: asDirectoryPackage,
+                sanitizeForLibraryMaster: sanitizeForLibraryMaster,
+                preserveExistingLibraryArrangements: preserveExistingLibraryArrangements
+            )
             return
         }
         let cached = songBuffersCache[s.id] ?? []
@@ -2014,10 +2108,15 @@ extension MultitrackAudioEngine {
                 buffersDict[item.track.id] = item.buffer
             }
         }
-        let transposedBuffers = cachedTransformedBuffers(for: s)
+        var exportSong = sanitizeForLibraryMaster ? sanitizedSongForLibraryMaster(s) : s
+        if sanitizeForLibraryMaster && preserveExistingLibraryArrangements {
+            mergeExistingLibraryArrangements(into: &exportSong, existingPackageURL: url)
+        }
+        let saveTracks = sanitizeForLibraryMaster ? sanitizedTracksForLibraryMaster(songTracks) : songTracks
+        let transposedBuffers = sanitizeForLibraryMaster ? nil : cachedTransformedBuffers(for: s)
         try PlaybackFileManager.shared.exportSongPackage(
-            song: s,
-            tracks: songTracks,
+            song: exportSong,
+            tracks: saveTracks,
             buffers: buffersDict,
             transposedBuffers: transposedBuffers,
             to: url,
@@ -2051,6 +2150,51 @@ extension MultitrackAudioEngine {
             s.chart = ov.chart
             s.chartPdfData = ov.chartPdfData
             s.skipInJellyCharts = ov.skipInJellyCharts
+            s.midiCues = ov.midiCues
+            s.directionalCues = ov.directionalCues
+            s.automationPoints = ov.automationPoints
+            s.smpteCue = ov.smpteCue
+            s.clickSource = ov.clickSource
+            s.guideSource = ov.guideSource
+            s.clickSound = ov.clickSound
+            s.guideVoice = ov.guideVoice
+            s.guideFallbackVoice = ov.guideFallbackVoice
+            s.clickAccentEnabled = ov.clickAccentEnabled
+            s.clickQuarterEnabled = ov.clickQuarterEnabled
+            s.clickEighthEnabled = ov.clickEighthEnabled
+            s.clickSixteenthEnabled = ov.clickSixteenthEnabled
+            s.clickAccentVolume = ov.clickAccentVolume
+            s.clickQuarterVolume = ov.clickQuarterVolume
+            s.clickEighthVolume = ov.clickEighthVolume
+            s.clickSixteenthVolume = ov.clickSixteenthVolume
+            s.guideCountInEnabled = ov.guideCountInEnabled
+            s.speakDirectionalCuesOnUploadedGuide = ov.speakDirectionalCuesOnUploadedGuide
+            s.guideSectionsEnabled = ov.guideSectionsEnabled
+            s.guideSectionsVolume = ov.guideSectionsVolume
+            s.guideDirectionsEnabled = ov.guideDirectionsEnabled
+            s.guideDirectionsVolume = ov.guideDirectionsVolume
+            s.guideFallbackEnabled = ov.guideFallbackEnabled
+            s.guideFallbackVolume = ov.guideFallbackVolume
+            if ov.activeArrangementId == nil {
+                s.transposeSemitones = ov.transposeSemitones
+            }
+        }
+
+        func applyImportedArrangementMix(for targetSong: Song) {
+            let isActive = (targetSong.id == self.currentSong.id)
+            if let arrId = targetSong.activeArrangementId,
+               let arr = targetSong.savedArrangements.first(where: { $0.id == arrId }),
+               let mixStates = arr.trackMixStates {
+                self.applyTrackMixStates(mixStates, to: targetSong, isActiveSong: isActive, resetToDefaultIfNil: false)
+            } else {
+                self.applyTrackMixStates(nil, to: targetSong, isActiveSong: isActive, resetToDefaultIfNil: true)
+            }
+            if isActive {
+                self.updateMatrix()
+                self.syncMixState()
+                self.rebuildCachedActiveAutomation()
+                self.captureBaseMixSnapshot()
+            }
         }
 
         let needsKeyOrTempoOverride: Bool = {
@@ -2072,6 +2216,9 @@ extension MultitrackAudioEngine {
             applyOverrides(to: &song)
             addSongToSetlist(song: song, loadedTracks: sharedTracks, at: insertIndex)
             let newIndex = currentSongIndex
+            if newIndex >= 0 && newIndex < currentSetlist.songs.count {
+                applyImportedArrangementMix(for: currentSetlist.songs[newIndex])
+            }
             if let ov = targetOverride, needsKeyOrTempoOverride, newIndex >= 0 {
                 setKeyAndTempo(
                     semitones: ov.transposeSemitones,
@@ -2089,6 +2236,9 @@ extension MultitrackAudioEngine {
         addSongToSetlist(song: song, loadedTracks: fast.stubTracks, at: insertIndex)
         let newIndex = currentSongIndex
         let targetSongId = (newIndex >= 0 && newIndex < currentSetlist.songs.count) ? currentSetlist.songs[newIndex].id : song.id
+        if newIndex >= 0 && newIndex < currentSetlist.songs.count {
+            applyImportedArrangementMix(for: currentSetlist.songs[newIndex])
+        }
 
         let isCloudOrigin = LibraryBrowserManager.isURLInCloudLibrary(url)
             || !LibraryBrowserManager.checkIsDownloaded(at: url)
@@ -2176,6 +2326,21 @@ extension MultitrackAudioEngine {
                     decodedTransposed: finalDecodedTransposed,
                     canonicalFormat: canonicalFormat
                 )
+                if let idx = self.currentSetlist.songs.firstIndex(where: { $0.id == targetSongId }) {
+                    let hydratedSong = self.currentSetlist.songs[idx]
+                    let isActive = (hydratedSong.id == self.currentSong.id)
+                    if let arrId = hydratedSong.activeArrangementId,
+                       let arr = hydratedSong.savedArrangements.first(where: { $0.id == arrId }),
+                       let mixStates = arr.trackMixStates {
+                        self.applyTrackMixStates(mixStates, to: hydratedSong, isActiveSong: isActive, resetToDefaultIfNil: false)
+                    } else if ovSnapshot != nil {
+                        self.applyTrackMixStates(nil, to: hydratedSong, isActiveSong: isActive, resetToDefaultIfNil: true)
+                    }
+                    if isActive {
+                        self.updateMatrix()
+                        self.syncMixState()
+                    }
+                }
                 if let ov = ovSnapshot, needsKeyOrTempoOverride,
                    let idx = self.currentSetlist.songs.firstIndex(where: { $0.id == targetSongId }) {
                     self.setKeyAndTempo(
@@ -2537,35 +2702,43 @@ extension MultitrackAudioEngine {
 
     /// Loads session metadata off the Main Thread so cloud downloads/unzips never freeze the UI,
     /// then applies the hydrated metadata and kicks off background audio hydration on `@MainActor`.
-    public func loadSessionAsync(from url: URL, recordAsLastSession: Bool = true) async throws {
+    /// When `inPlace` is `true` and the current setlist is non-empty, keeps existing song cards visible
+    /// while loading and reuses already-hydrated audio buffers for unchanged songs.
+    public func loadSessionAsync(from url: URL, recordAsLastSession: Bool = true, inPlace: Bool = false) async throws {
         let generation = cancelAllSessionBackgroundTasks()
+        let useInPlace = inPlace && !currentSetlist.songs.isEmpty
 
-        stop()
-        clearAllTracks()
-        songBuffersCache.removeAll()
-        memoryEvictedSongIds.removeAll()
-        songTrackMetadataBackup.removeAll()
-        songWaveformCache.removeAll()
-        previewWaveformSongIds.removeAll()
-        songTransposedBuffersCache.removeAll()
-        generatedClickBuffers.removeAll()
-        generatedGuideBuffers.removeAll()
-        generatedGuideLoopStates.removeAll()
-        songAnnouncementCache.removeAll()
-        songAnnouncementWarmingKeys.removeAll()
-        cancelSongAnnouncement(stopClockIfIdle: false)
+        if useInPlace {
+            isUpdatingSetlistInPlace = true
+        } else {
+            stop()
+            clearAllTracks()
+            songBuffersCache.removeAll()
+            memoryEvictedSongIds.removeAll()
+            songTrackMetadataBackup.removeAll()
+            songWaveformCache.removeAll()
+            previewWaveformSongIds.removeAll()
+            songTransposedBuffersCache.removeAll()
+            generatedClickBuffers.removeAll()
+            generatedGuideBuffers.removeAll()
+            generatedGuideLoopStates.removeAll()
+            songAnnouncementCache.removeAll()
+            songAnnouncementWarmingKeys.removeAll()
+            cancelSongAnnouncement(stopClockIfIdle: false)
 
-        currentSetlist = Setlist(name: url.deletingPathExtension().lastPathComponent, songs: [])
-        currentSong = Song(title: "", artist: "", bpm: 120.0, sections: [])
-        currentSongIndex = 0
-        masterWaveformPeaks = []
-        soloWaveformPeaks = nil
-        aggregateWaveform = []
+            currentSetlist = Setlist(name: url.deletingPathExtension().lastPathComponent, songs: [])
+            currentSong = Song(title: "", artist: "", bpm: 120.0, sections: [])
+            currentSongIndex = 0
+            masterWaveformPeaks = []
+            soloWaveformPeaks = nil
+            aggregateWaveform = []
 
-        isLoadingSessionMetadata = true
+            isLoadingSessionMetadata = true
+        }
         defer {
             if sessionHydrationGeneration == generation {
                 isLoadingSessionMetadata = false
+                isUpdatingSetlistInPlace = false
             }
         }
 
@@ -2584,6 +2757,56 @@ extension MultitrackAudioEngine {
             return
         }
 
+        var preservedSongId: UUID? = nil
+        var preservedSongIndex: Int? = nil
+        var reusableSongBuffers: [UUID: (song: Song, tracks: [(StemTrack, AVAudioPCMBuffer)])]? = nil
+        var reusableWaveforms: [UUID: ([Float], NSImage?)]? = nil
+        var reusableTransposed: [UUID: (semitones: Int, preserveVocalFormants: Bool, bpmHundredths: Int, keyChangeSignature: String, buffers: [UUID: AVAudioPCMBuffer])]? = nil
+
+        if useInPlace {
+            preservedSongId = currentSong.id
+            preservedSongIndex = currentSongIndex
+            var capturedBuffers: [UUID: (song: Song, tracks: [(StemTrack, AVAudioPCMBuffer)])] = [:]
+            for (idx, s) in currentSetlist.songs.enumerated() {
+                if idx == currentSongIndex && !tracks.isEmpty {
+                    let activePairs: [(StemTrack, AVAudioPCMBuffer)] = tracks.compactMap { trk in
+                        guard let buf = pristineMasterBuffers[trk.id] ?? channels[trk.id]?.buffer else { return nil }
+                        return (trk, buf)
+                    }
+                    if !activePairs.isEmpty {
+                        capturedBuffers[s.id] = (s, activePairs)
+                    }
+                } else if let cached = songBuffersCache[s.id], !cached.isEmpty {
+                    capturedBuffers[s.id] = (s, cached)
+                }
+            }
+            reusableSongBuffers = capturedBuffers
+            var wfs: [UUID: ([Float], NSImage?)] = [:]
+            for (songId, wf) in songWaveformCache where !previewWaveformSongIds.contains(songId) && !wf.peaks.isEmpty {
+                wfs[songId] = wf
+            }
+            if !masterWaveformPeaks.isEmpty && !previewWaveformSongIds.contains(currentSong.id) {
+                wfs[currentSong.id] = (masterWaveformPeaks, renderedWaveformImage)
+            }
+            reusableWaveforms = wfs
+            reusableTransposed = songTransposedBuffersCache
+
+            stop()
+            clearAllTracks()
+            songBuffersCache.removeAll()
+            memoryEvictedSongIds.removeAll()
+            songTrackMetadataBackup.removeAll()
+            songWaveformCache.removeAll()
+            previewWaveformSongIds.removeAll()
+            songTransposedBuffersCache.removeAll()
+            generatedClickBuffers.removeAll()
+            generatedGuideBuffers.removeAll()
+            generatedGuideLoopStates.removeAll()
+            songAnnouncementCache.removeAll()
+            songAnnouncementWarmingKeys.removeAll()
+            cancelSongAnnouncement(stopClockIfIdle: false)
+        }
+
         if recordAsLastSession {
             currentSessionURL = url
             currentSessionLoadedModDate = LibraryBrowserManager.packageModificationDate(at: url)
@@ -2594,21 +2817,30 @@ extension MultitrackAudioEngine {
             hydrated: hydrated,
             canonicalFormat: canonicalFormat,
             recordAsLastSession: recordAsLastSession,
-            generation: generation
+            generation: generation,
+            preservedSongId: preservedSongId,
+            preservedSongIndex: preservedSongIndex,
+            reusableSongBuffers: reusableSongBuffers,
+            reusableWaveforms: reusableWaveforms,
+            reusableTransposed: reusableTransposed
         )
     }
 
     /// Launches `loadSessionAsync` owned by the engine so dismissing a popover never interrupts loading.
-    public func openSessionInBackground(from url: URL, recordAsLastSession: Bool = true, refreshLibraryAfter: Bool = false) {
+    public func openSessionInBackground(from url: URL, recordAsLastSession: Bool = true, refreshLibraryAfter: Bool = false, inPlace: Bool = false) {
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                try await self.loadSessionAsync(from: url, recordAsLastSession: recordAsLastSession)
+                try await self.loadSessionAsync(from: url, recordAsLastSession: recordAsLastSession, inPlace: inPlace)
                 if refreshLibraryAfter {
                     LibraryBrowserManager.shared.refreshSetlists()
                 }
             } catch {
                 PeanutButterLog.storage.error("Failed opening session \(url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                self.cloudUpdateDownloadGraceByPath.removeValue(forKey: url.standardizedFileURL.path)
+                if refreshLibraryAfter {
+                    LibraryBrowserManager.shared.refreshSetlists()
+                }
             }
         }
     }
@@ -2617,7 +2849,12 @@ extension MultitrackAudioEngine {
         hydrated: PlaybackFileManager.HydratedSessionMetadata,
         canonicalFormat: AVAudioFormat,
         recordAsLastSession: Bool,
-        generation: Int
+        generation: Int,
+        preservedSongId: UUID? = nil,
+        preservedSongIndex: Int? = nil,
+        reusableSongBuffers: [UUID: (song: Song, tracks: [(StemTrack, AVAudioPCMBuffer)])]? = nil,
+        reusableWaveforms: [UUID: ([Float], NSImage?)]? = nil,
+        reusableTransposed: [UUID: (semitones: Int, preserveVocalFormants: Bool, bpmHundredths: Int, keyChangeSignature: String, buffers: [UUID: AVAudioPCMBuffer])]? = nil
     ) {
         currentSetlist = hydrated.setlist
         if recordAsLastSession || currentSessionLoadedRevisionId == nil {
@@ -2642,14 +2879,61 @@ extension MultitrackAudioEngine {
             previewWaveformSongIds.insert(songId)
         }
 
+        var reusedFullyHydratedSongIds = Set<UUID>()
         for item in hydrated.songsPlaceholderData {
+            if let old = reusableSongBuffers?[item.song.id],
+               hasAllRequiredAudioHydrated(in: old.tracks) {
+                let oldById = Dictionary(uniqueKeysWithValues: old.tracks.map { ($0.0.id, $0) })
+                let allTracksMatched = item.tracks.allSatisfy { oldById[$0.0.id] != nil }
+                if allTracksMatched {
+                    let mergedTracks: [(StemTrack, AVAudioPCMBuffer)] = item.tracks.map { newTrack, _ in
+                        let (oldTrack, oldBuf) = oldById[newTrack.id]!
+                        if newTrack.waveformPeaks.isEmpty && !oldTrack.waveformPeaks.isEmpty {
+                            newTrack.waveformPeaks = oldTrack.waveformPeaks
+                        }
+                        if newTrack.duration <= 0.05 && oldTrack.duration > 0.05 {
+                            newTrack.duration = oldTrack.duration
+                        }
+                        return (newTrack, oldBuf)
+                    }
+                    songBuffersCache[item.song.id] = mergedTracks
+                    recordTrackMetadataBackup(for: item.song.id, tracks: mergedTracks.map { $0.0 })
+                    memoryEvictedSongIds.remove(item.song.id)
+
+                    let sameTransform =
+                        old.song.transposeSemitones == item.song.transposeSemitones &&
+                        abs(old.song.bpm - item.song.bpm) < 0.005 &&
+                        old.song.preserveVocalFormants == item.song.preserveVocalFormants &&
+                        abs(old.song.originalBPM - item.song.originalBPM) < 0.005 &&
+                        old.song.keyChanges == item.song.keyChanges
+                    if sameTransform {
+                        reusedFullyHydratedSongIds.insert(item.song.id)
+                        if let cachedTrans = reusableTransposed?[item.song.id] {
+                            songTransposedBuffersCache[item.song.id] = cachedTrans
+                        }
+                        if let wf = reusableWaveforms?[item.song.id], !wf.0.isEmpty {
+                            songWaveformCache[item.song.id] = wf
+                            previewWaveformSongIds.remove(item.song.id)
+                        }
+                    }
+                    continue
+                }
+            }
             songBuffersCache[item.song.id] = item.tracks
             recordTrackMetadataBackup(for: item.song.id, tracks: item.tracks.map { $0.0 })
             memoryEvictedSongIds.remove(item.song.id)
         }
         
         if !currentSetlist.songs.isEmpty {
-            let targetIdx = max(0, min(currentSetlist.songs.count - 1, hydrated.currentSongIndex))
+            let targetIdx: Int
+            if let preservedId = preservedSongId,
+               let matchIdx = currentSetlist.songs.firstIndex(where: { $0.id == preservedId }) {
+                targetIdx = matchIdx
+            } else if let preservedIdx = preservedSongIndex {
+                targetIdx = max(0, min(currentSetlist.songs.count - 1, preservedIdx))
+            } else {
+                targetIdx = max(0, min(currentSetlist.songs.count - 1, hydrated.currentSongIndex))
+            }
             selectSongInSetlist(at: targetIdx)
         } else {
             currentSong = Song(title: "", artist: "", bpm: 120.0, sections: [])
@@ -2660,12 +2944,20 @@ extension MultitrackAudioEngine {
         
         if recordAsLastSession {
             markSessionSaved()
+            if let curURL = currentSessionURL, LibraryBrowserManager.isURLInCloudLibrary(curURL) {
+                clearCloudUpdateIndicator(
+                    for: curURL,
+                    revisionId: hydrated.lastSavedRevisionId,
+                    modifiedDate: currentSessionLoadedModDate
+                )
+            }
             updateCloudSetlistUpdateFlag(from: LibraryBrowserManager.shared.setlists)
         }
         resetUndoHistoryToCurrentState()
+        syncLibraryArrangementsForCurrentSetlist()
         
         // Stage 2: Hydrate actual PCM audio buffers in the background, prioritizing the active song first
-        let songEntries = hydrated.songEntries
+        let songEntries = hydrated.songEntries.filter { !reusedFullyHydratedSongIds.contains($0.id) }
         guard !songEntries.isEmpty else {
             if let cleanup = hydrated.cleanupFolder {
                 try? FileManager.default.removeItem(at: cleanup)

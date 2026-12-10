@@ -185,10 +185,7 @@ public struct BusChannelStripView: View {
                             .frame(width: capWidth - 6, height: 2)
                     }
                     .position(x: slotWidth / 2, y: currentY)
-                    .onTapGesture(count: 2) {
-                        bus.volume = 0.80 // 0.0 dB unity
-                        onParametersChanged()
-                    }
+                    .allowsHitTesting(false)
                 }
                 .frame(width: slotWidth, height: slotHeight)
                 .position(x: faderGeo.size.width / 2, y: slotHeight / 2)
@@ -205,7 +202,7 @@ public struct BusChannelStripView: View {
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
                             if didCommandResetFader { return }
-                            if !isNormalDragFader && NSEvent.modifierFlags.contains(.command) {
+                            if !isNormalDragFader && NSEvent.isCommandKeyDown {
                                 didCommandResetFader = true
                                 bus.volume = 0.80 // 0.0 dB unity
                                 onParametersChanged()
@@ -227,6 +224,22 @@ public struct BusChannelStripView: View {
                                 didCommandResetFader = false
                                 return
                             }
+                            onParametersChanged()
+                        }
+                )
+                .simultaneousGesture(
+                    TapGesture(count: 1)
+                        .onEnded {
+                            if NSEvent.isCommandKeyDown {
+                                bus.volume = 0.80 // 0.0 dB unity
+                                onParametersChanged()
+                            }
+                        }
+                )
+                .simultaneousGesture(
+                    TapGesture(count: 2)
+                        .onEnded {
+                            bus.volume = 0.80 // 0.0 dB unity
                             onParametersChanged()
                         }
                 )

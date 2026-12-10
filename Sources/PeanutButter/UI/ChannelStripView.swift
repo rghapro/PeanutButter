@@ -1,4 +1,12 @@
 import SwiftUI
+import AppKit
+
+internal extension NSEvent {
+    static var isCommandKeyDown: Bool {
+        NSEvent.modifierFlags.contains(.command) ||
+        (NSApp.currentEvent?.modifierFlags.contains(.command) ?? false)
+    }
+}
 
 /// Lightweight GPU-composited Stereo VU Meter that observes only `StereoMeterModel` inside an
 /// isolated inner view and scales a static bottom-anchored mask instead of re-rasterizing Canvas paths.
@@ -143,11 +151,7 @@ private struct TrackFaderCapView: View {
         }
         .drawingGroup() // Cache fader cap gradient + shadow as a Metal GPU texture
         .position(x: slotWidth / 2, y: currentY)
-        .onTapGesture(count: 2) {
-            if !isMapping {
-                onDoubleTapReset()
-            }
-        }
+        .allowsHitTesting(false)
     }
 }
 
@@ -350,15 +354,6 @@ public struct ChannelStripView: View {
                             }
                         }
                     )
-                    .onTapGesture {
-                        if isMapping {
-                            if isKeyboardMapping {
-                                keyboardManager.selectTarget(faderTarget)
-                            } else {
-                                midiManager.selectTarget(faderTarget)
-                            }
-                        }
-                    }
                     .gesture(
                         DragGesture(minimumDistance: 0)
                             .onChanged { value in
@@ -370,7 +365,7 @@ public struct ChannelStripView: View {
                                     }
                                 } else {
                                     if didCommandResetFader { return }
-                                    if !isNormalDragFader && NSEvent.modifierFlags.contains(.command) {
+                                    if !isNormalDragFader && NSEvent.isCommandKeyDown {
                                         didCommandResetFader = true
                                         track.setLiveVolume(engine.defaultChannelFaderLevel, forceDisplay: true)
                                         engine.updateSingleTrackGain(track)
@@ -391,6 +386,26 @@ public struct ChannelStripView: View {
                                     return
                                 }
                                 if !isMapping {
+                                    onParametersChanged()
+                                }
+                            }
+                    )
+                    .simultaneousGesture(
+                        TapGesture(count: 1)
+                            .onEnded {
+                                if !isMapping && NSEvent.isCommandKeyDown {
+                                    track.setLiveVolume(engine.defaultChannelFaderLevel, forceDisplay: true)
+                                    engine.updateSingleTrackGain(track)
+                                    onParametersChanged()
+                                }
+                            }
+                    )
+                    .simultaneousGesture(
+                        TapGesture(count: 2)
+                            .onEnded {
+                                if !isMapping {
+                                    track.setLiveVolume(engine.defaultChannelFaderLevel, forceDisplay: true)
+                                    engine.updateSingleTrackGain(track)
                                     onParametersChanged()
                                 }
                             }
@@ -799,7 +814,7 @@ public struct PanBalanceControlView: View {
             DragGesture(minimumDistance: 0)
                 .onChanged { value in
                     if didCommandResetPan { return }
-                    if !isNormalDragPan && NSEvent.modifierFlags.contains(.command) {
+                    if !isNormalDragPan && NSEvent.isCommandKeyDown {
                         didCommandResetPan = true
                         pan = 0.0
                         lastClickTime = 0
@@ -832,10 +847,16 @@ public struct PanBalanceControlView: View {
                     onCommit?()
                 }
         )
-        .onTapGesture(count: 2) {
-            pan = 0.0
-            onCommit?()
-        }
+        .simultaneousGesture(
+            TapGesture(count: 1)
+                .onEnded {
+                    if NSEvent.isCommandKeyDown {
+                        pan = 0.0
+                        lastClickTime = 0
+                        onCommit?()
+                    }
+                }
+        )
         .help("Pan / Balance: \(panText) (Double-click or ⌘-click to center)")
     }
 }

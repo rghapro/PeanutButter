@@ -1332,37 +1332,8 @@ extension MultitrackAudioEngine {
             objectWillChange.send()
         }
         
-        // Transition pad to next song during Overlap or Crossfade as the transition is working
-        if isPadActive && !hasTriggeredDualTransitionPad {
-            let mode = currentSong.transitionType
-            if (mode == .overlap || mode == .crossfade),
-               currentSongIndex + 1 < currentSetlist.songs.count {
-                let nextSong = currentSetlist.songs[currentSongIndex + 1]
-                let nextBPM = nextSong.bpm > 20.0 ? nextSong.bpm : 120.0
-                let transitionSec: TimeInterval = {
-                    if mode == .overlap {
-                        return Self.overlapTransitionStartTime(
-                            from: currentSong,
-                            currentDuration: currentSongDuration,
-                            to: nextSong
-                        )
-                    } else {
-                        let beatsPerBar = Double(max(1, nextSong.timeSignatureNumerator))
-                        let secPerBar = (60.0 / nextBPM) * (4.0 / Double(max(1, nextSong.timeSignatureDenominator))) * beatsPerBar
-                        let twoBarsSec = max(0.5, secPerBar * 2.0)
-                        let fadeSec = min(currentSongDuration, twoBarsSec)
-                        return max(0.0, currentSongDuration - fadeSec)
-                    }
-                }()
-                if isPadLinked && currentSec >= transitionSec - 0.05 {
-                    hasTriggeredDualTransitionPad = true
-                    let candidateKey = !nextSong.currentTransposedKey.isEmpty && nextSong.currentTransposedKey != "—" ? nextSong.currentTransposedKey : nextSong.musicalKey
-                    let normalized = AudioSampleBank.normalizeKeyForPad(candidateKey)
-                    currentPadKey = normalized
-                    padPlayer.transitionToKey(normalized, packId: nextSong.padPresetId ?? PadLibraryManager.shared.activePackId)
-                }
-            }
-        }
+        // Start or transition pad for next song during Overlap or Crossfade right when its count-in begins
+        triggerDualTransitionPadIfNeeded(currentSec: currentSec)
         
         // If `RealTimeMixEngineState` promoted Song B inside the CoreAudio render callback,
         // audio is ALREADY playing Song B with 0.000ms latency — update the UI state immediately without stopping!
@@ -1904,6 +1875,58 @@ extension MultitrackAudioEngine {
         isPadActive = false
         updatePlaybackActivityAssertion()
     }
+
+    internal func triggerDualTransitionPadIfNeeded(currentSec: TimeInterval) {
+        guard !hasTriggeredDualTransitionPad && !isLoopActive else { return }
+        let mode = currentSong.transitionType
+        guard (mode == .overlap || mode == .crossfade),
+              currentSongIndex + 1 < currentSetlist.songs.count else {
+            return
+        }
+        let nextSong = currentSetlist.songs[currentSongIndex + 1]
+        guard isPadActive || nextSong.startPadWithSong else { return }
+
+        let nextBPM = nextSong.bpm > 20.0 ? nextSong.bpm : 120.0
+        let transitionSec: TimeInterval = {
+            if mode == .overlap {
+                return Self.overlapTransitionStartTime(
+                    from: currentSong,
+                    currentDuration: currentSongDuration,
+                    to: nextSong
+                )
+            } else {
+                let beatsPerBar = Double(max(1, nextSong.timeSignatureNumerator))
+                let secPerBar = (60.0 / nextBPM) * (4.0 / Double(max(1, nextSong.timeSignatureDenominator))) * beatsPerBar
+                let twoBarsSec = max(0.5, secPerBar * 2.0)
+                let fadeSec = min(currentSongDuration, twoBarsSec)
+                return max(0.0, currentSongDuration - fadeSec)
+            }
+        }()
+        guard currentSec >= transitionSec - 0.05 else { return }
+
+        let candidateKey = !nextSong.currentTransposedKey.isEmpty && nextSong.currentTransposedKey != "—" ? nextSong.currentTransposedKey : nextSong.musicalKey
+        let normalized = AudioSampleBank.normalizeKeyForPad(candidateKey)
+        let targetPackId = nextSong.padPresetId ?? manualPadPackId ?? PadLibraryManager.shared.activePackId
+
+        if isPadActive {
+            if isPadLinked {
+                hasTriggeredDualTransitionPad = true
+                currentPadKey = normalized
+                padPlayer.transitionToKey(normalized, packId: targetPackId)
+            }
+        } else if nextSong.startPadWithSong {
+            let openingAllowsPad = !nextSong.padIntroOutroOnly || (nextSong.sections.first?.isIntroOrOutro ?? true)
+            if openingAllowsPad {
+                hasTriggeredDualTransitionPad = true
+                let targetKey = isPadLinked ? normalized : currentPadKey
+                currentPadKey = targetKey
+                padPlayer.start(key: targetKey, packId: targetPackId)
+                isPadActive = true
+                startMeteringTimer()
+                updatePlaybackActivityAssertion()
+            }
+        }
+    }
     
     func handleSectionTransitionForPad(activeSec: SongSection) {
         guard isPadLinked, currentSong.padIntroOutroOnly else { return }
@@ -2094,9 +2117,10 @@ extension MultitrackAudioEngine {
             if isPadActive {
                 let candidateKey = !currentSong.currentTransposedKey.isEmpty && currentSong.currentTransposedKey != "—" ? currentSong.currentTransposedKey : currentSong.musicalKey
                 let normalized = AudioSampleBank.normalizeKeyForPad(candidateKey)
-                if currentPadKey != normalized || padPlayer.activePackId != currentSong.padPresetId {
+                let expectedPackId = currentSong.padPresetId ?? manualPadPackId ?? PadLibraryManager.shared.activePackId
+                if currentPadKey != normalized || padPlayer.activePackId != expectedPackId {
                     currentPadKey = normalized
-                    padPlayer.transitionToKey(normalized, packId: currentSong.padPresetId)
+                    padPlayer.transitionToKey(normalized, packId: expectedPackId)
                 }
             } else if currentSong.startPadWithSong {
                 startPadPlayer()

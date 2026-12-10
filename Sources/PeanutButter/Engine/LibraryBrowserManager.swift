@@ -131,6 +131,7 @@ public final class LibraryBrowserManager: ObservableObject {
     private var isPlaybackActive: Bool = false
     private var needsDeferredSetlistRefresh: Bool = false
     private var isSetlistScanInFlight: Bool = false
+    private var isSongScanInFlight: Bool = false
     private var activeCloudSetlistURL: URL? = nil
     private var activeCloudSetlistPresenter: CloudSetlistFilePresenter? = nil
     private var activeSetlistFastCheckWorkItem: DispatchWorkItem? = nil
@@ -624,9 +625,32 @@ public final class LibraryBrowserManager: ObservableObject {
 
     // MARK: - Refresh Local + Cloud Libraries
 
+    public static func hasMeaningfulSongChanges(old: [SongLibraryItem], new: [SongLibraryItem]) -> Bool {
+        guard old.count == new.count else { return true }
+        for (a, b) in zip(old, new) {
+            if a.id != b.id ||
+                a.title != b.title ||
+                a.artist != b.artist ||
+                abs(a.bpm - b.bpm) > 0.001 ||
+                a.musicalKey != b.musicalKey ||
+                abs(a.duration - b.duration) > 0.05 ||
+                (a.artwork != nil) != (b.artwork != nil) ||
+                abs(a.modifiedDate.timeIntervalSince(b.modifiedDate)) > 0.5 ||
+                a.source != b.source ||
+                a.isDownloaded != b.isDownloaded {
+                return true
+            }
+        }
+        return false
+    }
+
     public func refreshSongs() {
+        guard !isSongScanInFlight else { return }
+        isSongScanInFlight = true
         ensureDefaultDirectoriesExist()
-        isScanningSongs = true
+        if songs.isEmpty {
+            isScanningSongs = true
+        }
         let localDir = songsDirectory
         let cloudDir = cloudSongsDirectory
 
@@ -642,8 +666,13 @@ public final class LibraryBrowserManager: ObservableObject {
             }
             let finalItems = combined
             await MainActor.run {
-                self.songs = finalItems
-                self.isScanningSongs = false
+                if Self.hasMeaningfulSongChanges(old: self.songs, new: finalItems) {
+                    self.songs = finalItems
+                }
+                self.isSongScanInFlight = false
+                if self.isScanningSongs {
+                    self.isScanningSongs = false
+                }
             }
         }
     }
@@ -733,6 +762,47 @@ public final class LibraryBrowserManager: ObservableObject {
         if didModify {
             setlists = updated
         }
+    }
+
+    /// Synchronously clears cloud-update flags and updates revision metadata for a setlist that was just
+    /// downloaded/loaded from iCloud so the UI cyan dot clears immediately without waiting for a library rescan.
+    @MainActor
+    public func markSetlistSyncedFromCloud(url: URL, revisionId: UUID?, modifiedDate: Date?) {
+        Self.invalidateSetlistPackageCache(for: url)
+        let targetStdPath = url.standardizedFileURL.path
+        var didModify = false
+        var updated = setlists
+        for idx in updated.indices {
+            let item = updated[idx]
+            if item.url.standardizedFileURL.path == targetStdPath {
+                updated[idx] = SetlistLibraryItem(
+                    id: item.id,
+                    url: item.url,
+                    name: item.name,
+                    songCount: item.songCount,
+                    formattedDate: item.formattedDate,
+                    formattedDuration: item.formattedDuration,
+                    artworks: item.artworks,
+                    modifiedDate: max(item.modifiedDate, modifiedDate ?? item.modifiedDate),
+                    source: item.source,
+                    isDownloaded: true,
+                    hasCloudUpdate: false,
+                    changeDescription: item.changeDescription,
+                    hasUnresolvedServerUpdate: false,
+                    lastSavedRevisionId: revisionId ?? item.lastSavedRevisionId,
+                    lastSavedByDeviceId: item.lastSavedByDeviceId
+                )
+                didModify = true
+            }
+        }
+        if didModify {
+            setlists = updated
+        }
+    }
+
+    @MainActor
+    internal func setSetlistsForTesting(_ items: [SetlistLibraryItem]) {
+        setlists = items
     }
 
     /// Generates a unique setlist display name ending in `(Local)` / `(Local N)` that does not collide in `directory`.
@@ -1044,8 +1114,8 @@ public final class LibraryBrowserManager: ObservableObject {
 
     /// Reads a small cloud file (such as `session.json`) using `NSFileCoordinator` so macOS FileProvider
     /// prioritizes the download immediately, bounded by `timeout` so offline devices never hang.
-    public nonisolated static func coordinateReadSmallCloudFile(at fileURL: URL, timeout: TimeInterval = 15.0) -> Data? {
-        if checkIsDownloaded(at: fileURL) {
+    public nonisolated static func coordinateReadSmallCloudFile(at fileURL: URL, timeout: TimeInterval = 15.0, forceLatest: Bool = false) -> Data? {
+        if !forceLatest && checkIsDownloaded(at: fileURL) && !checkHasCloudUpdate(at: fileURL) {
             return try? Data(contentsOf: fileURL)
         }
         triggerCloudDownload(at: fileURL)
@@ -1065,12 +1135,12 @@ public final class LibraryBrowserManager: ObservableObject {
         }
         if sem.wait(timeout: .now() + max(1.0, timeout)) == .timedOut {
             coordinator.cancel()
-            return nil
+            return try? Data(contentsOf: fileURL)
         }
         lock.lock()
         let out = resultData
         lock.unlock()
-        return out
+        return out ?? (try? Data(contentsOf: fileURL))
     }
 
     public nonisolated static func checkIsDownloaded(at packageURL: URL) -> Bool {
@@ -1262,7 +1332,7 @@ public final class LibraryBrowserManager: ObservableObject {
         let rawTitle = song.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Untitled Song" : song.title
         let fileName = Self.sanitizedPackageFilename(rawTitle, ext: "pbsong")
         let destURL = songsDirectory.appendingPathComponent(fileName)
-        try engine.exportSongPackage(forSongIndex: songIndex, to: destURL)
+        try engine.exportSongPackage(forSongIndex: songIndex, to: destURL, sanitizeForLibraryMaster: true)
         if let cloudRoot = cloudRootURL {
             JellyCloudMirror.shared.mirrorSongAsync(song, cloudRoot: cloudRoot)
         }
@@ -1287,7 +1357,7 @@ public final class LibraryBrowserManager: ObservableObject {
         let rawTitle = song.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Untitled Song" : song.title
         let fileName = Self.sanitizedPackageFilename(rawTitle, ext: "pbsong")
         let destURL = cloudDir.appendingPathComponent(fileName)
-        try engine.exportSongPackage(forSongIndex: songIndex, to: destURL)
+        try engine.exportSongPackage(forSongIndex: songIndex, to: destURL, sanitizeForLibraryMaster: true)
         if let cloudRoot = cloudRootURL {
             JellyCloudMirror.shared.mirrorSongAsync(song, cloudRoot: cloudRoot)
         }
@@ -1504,16 +1574,26 @@ public final class LibraryBrowserManager: ObservableObject {
 
         if isDir {
             let jsonURL = url.appendingPathComponent("session.json")
-            if source == .cloud && !checkIsDownloaded(at: jsonURL) {
-                // Prefetch tiny session.json in background so clicking Load is instant
-                triggerCloudDownload(at: jsonURL)
-            }
-            do {
-                jsonData = try Data(contentsOf: jsonURL)
-            } catch {
-                if source == .cloud {
-                    cloudReadFailed = true
-                    PeanutButterLog.storage.error("Failed reading cloud session.json at \(jsonURL.path, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            let needsCloudFetch = (source == .cloud) && (rawServerCloudUpdate || !checkIsDownloaded(at: jsonURL) || checkHasCloudUpdate(at: jsonURL))
+            if needsCloudFetch {
+                if let coordinated = coordinateReadSmallCloudFile(at: jsonURL, timeout: 6.0, forceLatest: true) {
+                    jsonData = coordinated
+                } else {
+                    do {
+                        jsonData = try Data(contentsOf: jsonURL)
+                    } catch {
+                        cloudReadFailed = true
+                        PeanutButterLog.storage.error("Failed reading cloud session.json at \(jsonURL.path, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                    }
+                }
+            } else {
+                do {
+                    jsonData = try Data(contentsOf: jsonURL)
+                } catch {
+                    if source == .cloud {
+                        cloudReadFailed = true
+                        PeanutButterLog.storage.error("Failed reading cloud session.json at \(jsonURL.path, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                    }
                 }
             }
             pkgRoot = url
@@ -1613,6 +1693,42 @@ public final class LibraryBrowserManager: ObservableObject {
         return item
     }
 
+    /// Fetches the latest `changeDescription` from `session.json` inside a `.pbsession` package or archive,
+    /// coordinating a cloud download first so stale local copies do not show outdated or missing notes.
+    public nonisolated static func fetchLatestChangeDescription(for packageURL: URL) async -> String? {
+        await Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: packageURL.path, isDirectory: &isDir) else {
+                return nil
+            }
+            let jsonData: Data?
+            if isDir.boolValue {
+                let jsonURL = packageURL.appendingPathComponent("session.json")
+                jsonData = coordinateReadSmallCloudFile(at: jsonURL, timeout: 4.0, forceLatest: true)
+                    ?? (try? Data(contentsOf: jsonURL))
+            } else {
+                let tempDir = fm.temporaryDirectory.appendingPathComponent("pb_desc_fetch_\(UUID().uuidString)")
+                defer { try? fm.removeItem(at: tempDir) }
+                try? PlaybackFileManager.shared.unzipSelectedEntries(
+                    archiveURL: packageURL,
+                    entryPatterns: ["session.json"],
+                    toFolderURL: tempDir,
+                    requiredRelativeFile: "session.json"
+                )
+                let jsonURL = tempDir.appendingPathComponent("session.json")
+                jsonData = try? Data(contentsOf: jsonURL)
+            }
+            guard let data = jsonData,
+                  let meta = try? JSONDecoder().decode(SessionPackageMetadata.self, from: data),
+                  let desc = meta.changeDescription?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !desc.isEmpty else {
+                return nil
+            }
+            return desc
+        }.value
+    }
+
     /// Loads lightweight song previews (title, key, BPM, duration, artwork) from a `.pbsession` package or archive.
     public nonisolated static func loadSetlistSongsPreview(for item: SetlistLibraryItem) -> [SetlistSongPreview] {
         let fm = FileManager.default
@@ -1630,7 +1746,19 @@ public final class LibraryBrowserManager: ObservableObject {
         }
 
         if isDir {
-            jsonData = try? Data(contentsOf: url.appendingPathComponent("session.json"))
+            let jsonURL = url.appendingPathComponent("session.json")
+            let needsCloudFetch = (item.source == .cloud) && (
+                item.hasCloudUpdate ||
+                item.hasUnresolvedServerUpdate ||
+                !checkIsDownloaded(at: jsonURL) ||
+                checkHasCloudUpdate(at: jsonURL)
+            )
+            if needsCloudFetch {
+                jsonData = coordinateReadSmallCloudFile(at: jsonURL, timeout: 4.0, forceLatest: true)
+                    ?? (try? Data(contentsOf: jsonURL))
+            } else {
+                jsonData = try? Data(contentsOf: jsonURL)
+            }
             pkgRoot = url
         } else if downloaded {
             let tempDir = fm.temporaryDirectory.appendingPathComponent("pb_preview_sess_\(UUID().uuidString)")
@@ -1670,7 +1798,7 @@ public final class LibraryBrowserManager: ObservableObject {
                 title: song.title.isEmpty ? "Untitled Song" : song.title,
                 artist: song.artist,
                 bpm: song.bpm,
-                musicalKey: song.musicalKey.isEmpty ? "C" : song.musicalKey,
+                musicalKey: song.effectiveMusicalKey,
                 timeSignature: sig,
                 duration: dur,
                 artwork: resolvedArtwork,
@@ -1887,7 +2015,11 @@ public final class LibraryBrowserManager: ObservableObject {
     /// Updates any existing `.pbsong` copy of the given song in Local and/or Cloud Song Libraries.
     /// Returns the list of library locations updated ("Local", "Cloud").
     @discardableResult
-    public func saveSongChangesToExistingLibraries(engine: MultitrackAudioEngine, songIndex: Int) throws -> [String] {
+    public func saveSongChangesToExistingLibraries(
+        engine: MultitrackAudioEngine,
+        songIndex: Int,
+        preserveExistingLibraryArrangements: Bool = true
+    ) throws -> [String] {
         let fm = FileManager.default
         let song = (songIndex >= 0 && songIndex < engine.currentSetlist.songs.count)
             ? engine.currentSetlist.songs[songIndex]
@@ -1901,7 +2033,12 @@ public final class LibraryBrowserManager: ObservableObject {
             $0.source == .local && $0.title.caseInsensitiveCompare(rawTitle) == .orderedSame
         })?.url ?? songsDirectory.appendingPathComponent(fileName)
         if fm.fileExists(atPath: localMatch.path) {
-            try engine.exportSongPackage(forSongIndex: songIndex, to: localMatch)
+            try engine.exportSongPackage(
+                forSongIndex: songIndex,
+                to: localMatch,
+                sanitizeForLibraryMaster: true,
+                preserveExistingLibraryArrangements: preserveExistingLibraryArrangements
+            )
             updatedLocations.append("Local")
         }
 
@@ -1910,7 +2047,12 @@ public final class LibraryBrowserManager: ObservableObject {
                 $0.source == .cloud && $0.title.caseInsensitiveCompare(rawTitle) == .orderedSame
             })?.url ?? cloudDir.appendingPathComponent(fileName)
             if fm.fileExists(atPath: cloudMatch.path) {
-                try engine.exportSongPackage(forSongIndex: songIndex, to: cloudMatch)
+                try engine.exportSongPackage(
+                    forSongIndex: songIndex,
+                    to: cloudMatch,
+                    sanitizeForLibraryMaster: true,
+                    preserveExistingLibraryArrangements: preserveExistingLibraryArrangements
+                )
                 updatedLocations.append("Cloud")
                 if let cloudRoot = cloudRootURL {
                     JellyCloudMirror.shared.mirrorSongAsync(song, cloudRoot: cloudRoot)

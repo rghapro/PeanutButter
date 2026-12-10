@@ -312,13 +312,7 @@ public struct PadPlayerView: View {
                             .frame(width: capWidth - 6, height: 2)
                     }
                     .position(x: slotWidth / 2, y: currentY)
-                    .onTapGesture(count: 2) {
-                        engine.padChannelVolume = 0.80
-                        engine.updateMatrix()
-                        if engine.isEditAutomationMode {
-                            engine.recordAutomationPadVolume(engine.padChannelVolume)
-                        }
-                    }
+                    .allowsHitTesting(false)
                 }
                 .frame(width: slotWidth, height: slotHeight)
                 .position(x: faderGeo.size.width / 2, y: slotHeight / 2)
@@ -327,7 +321,7 @@ public struct PadPlayerView: View {
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
                             if didCommandResetPadFader { return }
-                            if !isNormalDragPadFader && NSEvent.modifierFlags.contains(.command) {
+                            if !isNormalDragPadFader && NSEvent.isCommandKeyDown {
                                 didCommandResetPadFader = true
                                 engine.padChannelVolume = 0.80
                                 engine.updateMatrix()
@@ -348,6 +342,28 @@ public struct PadPlayerView: View {
                                 didCommandResetPadFader = false
                                 return
                             }
+                            if engine.isEditAutomationMode {
+                                engine.recordAutomationPadVolume(engine.padChannelVolume)
+                            }
+                        }
+                )
+                .simultaneousGesture(
+                    TapGesture(count: 1)
+                        .onEnded {
+                            if NSEvent.isCommandKeyDown {
+                                engine.padChannelVolume = 0.80
+                                engine.updateMatrix()
+                                if engine.isEditAutomationMode {
+                                    engine.recordAutomationPadVolume(engine.padChannelVolume)
+                                }
+                            }
+                        }
+                )
+                .simultaneousGesture(
+                    TapGesture(count: 2)
+                        .onEnded {
+                            engine.padChannelVolume = 0.80
+                            engine.updateMatrix()
                             if engine.isEditAutomationMode {
                                 engine.recordAutomationPadVolume(engine.padChannelVolume)
                             }

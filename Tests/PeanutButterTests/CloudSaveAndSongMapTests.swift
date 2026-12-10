@@ -828,4 +828,355 @@ struct CloudSaveAndSongMapTests {
         #expect(!engine.previewWaveformSongIds.contains(songWithoutPeaks.id))
         #expect(engine.songWaveformCache[songWithoutPeaks.id] == nil)
     }
+
+    @Test
+    @MainActor
+    func hasMeaningfulSongChangesDetectsDifferencesAndIgnoresIdentical() {
+        let now = Date()
+        let urlA = URL(fileURLWithPath: "/tmp/SongA.pbsong")
+        let itemA = SongLibraryItem(
+            id: urlA,
+            url: urlA,
+            title: "Song A",
+            artist: "Band",
+            bpm: 120.0,
+            musicalKey: "G",
+            duration: 240.0,
+            artwork: nil,
+            modifiedDate: now,
+            source: .cloud,
+            isDownloaded: true
+        )
+        let identical = SongLibraryItem(
+            id: urlA,
+            url: urlA,
+            title: "Song A",
+            artist: "Band",
+            bpm: 120.0,
+            musicalKey: "G",
+            duration: 240.0,
+            artwork: nil,
+            modifiedDate: now.addingTimeInterval(0.1),
+            source: .cloud,
+            isDownloaded: true
+        )
+        #expect(!LibraryBrowserManager.hasMeaningfulSongChanges(old: [itemA], new: [identical]))
+
+        let changedKey = SongLibraryItem(
+            id: urlA,
+            url: urlA,
+            title: "Song A",
+            artist: "Band",
+            bpm: 120.0,
+            musicalKey: "A",
+            duration: 240.0,
+            artwork: nil,
+            modifiedDate: now,
+            source: .cloud,
+            isDownloaded: true
+        )
+        #expect(LibraryBrowserManager.hasMeaningfulSongChanges(old: [itemA], new: [changedKey]))
+    }
+
+    @Test
+    @MainActor
+    func inPlaceSessionUpdatePreservesSelectedSongReusesBuffersAndAppliesChanges() async throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("InPlaceSessionUpdate-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let sessionURL = tempDir.appendingPathComponent("SundaySet.pbsession", isDirectory: true)
+        let format = AVAudioFormat(standardFormatWithSampleRate: 48000.0, channels: 2)!
+        let realBuf0 = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096)!
+        realBuf0.frameLength = 4096
+        let realBuf1 = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8192)!
+        realBuf1.frameLength = 8192
+
+        let track0 = StemTrack(name: "Drums", role: .stem)
+        let track1 = StemTrack(name: "Keys", role: .stem)
+        let song0 = Song(
+            title: "Song Zero",
+            bpm: 120.0,
+            musicalKey: "C",
+            sections: [SongSection(name: "Intro", startTime: 0.0, duration: 8.0)]
+        )
+        let song1 = Song(
+            title: "Song One",
+            bpm: 120.0,
+            musicalKey: "G",
+            sections: [SongSection(name: "Verse", startTime: 0.0, duration: 10.0)]
+        )
+
+        let engine = MultitrackAudioEngine()
+        engine.cancelAllSessionBackgroundTasks()
+        defer {
+            engine.cancelAllSessionBackgroundTasks()
+            engine.clearAllTracks()
+        }
+
+        engine.currentSetlist = Setlist(name: "Sunday Set", songs: [song0, song1])
+        engine.songBuffersCache[song0.id] = [(track0, realBuf0)]
+        engine.songBuffersCache[song1.id] = [(track1, realBuf1)]
+        engine.selectSongInSetlist(at: 1)
+        #expect(engine.currentSong.id == song1.id)
+
+        // Save initial session to disk, then modify song1 & add song2 on disk
+        try engine.saveSession(to: sessionURL, recordAsLastSession: false)
+        var updatedSong1 = song1
+        updatedSong1.transitionType = .overlap
+        updatedSong1.sections = [
+            SongSection(name: "Verse", startTime: 0.0, duration: 10.0),
+            SongSection(name: "Chorus", startTime: 10.0, duration: 12.0)
+        ]
+        let song2 = Song(
+            title: "Song Two",
+            bpm: 95.0,
+            musicalKey: "D",
+            sections: [SongSection(name: "Intro", startTime: 0.0, duration: 6.0)]
+        )
+        let track2 = StemTrack(name: "Bass", role: .stem)
+        let realBuf2 = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 2048)!
+        realBuf2.frameLength = 2048
+
+        let remoteEngine = MultitrackAudioEngine()
+        remoteEngine.cancelAllSessionBackgroundTasks()
+        defer { remoteEngine.cancelAllSessionBackgroundTasks() }
+        remoteEngine.currentSetlist = Setlist(name: "Sunday Set", songs: [song0, updatedSong1, song2])
+        remoteEngine.songBuffersCache[song0.id] = [(track0, realBuf0)]
+        remoteEngine.songBuffersCache[updatedSong1.id] = [(track1, realBuf1)]
+        remoteEngine.songBuffersCache[song2.id] = [(track2, realBuf2)]
+        remoteEngine.selectSongInSetlist(at: 0)
+        try remoteEngine.saveSession(to: sessionURL, recordAsLastSession: false)
+
+        // Perform in-place update while Song One is active
+        try await engine.loadSessionAsync(from: sessionURL, recordAsLastSession: false, inPlace: true)
+
+        #expect(!engine.isLoadingSessionMetadata)
+        #expect(!engine.isUpdatingSetlistInPlace)
+        #expect(engine.currentSetlist.songs.count == 3)
+        // Kept Song One selected instead of jumping to Song Zero!
+        #expect(engine.currentSong.id == song1.id)
+        #expect(engine.currentSongIndex == 1)
+        // Applied updated metadata
+        #expect(engine.currentSong.transitionType == .overlap)
+        #expect(engine.currentSong.sections.count == 2)
+        // Reused hydrated PCM buffer for Song One (frameLength == 8192, not 100-frame stub)
+        let activeBufLen = engine.channels[track1.id]?.buffer?.frameLength ?? 0
+        #expect(activeBufLen == 8192)
+    }
+
+    @Test
+    @MainActor
+    func fetchLatestChangeDescriptionReadsUpdatedSessionJSON() async throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("FetchDesc-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let sessionURL = tempDir.appendingPathComponent("SundaySet.pbsession", isDirectory: true)
+        try fm.createDirectory(at: sessionURL, withIntermediateDirectories: true)
+        let jsonURL = sessionURL.appendingPathComponent("session.json")
+
+        let metaV1 = SessionPackageMetadata(
+            name: "Sunday Set",
+            date: Date(),
+            currentSongIndex: 0,
+            changeDescription: "Initial note",
+            lastSavedRevisionId: UUID(),
+            songEntries: []
+        )
+        let encoder = JSONEncoder()
+        try encoder.encode(metaV1).write(to: jsonURL)
+
+        let desc1 = await LibraryBrowserManager.fetchLatestChangeDescription(for: sessionURL)
+        #expect(desc1 == "Initial note")
+
+        let metaV2 = SessionPackageMetadata(
+            name: "Sunday Set",
+            date: Date(),
+            currentSongIndex: 0,
+            changeDescription: "Updated v2 note",
+            lastSavedRevisionId: UUID(),
+            songEntries: []
+        )
+        try encoder.encode(metaV2).write(to: jsonURL)
+
+        let desc2 = await LibraryBrowserManager.fetchLatestChangeDescription(for: sessionURL)
+        #expect(desc2 == "Updated v2 note")
+    }
+
+    @Test
+    @MainActor
+    func clearCloudUpdateIndicatorImmediatelyClearsCyanDotAndLibraryItem() {
+        let lib = LibraryBrowserManager.shared
+        let previousSetlists = lib.setlists
+        defer { lib.setSetlistsForTesting(previousSetlists) }
+
+        let url = (lib.cloudSetlistsDirectory ?? URL(fileURLWithPath: "/tmp/CloudSetlists"))
+            .appendingPathComponent("SundaySet-\(UUID().uuidString).pbsession")
+        let oldRev = UUID()
+        let newRev = UUID()
+        let now = Date()
+
+        let staleItem = SetlistLibraryItem(
+            id: url,
+            url: url,
+            name: "SundaySet",
+            songCount: 3,
+            formattedDate: "Dec 8, 2026",
+            formattedDuration: "12:00",
+            artworks: [],
+            modifiedDate: now,
+            source: .cloud,
+            isDownloaded: true,
+            hasCloudUpdate: true,
+            changeDescription: "Added bridge",
+            hasUnresolvedServerUpdate: true,
+            lastSavedRevisionId: oldRev,
+            lastSavedByDeviceId: "other-mac"
+        )
+        lib.setSetlistsForTesting([staleItem])
+
+        let engine = MultitrackAudioEngine()
+        engine.cancelAllSessionBackgroundTasks()
+        defer { engine.cancelAllSessionBackgroundTasks() }
+
+        engine.currentSessionURL = url
+        engine.hasCloudSetlistUpdate = true
+
+        engine.clearCloudUpdateIndicator(for: url, revisionId: newRev, modifiedDate: now)
+
+        #expect(engine.hasCloudSetlistUpdate == false)
+        let updatedItem = lib.setlists.first(where: { $0.url == url })
+        #expect(updatedItem != nil)
+        if let updatedItem {
+            #expect(updatedItem.hasCloudUpdate == false)
+            #expect(updatedItem.hasUnresolvedServerUpdate == false)
+            #expect(updatedItem.isDownloaded == true)
+            #expect(updatedItem.lastSavedRevisionId == newRev)
+            #expect(engine.shouldShowCloudUpdate(for: updatedItem) == false)
+        }
+    }
+
+    @Test
+    @MainActor
+    func cloudUpdateGraceWindowSuppressesStaleRescanButAllowsNewRevision() {
+        let lib = LibraryBrowserManager.shared
+        let previousSetlists = lib.setlists
+        defer { lib.setSetlistsForTesting(previousSetlists) }
+
+        let url = (lib.cloudSetlistsDirectory ?? URL(fileURLWithPath: "/tmp/CloudSetlists"))
+            .appendingPathComponent("SundaySet-\(UUID().uuidString).pbsession")
+        let v2Rev = UUID()
+        let v3Rev = UUID()
+        let now = Date()
+
+        let engine = MultitrackAudioEngine()
+        engine.cancelAllSessionBackgroundTasks()
+        defer { engine.cancelAllSessionBackgroundTasks() }
+
+        engine.currentSessionURL = url
+        engine.hasCloudSetlistUpdate = true
+        engine.clearCloudUpdateIndicator(for: url, revisionId: v2Rev, modifiedDate: now)
+        #expect(engine.hasCloudSetlistUpdate == false)
+
+        // Stale FileProvider rescan still reporting .downloaded / hasUnresolvedServerUpdate for v2Rev
+        let staleRescan = SetlistLibraryItem(
+            id: url,
+            url: url,
+            name: "SundaySet",
+            songCount: 3,
+            formattedDate: "Dec 8, 2026",
+            formattedDuration: "12:00",
+            artworks: [],
+            modifiedDate: now,
+            source: .cloud,
+            isDownloaded: true,
+            hasCloudUpdate: true,
+            changeDescription: "v2 note",
+            hasUnresolvedServerUpdate: true,
+            lastSavedRevisionId: v2Rev,
+            lastSavedByDeviceId: "other-mac"
+        )
+        #expect(engine.shouldShowCloudUpdate(for: staleRescan) == false)
+        engine.updateCloudSetlistUpdateFlag(from: [staleRescan])
+        #expect(engine.hasCloudSetlistUpdate == false)
+
+        // Genuinely new unacknowledged revision v3Rev still re-arms the cyan dot immediately
+        let newerRevItem = SetlistLibraryItem(
+            id: url,
+            url: url,
+            name: "SundaySet",
+            songCount: 3,
+            formattedDate: "Dec 8, 2026",
+            formattedDuration: "12:00",
+            artworks: [],
+            modifiedDate: now.addingTimeInterval(1.0),
+            source: .cloud,
+            isDownloaded: true,
+            hasCloudUpdate: true,
+            changeDescription: "v3 note",
+            hasUnresolvedServerUpdate: true,
+            lastSavedRevisionId: v3Rev,
+            lastSavedByDeviceId: "other-mac"
+        )
+        #expect(engine.shouldShowCloudUpdate(for: newerRevItem) == true)
+        if lib.cloudSetlistsDirectory != nil {
+            engine.updateCloudSetlistUpdateFlag(from: [newerRevItem])
+            #expect(engine.hasCloudSetlistUpdate == true)
+        }
+    }
+
+    @Test
+    func loadSetlistSongsPreviewUsesTransposedKey() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("PreviewTransposedKey-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let sessionURL = tempDir.appendingPathComponent("SundaySet.pbsession", isDirectory: true)
+        try fm.createDirectory(at: sessionURL, withIntermediateDirectories: true)
+        let jsonURL = sessionURL.appendingPathComponent("session.json")
+
+        let song1 = SongPackageMetadata(
+            title: "Transposed Song",
+            artist: "Band",
+            bpm: 120.0,
+            musicalKey: "G",
+            transposeSemitones: 2
+        )
+        let song2 = SongPackageMetadata(
+            title: "Untransposed Song",
+            artist: "Band",
+            bpm: 110.0,
+            musicalKey: "D",
+            transposeSemitones: 0
+        )
+        let meta = SessionPackageMetadata(
+            name: "Sunday Set",
+            date: Date(),
+            currentSongIndex: 0,
+            songEntries: [song1, song2]
+        )
+        try JSONEncoder().encode(meta).write(to: jsonURL)
+
+        let item = SetlistLibraryItem(
+            id: sessionURL,
+            url: sessionURL,
+            name: "Sunday Set",
+            songCount: 2,
+            formattedDate: "Dec 9, 2026",
+            formattedDuration: "8:00",
+            artworks: [],
+            modifiedDate: Date(),
+            source: .local,
+            isDownloaded: true,
+            hasCloudUpdate: false
+        )
+        let previews = LibraryBrowserManager.loadSetlistSongsPreview(for: item)
+        #expect(previews.count == 2)
+        #expect(previews[0].musicalKey == "A")
+        #expect(previews[1].musicalKey == "D")
+    }
 }

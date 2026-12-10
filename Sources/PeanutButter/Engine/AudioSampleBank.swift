@@ -82,17 +82,21 @@ public final class AudioSampleBank: @unchecked Sendable {
             str = String(str.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
         }
         
-        // Strip out descriptors like "minor", "min", "major", "maj"
+        // Strip out descriptors like "minor", "min", "major", "maj" while tracking minor mode
+        var isMinor = false
         let lower = str.lowercased()
         if lower.contains("minor") {
+            isMinor = true
             str = str.replacingOccurrences(of: "minor", with: "", options: .caseInsensitive).trimmingCharacters(in: .whitespaces)
         } else if lower.contains("min") {
+            isMinor = true
             str = str.replacingOccurrences(of: "min", with: "", options: .caseInsensitive).trimmingCharacters(in: .whitespaces)
         } else if lower.contains("major") {
             str = str.replacingOccurrences(of: "major", with: "", options: .caseInsensitive).trimmingCharacters(in: .whitespaces)
         } else if lower.contains("maj") {
             str = str.replacingOccurrences(of: "maj", with: "", options: .caseInsensitive).trimmingCharacters(in: .whitespaces)
         } else if str.hasSuffix("m") && str.count > 1 {
+            isMinor = true
             str = String(str.dropLast()).trimmingCharacters(in: .whitespaces)
         }
         
@@ -111,20 +115,26 @@ public final class AudioSampleBank: @unchecked Sendable {
         
         // Normalize enharmonics to Fundamental pad filenames (which use flats)
         switch root {
-        case "C#": return "Db"
-        case "D#": return "Eb"
-        case "F#": return "Gb"
-        case "G#": return "Ab"
-        case "A#": return "Bb"
-        case "Cb": return "B"
-        case "B#": return "C"
-        case "E#": return "F"
-        case "Fb": return "E"
+        case "C#": root = "Db"
+        case "D#": root = "Eb"
+        case "F#": root = "Gb"
+        case "G#": root = "Ab"
+        case "A#": root = "Bb"
+        case "Cb": root = "B"
+        case "B#": root = "C"
+        case "E#": root = "F"
+        case "Fb": root = "E"
         default: break
         }
         
-        let validKeys: Set<String> = ["A", "Ab", "B", "Bb", "C", "D", "Db", "E", "Eb", "F", "G", "Gb"]
-        return validKeys.contains(root) ? root : "C"
+        let flatChromatic = ["C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"]
+        guard let idx = flatChromatic.firstIndex(of: root) else {
+            return "C"
+        }
+        if isMinor {
+            return flatChromatic[(idx + 3) % 12]
+        }
+        return root
     }
     
     public func padFilename(for key: String, packId: String = "simple", ext: String = "m4a") -> String {

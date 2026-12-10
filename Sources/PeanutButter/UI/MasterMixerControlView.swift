@@ -244,12 +244,7 @@ public struct MasterMixerControlView: View {
                             }
                             .drawingGroup()
                             .position(x: slotWidth / 2, y: currentY)
-                            .onTapGesture(count: 2) {
-                                if !isMasterMapping {
-                                    dragMasterVolume = nil
-                                    engine.masterVolume = 0.80 // 0 dB unity
-                                }
-                            }
+                            .allowsHitTesting(false)
                         }
                         .frame(width: slotWidth, height: slotHeight)
                         .overlay(
@@ -262,15 +257,6 @@ public struct MasterMixerControlView: View {
                         )
                         .position(x: faderGeo.size.width / 2, y: slotHeight / 2)
                         .contentShape(Rectangle())
-                        .onTapGesture {
-                            if isMasterMapping {
-                                if isKeyboardMasterMapping {
-                                    keyboardManager.selectTarget("master_fader")
-                                } else {
-                                    midiManager.selectTarget("master_fader")
-                                }
-                            }
-                        }
                         .gesture(
                             DragGesture(minimumDistance: 0)
                                 .onChanged { value in
@@ -282,7 +268,7 @@ public struct MasterMixerControlView: View {
                                         }
                                     } else {
                                         if didCommandResetMaster { return }
-                                        if !isNormalDragMaster && NSEvent.modifierFlags.contains(.command) {
+                                        if !isNormalDragMaster && NSEvent.isCommandKeyDown {
                                             didCommandResetMaster = true
                                             dragMasterVolume = nil
                                             engine.masterVolume = 0.80 // 0 dB unity
@@ -306,6 +292,24 @@ public struct MasterMixerControlView: View {
                                         engine.commitInteractiveMasterVolume(finalVol)
                                     } else {
                                         dragMasterVolume = nil
+                                    }
+                                }
+                        )
+                        .simultaneousGesture(
+                            TapGesture(count: 1)
+                                .onEnded {
+                                    if !isMasterMapping && NSEvent.isCommandKeyDown {
+                                        dragMasterVolume = nil
+                                        engine.masterVolume = 0.80 // 0 dB unity
+                                    }
+                                }
+                        )
+                        .simultaneousGesture(
+                            TapGesture(count: 2)
+                                .onEnded {
+                                    if !isMasterMapping {
+                                        dragMasterVolume = nil
+                                        engine.masterVolume = 0.80 // 0 dB unity
                                     }
                                 }
                         )

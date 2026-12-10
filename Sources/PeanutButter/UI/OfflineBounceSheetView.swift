@@ -309,7 +309,7 @@ public struct OfflineBounceSheetView: View {
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundColor(.white)
                 Spacer()
-                Text("Key of \(effectiveSong.musicalKey)")
+                Text("Key of \(effectiveSong.currentTransposedKey)")
                     .font(.system(size: 11.5, weight: .bold))
                     .foregroundColor(Color(red: 0.28, green: 0.68, blue: 0.98))
             }
