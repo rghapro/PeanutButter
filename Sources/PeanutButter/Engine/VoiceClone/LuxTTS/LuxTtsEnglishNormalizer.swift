@@ -42,7 +42,7 @@ enum LuxTtsEnglishNormalizer {
         ("maj", "major"), ("gen", "general"), ("drs", "doctors"),
         ("rev", "reverend"), ("lt", "lieutenant"), ("hon", "honorable"),
         ("sgt", "sergeant"), ("capt", "captain"), ("esq", "esquire"),
-        ("ltd", "limited"), ("col", "colonel"), ("ft", "fort"),
+        ("ltd", "limited"), ("col", "colonel"), ("feat", "featuring"), ("ft", "featuring"),
         ("etc", "et cetera"), ("btw", "by the way"),
     ].map { (regex("\\b\($0.0)\\b", caseInsensitive: true), $0.1) }
 

@@ -104,9 +104,9 @@ public final class FloatingEditorWindowController: NSObject, NSWindowDelegate {
         shared.present(
             key: chordProEditorWindowKey,
             title: title,
-            defaultSize: NSSize(width: 820, height: 640),
-            minSize: NSSize(width: 720, height: 500),
-            autosaveName: "PeanutButter.ChordProEditorWindow.v2"
+            defaultSize: NSSize(width: 1020, height: 680),
+            minSize: NSSize(width: 860, height: 520),
+            autosaveName: "PeanutButter.ChordProEditorWindow.v4"
         ) {
             SongChartEditorSheetView(engine: engine, songId: songId) {
                 shared.close(key: chordProEditorWindowKey)

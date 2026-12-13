@@ -248,10 +248,16 @@ public final class AudioSampleBank: @unchecked Sendable {
         }
         
         if abs(gain - 1.0) > 0.005 {
+            guard let cloned = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength),
+                  let dstChannels = cloned.floatChannelData else {
+                return buffer
+            }
+            cloned.frameLength = buffer.frameLength
             for ch in 0..<chCount {
                 var g = gain
-                vDSP_vsmul(floatChannels[ch], 1, &g, floatChannels[ch], 1, vDSP_Length(frameCount))
+                vDSP_vsmul(floatChannels[ch], 1, &g, dstChannels[ch], 1, vDSP_Length(frameCount))
             }
+            return cloned
         }
         return buffer
     }

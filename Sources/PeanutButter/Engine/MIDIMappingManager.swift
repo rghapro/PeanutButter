@@ -7,16 +7,16 @@ import os
 private final class RealtimeMIDIInputFilter: @unchecked Sendable {
     private var lock = os_unfair_lock()
     private var isLearning = false
-    // 64 x 64-bit words = 4,096 bits: words 0..<32 cover Notes (16ch x 128), words 32..<64 cover CCs (16ch x 128).
+    // 96 x 64-bit words = 6,144 bits: words 0..<32 cover Notes (16ch x 128), words 32..<64 cover CCs (16ch x 128), words 64..<96 cover Program Changes (16ch x 128).
     private let bits: UnsafeMutablePointer<UInt64>
 
     init() {
-        bits = UnsafeMutablePointer<UInt64>.allocate(capacity: 64)
-        bits.initialize(repeating: 0, count: 64)
+        bits = UnsafeMutablePointer<UInt64>.allocate(capacity: 96)
+        bits.initialize(repeating: 0, count: 96)
     }
 
     deinit {
-        bits.deinitialize(count: 64)
+        bits.deinitialize(count: 96)
         bits.deallocate()
     }
 
@@ -27,28 +27,30 @@ private final class RealtimeMIDIInputFilter: @unchecked Sendable {
     }
 
     func rebuild<S: Sequence>(mappings: S) where S.Element == MIDIMappingItem {
-        var nextWords = [UInt64](repeating: 0, count: 64)
+        var nextWords = [UInt64](repeating: 0, count: 96)
         for item in mappings {
             guard item.channel >= 1 && item.channel <= 16 && item.noteOrCC >= 0 && item.noteOrCC <= 127 else {
                 continue
             }
             let flatIdx = ((item.channel - 1) << 7) | item.noteOrCC
-            let wordIdx = (item.isNote ? 0 : 32) + (flatIdx >> 6)
+            let baseWord = item.isProgramChange ? 64 : (item.isNote ? 0 : 32)
+            let wordIdx = baseWord + (flatIdx >> 6)
             nextWords[wordIdx] |= (UInt64(1) << UInt64(flatIdx & 63))
         }
         os_unfair_lock_lock(&lock)
-        for i in 0..<64 {
+        for i in 0..<96 {
             bits[i] = nextWords[i]
         }
         os_unfair_lock_unlock(&lock)
     }
 
-    func shouldForward(channel: Int, number: Int, isNote: Bool) -> Bool {
+    func shouldForward(channel: Int, number: Int, isNote: Bool, isProgramChange: Bool = false) -> Bool {
         guard channel >= 1 && channel <= 16 && number >= 0 && number <= 127 else {
             return false
         }
         let flatIdx = ((channel - 1) << 7) | number
-        let wordIdx = (isNote ? 0 : 32) + (flatIdx >> 6)
+        let baseWord = isProgramChange ? 64 : (isNote ? 0 : 32)
+        let wordIdx = baseWord + (flatIdx >> 6)
         let bitMask = UInt64(1) << UInt64(flatIdx & 63)
 
         os_unfair_lock_lock(&lock)
@@ -64,18 +66,38 @@ public struct MIDIMappingItem: Identifiable, Codable, Equatable, Sendable {
     public var targetId: String
     public var channel: Int // 1..16
     public var noteOrCC: Int // 0..127
-    public var isNote: Bool // true for Note On, false for CC
-    
-    public init(id: UUID = UUID(), targetId: String, channel: Int, noteOrCC: Int, isNote: Bool) {
+    public var isNote: Bool // true for Note On, false for CC/PC
+    public var isProgramChange: Bool // true for Program Change (0xC0)
+
+    enum CodingKeys: String, CodingKey {
+        case id, targetId, channel, noteOrCC, isNote, isProgramChange
+    }
+
+    public init(id: UUID = UUID(), targetId: String, channel: Int, noteOrCC: Int, isNote: Bool, isProgramChange: Bool = false) {
         self.id = id
         self.targetId = targetId
         self.channel = channel
         self.noteOrCC = noteOrCC
-        self.isNote = isNote
+        self.isNote = isProgramChange ? false : isNote
+        self.isProgramChange = isProgramChange
     }
-    
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(UUID.self, forKey: .id)
+        self.targetId = try container.decode(String.self, forKey: .targetId)
+        self.channel = try container.decode(Int.self, forKey: .channel)
+        self.noteOrCC = try container.decode(Int.self, forKey: .noteOrCC)
+        let decodedPC = try container.decodeIfPresent(Bool.self, forKey: .isProgramChange) ?? false
+        let decodedNote = try container.decode(Bool.self, forKey: .isNote)
+        self.isProgramChange = decodedPC
+        self.isNote = decodedPC ? false : decodedNote
+    }
+
     public var displayString: String {
-        if isNote {
+        if isProgramChange {
+            return "\(channel)/PC\(noteOrCC)"
+        } else if isNote {
             return "\(channel)/\(Self.noteDisplayName(for: noteOrCC))"
         } else {
             return "\(channel)/CC\(noteOrCC)"
@@ -164,6 +186,12 @@ public final class MIDIMappingManager: ObservableObject {
         let sourceCount = MIDIGetNumberOfSources()
         for i in 0..<sourceCount {
             let src = MIDIGetSource(i)
+            var cfName: Unmanaged<CFString>?
+            if MIDIObjectGetStringProperty(src, kMIDIPropertyName, &cfName) == noErr,
+               let name = cfName?.takeRetainedValue() as String?,
+               name.hasPrefix("PeanutButter") {
+                continue
+            }
             if protocolPort != 0 {
                 MIDIPortConnectSource(protocolPort, src, nil)
             }
@@ -204,9 +232,16 @@ public final class MIDIMappingManager: ObservableObject {
                             } else if cmd == 0xB0 { // CC
                                 let cc = Int(data1)
                                 let val = Int(data2)
-                                if Self.inputFilter.shouldForward(channel: channel, number: cc, isNote: false) {
+                                if Self.inputFilter.shouldForward(channel: channel, number: cc, isNote: false, isProgramChange: false) {
                                     DispatchQueue.main.async {
-                                        MIDIMappingManager.shared.handleIncomingMIDI(channel: channel, number: cc, isNote: false, value: val)
+                                        MIDIMappingManager.shared.handleIncomingMIDI(channel: channel, number: cc, isNote: false, isProgramChange: false, value: val)
+                                    }
+                                }
+                            } else if cmd == 0xC0 { // Program Change
+                                let pc = Int(data1)
+                                if Self.inputFilter.shouldForward(channel: channel, number: pc, isNote: false, isProgramChange: true) {
+                                    DispatchQueue.main.async {
+                                        MIDIMappingManager.shared.handleIncomingMIDI(channel: channel, number: pc, isNote: false, isProgramChange: true, value: 127)
                                     }
                                 }
                             }
@@ -220,30 +255,38 @@ public final class MIDIMappingManager: ObservableObject {
     
     // MARK: - MIDI Message Handling & Learning
     
-    public func handleIncomingMIDI(channel: Int, number: Int, isNote: Bool, value: Int) {
+    public func handleIncomingMIDI(channel: Int, number: Int, isNote: Bool, isProgramChange: Bool = false, value: Int) {
         guard let eng = engine else { return }
+        let normalizedIsNote = isProgramChange ? false : isNote
         
         if eng.isEditMIDIMappingMode {
-            // In MIDI Mapping mode: learn or unassign
+            // In MIDI Mapping mode: learn or unassign across Note On, CC (press >= 64), or Program Change
+            if !normalizedIsNote && !isProgramChange && value < 64 {
+                return
+            }
             guard let targetId = selectedTargetId else { return }
             
             if let existing = mappings[targetId],
-               existing.channel == channel && existing.noteOrCC == number && existing.isNote == isNote {
+               existing.channel == channel && existing.noteOrCC == number && existing.isNote == normalizedIsNote && existing.isProgramChange == isProgramChange {
                 // Sent the same MIDI value as already mapped: trigger unassign confirmation
                 pendingUnassignTarget = (targetId: targetId, mapping: existing)
-            } else if let conflict = mappings.first(where: { $0.key != targetId && $0.value.channel == channel && $0.value.noteOrCC == number && $0.value.isNote == isNote }) {
-                let item = MIDIMappingItem(targetId: targetId, channel: channel, noteOrCC: number, isNote: isNote)
+            } else if let conflict = mappings.first(where: { $0.key != targetId && $0.value.channel == channel && $0.value.noteOrCC == number && $0.value.isNote == normalizedIsNote && $0.value.isProgramChange == isProgramChange }) {
+                let item = MIDIMappingItem(targetId: targetId, channel: channel, noteOrCC: number, isNote: normalizedIsNote, isProgramChange: isProgramChange)
                 pendingCollision = (existingTargetId: conflict.key, newTargetId: targetId, mapping: item)
             } else {
                 // Assign new mapping
-                let item = MIDIMappingItem(targetId: targetId, channel: channel, noteOrCC: number, isNote: isNote)
+                let item = MIDIMappingItem(targetId: targetId, channel: channel, noteOrCC: number, isNote: normalizedIsNote, isProgramChange: isProgramChange)
                 mappings[targetId] = item
                 selectedTargetId = nil
                 saveMappings()
             }
         } else {
             // Live performance mode: trigger mapped functionality
-            if let match = mappings.values.first(where: { $0.channel == channel && $0.noteOrCC == number && $0.isNote == isNote }) {
+            if let match = mappings.values.first(where: { $0.channel == channel && $0.noteOrCC == number && $0.isNote == normalizedIsNote && $0.isProgramChange == isProgramChange }) {
+                let isContinuousFader = (match.targetId == "master_fader" || match.targetId.hasPrefix("track_fader_"))
+                if !match.isNote && !match.isProgramChange && !isContinuousFader && value < 64 {
+                    return
+                }
                 executeAction(for: match.targetId, value: value)
             }
         }
@@ -325,9 +368,7 @@ public final class MIDIMappingManager: ObservableObject {
         case "toggle_single_loop":
             eng.toggleSingleLoop()
         case "toggle_infinite_loop":
-            if let activeSection = eng.currentSong.sections.first(where: { eng.transportPosition.currentTime >= $0.startTime && eng.transportPosition.currentTime < $0.endTime }) {
-                eng.toggleSectionLoop(activeSection)
-            }
+            eng.toggleInfiniteLoop()
         case "transition":
             eng.cycleTransition()
         case "buses_button":
@@ -377,8 +418,8 @@ public final class MIDIMappingManager: ObservableObject {
         Self.inputFilter.setLearning(active)
     }
 
-    nonisolated static func shouldForwardForTesting(channel: Int, number: Int, isNote: Bool) -> Bool {
-        inputFilter.shouldForward(channel: channel, number: number, isNote: isNote)
+    nonisolated static func shouldForwardForTesting(channel: Int, number: Int, isNote: Bool, isProgramChange: Bool = false) -> Bool {
+        inputFilter.shouldForward(channel: channel, number: number, isNote: isNote, isProgramChange: isProgramChange)
     }
 
     func setMappingsInMemoryForTesting(_ newMappings: [String: MIDIMappingItem]) {

@@ -50,7 +50,11 @@ public struct SongSection: Identifiable, Hashable, Sendable, Codable {
     ) {
         self.id = id
         self.name = name
-        self.abbreviation = SongSection.abbreviation(for: name)
+        if let customAbbrev = abbreviation?.trimmingCharacters(in: .whitespacesAndNewlines), !customAbbrev.isEmpty {
+            self.abbreviation = customAbbrev
+        } else {
+            self.abbreviation = SongSection.abbreviation(for: name)
+        }
         self.startTime = startTime
         self.audioStartTime = audioStartTime ?? startTime
         self.duration = duration
@@ -76,8 +80,12 @@ public struct SongSection: Identifiable, Hashable, Sendable, Codable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.id = try container.decode(UUID.self, forKey: .id)
         self.name = try container.decode(String.self, forKey: .name)
-        let decodedAbbrev = try container.decodeIfPresent(String.self, forKey: .abbreviation)
-        self.abbreviation = SongSection.abbreviation(for: self.name.isEmpty ? (decodedAbbrev ?? "") : self.name)
+        let decodedAbbrev = try container.decodeIfPresent(String.self, forKey: .abbreviation)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let decodedAbbrev, !decodedAbbrev.isEmpty {
+            self.abbreviation = decodedAbbrev
+        } else {
+            self.abbreviation = SongSection.abbreviation(for: self.name)
+        }
         self.startTime = try container.decode(TimeInterval.self, forKey: .startTime)
         self.audioStartTime = try container.decodeIfPresent(TimeInterval.self, forKey: .audioStartTime)
         self.duration = try container.decode(TimeInterval.self, forKey: .duration)

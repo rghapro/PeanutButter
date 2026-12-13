@@ -1926,7 +1926,7 @@ public final class RemoteControlServer: ObservableObject {
                 timeSignatureDenominator: song.timeSignatureDenominator,
                 sections: arrSections,
                 directionalCues: cues,
-                chartRevisionHash: defaultVariant?.chart.revisionHash ?? song.chart?.revisionHash,
+                chartRevisionHash: resolvedDefaultChartRevisionHash(for: song),
                 hasPdf: ((defaultVariant?.pdfData ?? song.chartPdfData) != nil) && (defaultVariant?.chart.sourceFormat ?? song.chart?.sourceFormat) == .pdf,
                 skipInCharts: song.skipInJellyCharts,
                 transitionType: transitionTypeStr,
@@ -2116,8 +2116,15 @@ public final class RemoteControlServer: ObservableObject {
             let fileURL: URL? = await MainActor.run {
                 PracticeAudioBouncer.shared.stemFileURL(songId: songId, stemId: stemId)
             }
-            if let fileURL, let data = try? Data(contentsOf: fileURL) {
-                sendHTTPResponse(status: "200 OK", contentType: "audio/mp4", body: data, on: connection)
+            if let fileURL {
+                let data: Data? = await Task.detached(priority: .userInitiated) {
+                    try? Data(contentsOf: fileURL)
+                }.value
+                if let data {
+                    sendHTTPResponse(status: "200 OK", contentType: "audio/mp4", body: data, on: connection)
+                } else {
+                    sendHTTPResponse(status: "404 Not Found", contentType: "text/plain", body: Data("Practice stem not found".utf8), on: connection)
+                }
             } else {
                 sendHTTPResponse(status: "404 Not Found", contentType: "text/plain", body: Data("Practice stem not found".utf8), on: connection)
             }
@@ -2352,7 +2359,7 @@ public final class RemoteControlServer: ObservableObject {
             bpm: bpm,
             timeSignatureNumerator: pos.currentTimeSignatureNumerator,
             timeSignatureDenominator: pos.currentTimeSignatureDenominator,
-            chartRevisionHash: song.chart?.revisionHash
+            chartRevisionHash: resolvedDefaultChartRevisionHash(for: song)
         )
         if let txt = encodeChartsEventText(songChanged) { client.sendText(txt) }
 
@@ -2429,9 +2436,23 @@ public final class RemoteControlServer: ObservableObject {
             let varSig = song.resolvedChartVariants.map {
                 "\($0.id.uuidString):\($0.isDefault):\($0.name):\($0.instrumentRole.rawValue):\($0.chart.revisionHash)"
             }.joined(separator: ";")
-            return "\(song.id.uuidString):\(song.chart?.revisionHash ?? ""):\(song.skipInJellyCharts):\(song.transitionType.rawValue):\(secSig):\(varSig)"
+            return "\(song.id.uuidString):\(resolvedDefaultChartRevisionHash(for: song) ?? ""):\(song.skipInJellyCharts):\(song.transitionType.rawValue):\(secSig):\(varSig)"
         }.joined(separator: "|")
         return "\(engine.currentSetlist.id.uuidString)|\(engine.currentSetlist.name)|\(items)"
+    }
+
+    private func resolvedDefaultChartRevisionHash(for song: Song) -> String? {
+        let variants = song.resolvedChartVariants
+        if let defaultVariant = variants.first(where: { $0.isDefault }) ?? variants.first {
+            var copy = defaultVariant.chart
+            copy.refreshRevisionHash()
+            return copy.revisionHash
+        }
+        if var legacy = song.chart {
+            legacy.refreshRevisionHash()
+            return legacy.revisionHash
+        }
+        return nil
     }
 
     private func encodeChartsEventText(_ event: ChartSyncEvent) -> String? {
@@ -2486,7 +2507,7 @@ public final class RemoteControlServer: ObservableObject {
             bpm: bpm,
             timeSignatureNumerator: tsNum,
             timeSignatureDenominator: tsDen,
-            chartRevisionHash: song.chart?.revisionHash
+            chartRevisionHash: resolvedDefaultChartRevisionHash(for: song)
         ))
 
         // 2. Active section & lookahead next section
@@ -2583,7 +2604,7 @@ public final class RemoteControlServer: ObservableObject {
                 bpm: bpm,
                 timeSignatureNumerator: pos.currentTimeSignatureNumerator,
                 timeSignatureDenominator: pos.currentTimeSignatureDenominator,
-                chartRevisionHash: song.chart?.revisionHash
+                chartRevisionHash: resolvedDefaultChartRevisionHash(for: song)
             ))
         }
 
@@ -3872,7 +3893,7 @@ extension RemoteControlServer {
           const pct = Math.max(0, Math.min(100, (curTime / dur) * 100));
           const el = document.getElementById("progElapsed");
           const rem = document.getElementById("progRem");
-          const fill = document.getElementById("progFill");
+          const fill = document.getElementById("progressBarFill");
           if (el) el.textContent = fmt(curTime);
           if (rem) rem.textContent = "-" + fmt(Math.max(0, (s.duration || 0) - curTime));
           if (fill) fill.style.width = pct.toFixed(2) + "%";

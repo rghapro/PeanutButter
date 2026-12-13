@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   release:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Verify required Apple signing and notarization secrets
         env:
@@ -33,6 +33,18 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag }}
+
+      - name: Verify release tag matches Info.plist version and run test suite
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          EXPECTED_VER="${RELEASE_TAG#v}"
+          PLIST_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Sources/PeanutButter/Resources/Info.plist)
+          if [ "$EXPECTED_VER" != "$PLIST_VER" ]; then
+            echo "ERROR: Tag '$RELEASE_TAG' ($EXPECTED_VER) does not match Info.plist CFBundleShortVersionString ($PLIST_VER)." >&2
+            exit 1
+          fi
+          swift test --no-parallel
 
       - name: Import Developer ID certificate and configure Notary profile
         env:

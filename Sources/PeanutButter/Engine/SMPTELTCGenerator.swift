@@ -204,7 +204,8 @@ public final class SMPTELTCGenerator: @unchecked Sendable {
             let relativeSamples = currentTimelineFrame - cueTimelineFrame
             
             if relativeSamples < 0 {
-                // Before SMPTE cue location: silence
+                // Before SMPTE cue location: silence (overwrite reserved LTC channel)
+                outBuffer[i] = 0.0
                 continue
             }
             
@@ -245,7 +246,7 @@ public final class SMPTELTCGenerator: @unchecked Sendable {
                 sampleVal = bitStartPolarity
             }
             
-            outBuffer[i] += sampleVal * amplitude
+            outBuffer[i] = sampleVal * amplitude
         }
     }
 }

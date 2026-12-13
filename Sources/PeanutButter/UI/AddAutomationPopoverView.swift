@@ -201,17 +201,13 @@ public struct AddAutomationPopoverView: View {
             Divider()
                 .background(Color(white: 0.22))
             
-            // Footer Link
-            Button(action: {
-                // Informational link or action
-            }) {
-                Text("Learn more about Automations.")
-                    .font(.system(size: 10.5, weight: .regular))
-                    .foregroundColor(Color(red: 0.20, green: 0.65, blue: 0.95))
-            }
-            .buttonStyle(.plain)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            // Footer Helper Text
+            Text("Move any highlighted fader, mute, pad, or bus control to record changes at this marker.")
+                .font(.system(size: 10.5, weight: .regular))
+                .foregroundColor(Color(white: 0.52))
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
         }
         .frame(width: 290)
         .background(Color(red: 0.13, green: 0.14, blue: 0.16))

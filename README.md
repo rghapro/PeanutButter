@@ -58,8 +58,8 @@ Turn on the built-in local Wi-Fi server (`_peanutbutter._tcp` via Bonjour, with 
 
 ### Jelly Charts Sync (iPad & Android)
 Sync live chord charts, sheet music, and section progress to band tablets running **[Jelly (iPadOS)](https://github.com/rghapro/Jelly)** or **[JellyAndroid (Android Tablets)](https://github.com/rghapro/JellyAndroid)**:
-- Edit charts right inside PeanutButter via **`Chord Chart (Jelly)...`**, supporting **ChordPro** and **MusicXML** (`.musicxml` / `.mxl`) import, multiple instrument-role chart variants per song, custom section-to-chart line bindings, **`Export .jellychart...`**, and per-song **Skip in Jelly Charts**.
-- Broadcast live section, bar-count (`Bar X/Y`), per-bar meter, key/transposition, and trimmed/split section-slice updates over the built-in Bonjour/WebSocket server (`Settings → Remote & Jelly`, with an optional separate **Require Charts Passcode (Jelly)**).
+- Edit charts right inside PeanutButter via **`Chord Chart (Jelly)...`** in a unified 2-tab floating editor (**`Edit & Map`** and **`Live Preview`**), supporting **ChordPro** (with plain-text section header detection, smart arrangement-following auto-mapping, 1-click track-section scaffolding, and 2-column PDF-to-ChordPro draft extraction), **PDF**, and **MusicXML** (`.musicxml` / `.mxl`) import, multiple instrument-role chart variants per song, auto-saving back to your Local/Cloud `.pbsong` library, **`Export .jellychart...`**, and per-song **Skip in Jelly Charts**.
+- Broadcast live section, bar-count (`Bar X/Y`), per-bar meter, key/transposition, and trimmed/split section-slice updates over the built-in Bonjour/WebSocket server (`Settings → Remote & Jelly`, with an optional separate **Require Charts Passcode (Jelly)**), and export `.jellypractice` multitrack practice bundles with baked AAC stems and PDF charts.
 - Keep your team's offline tablets up to date via **Jelly Cloud Mirror** (`Settings → Cloud & Updates → Sync Charts to Jelly Folder`), which mirrors `.jellyset` and `.jellychart` files to your connected cloud folder.
 
 ### MultiTracks Playback Migration
@@ -81,14 +81,14 @@ Use the built-in 4-step **Import from Playback...** wizard to read your local Mu
 - Drop `2/4`, `3/4`, `5/4`, `6/8`, `7/8`, `9/8`, `12/8`, or custom time signature changes onto any bar in **Song Sections** without splitting audio. Click accents, beat grid lines, measure numbers, and live transport badges update automatically.
 - Add **Mid-Song Key Changes** on the timeline in **Song Sections** to track natural modulations (updating active key readouts and crossfading linked Ambient Pads nearly instantaneously in `0.2s`) or enable **Pitch-Shift Audio** to render piecewise Rubber Band R3 key changes combined with global song transposition.
 - Add stemless **Click & Pad** items directly to a setlist, or insert **Blank Click Sections** and **Section-Mirrored Click Sections** (stems muted, Click, Guide, and Pad active) mid-song in two clicks.
-- Drag section handles to trim bars with full untrimmed timeline scrolling in **Edit Mode**, reorder or repeat sections in **Setlist / Song Map**, and save multiple named arrangements per song without modifying audio files.
+- Drag section handles to trim bars with full untrimmed timeline scrolling in **Edit Mode**, reorder or repeat sections in **Setlist / Song Map**, and save, rename, or manage multiple named arrangements per song (`Song Menu → Arrangement → Edit`) without modifying audio files.
 - Solo (`S`) overrides Mute (`M`) across tracks, buses, and the Ambient Pad Player (both live and in offline bounces), and re-enabling the Pad mid-fade-out smoothly reverses back in from its current gain.
 - On Overlap/Crossfade transitions, outgoing Click and Guide automatically mute on the overlap downbeat so two clicks and two voices never collide.
 - Enable **Announce Song** per song (with a **Preview** button in the Song Menu) to speak the song title (skipping standalone `(Live)` tags automatically) and current transposed key right before the count-in, or inside the previous song's end section ahead of AutoLink, Overlap, and Crossfade transitions.
 - Clear a song's MIDI automation cleanly with **Delete All MIDI Cues** (`Edit > MIDI Cues` menu, scoped strictly to the current song), while saved audio interface selections, bus routing, and stage signal channels persist reliably across app updates.
 - Drop raw stems into **Song Builder**, detect BPM automatically, and let `GuideSectionDetector` analyze your guide track to place `Intro`, `Verse`, `Chorus`, and `Bridge` markers.
-- Click any transport button, section control, fader, mute, or solo to map MIDI notes/CCs or Mac keyboard keys, with conflict reassignment prompts and **Reset to Defaults**.
-- Send `F-1` / `F#-1` ProPresenter playlist and item triggers on song start, broadcast 24 PPQN MIDI Beat Clock per destination, output SMPTE LTC timecode (`24` to `30` fps), and run a continuous 1 kHz Redundancy pilot tone on any free mono output.
+- Click any transport button, section control, fader, mute, or solo to map MIDI notes, CCs (with momentary footswitch release filtering), Program Changes (`PC`), or Mac keyboard keys, with conflict reassignment prompts and **Reset to Defaults**.
+- Send `F-1` / `F#-1` ProPresenter playlist and item triggers on song start, broadcast sub-millisecond 24 PPQN MIDI Beat Clock or per-device **Tap Tempo CC** bursts (ideal for wireless Bluetooth MIDI receivers), output SMPTE LTC timecode (`24` to `30` fps), and run a continuous 1 kHz Redundancy pilot tone on any free mono output.
 
 ---
 

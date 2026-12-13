@@ -498,8 +498,6 @@ public final class CustomSampleLibraryManager: ObservableObject, @unchecked Send
                     }
                 } else if !candidate.isSampled || AudioSampleBank.shared.hasSampledClicks {
                     return candidate
-                } else {
-                    return candidate
                 }
             }
             return .beep
@@ -1207,7 +1205,7 @@ public final class CustomSampleLibraryManager: ObservableObject, @unchecked Send
         sourceURL: URL?,
         cueKind: CustomGuideCueKind? = nil
     ) -> Bool {
-        guard var pack = guidePack(forId: packId) else { return false }
+        guard var pack = guidePack(forId: packId), !pack.isBundled else { return false }
         let key = AudioSampleBank.shared.normalizePhraseKey(phrase)
         guard !key.isEmpty else { return false }
         
@@ -1264,7 +1262,7 @@ public final class CustomSampleLibraryManager: ObservableObject, @unchecked Send
     }
 
     public func setCustomGuideCueKind(packId: String, phraseKey: String, kind: CustomGuideCueKind) {
-        guard var pack = guidePack(forId: packId) else { return }
+        guard var pack = guidePack(forId: packId), !pack.isBundled else { return }
         let key = AudioSampleBank.shared.normalizePhraseKey(phraseKey)
         guard !key.isEmpty,
               pack.phraseFiles[key] != nil,
@@ -1328,7 +1326,7 @@ public final class CustomSampleLibraryManager: ObservableObject, @unchecked Send
     
     public func renameGuidePack(id: String, newName: String) {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, var pack = guidePack(forId: id) else { return }
+        guard !trimmed.isEmpty, var pack = guidePack(forId: id), !pack.isBundled else { return }
         pack.name = trimmed
         writeGuideManifest(pack)
         VoiceCloneService.shared.invalidatePack(packId: id)
@@ -1336,7 +1334,7 @@ public final class CustomSampleLibraryManager: ObservableObject, @unchecked Send
     }
     
     public func deleteGuidePack(id: String) {
-        guard let pack = guidePack(forId: id) else { return }
+        guard let pack = guidePack(forId: id), !pack.isBundled else { return }
         AudioSampleBank.shared.invalidateCachedBuffers(matchingPathPrefix: pack.folderPath)
         VoiceCloneService.shared.invalidatePack(packId: id)
         try? FileManager.default.removeItem(at: pack.folderURL)

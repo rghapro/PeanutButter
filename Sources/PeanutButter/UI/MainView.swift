@@ -33,6 +33,7 @@ public struct MainView: View {
     @State private var isSettingsSheetPresented: Bool = false
     @State private var isFileImporterPresented: Bool = false
     @State private var statusMessage: String?
+    @State private var statusMessageGeneration: Int = 0
     
     // Drag-and-drop song reordering state
     @State private var draggedSong: Song?
@@ -402,7 +403,40 @@ public struct MainView: View {
                 }
                 .zIndex(50)
             }
+
+            if let msg = statusMessage, !msg.isEmpty {
+                let lower = msg.lowercased()
+                let isAlert = lower.contains("error") || lower.contains("fail") || lower.contains("warning") || lower.contains("unsupported")
+                VStack {
+                    Spacer()
+                    HStack(spacing: 7) {
+                        Image(systemName: isAlert ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(isAlert ? Color(red: 1.0, green: 0.62, blue: 0.22) : Color(red: 0.35, green: 0.88, blue: 0.55))
+                        Text(msg)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(
+                        Capsule()
+                            .fill(Color(red: 0.11, green: 0.12, blue: 0.14).opacity(0.95))
+                            .overlay(
+                                Capsule()
+                                    .stroke(isAlert ? Color(red: 1.0, green: 0.55, blue: 0.20).opacity(0.55) : Color.white.opacity(0.16), lineWidth: 1)
+                            )
+                            .shadow(color: Color.black.opacity(0.45), radius: 8, x: 0, y: 3)
+                    )
+                    .padding(.bottom, engine.isEditDrawerOpen ? 56 : 18)
+                }
+                .allowsHitTesting(false)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .zIndex(60)
+            }
         }
+        .animation(.easeInOut(duration: 0.2), value: statusMessage)
         .animation(.easeInOut(duration: 0.25), value: engine.audioDeviceBannerMessage)
         .animation(.easeInOut(duration: 0.25), value: updateManager.shouldShowTopBanner)
         .onAppear {
@@ -2086,6 +2120,13 @@ public struct MainView: View {
                                             .fill(coverGradient(for: index))
                                             .frame(width: cardWidth, height: 120)
                                     }
+
+                                    if !isActive {
+                                        RoundedRectangle(cornerRadius: 4)
+                                            .fill(Color.black.opacity(0.42))
+                                            .frame(width: cardWidth, height: 120)
+                                            .allowsHitTesting(false)
+                                    }
                                     
                                     if isTransposingThisSong || isDownloadingThisSong {
                                         VStack(spacing: 0) {
@@ -2245,13 +2286,13 @@ public struct MainView: View {
                                     HStack(spacing: 4) {
                                         Text(song.title)
                                             .font(.system(size: 16, weight: isActive ? .bold : .semibold))
-                                            .foregroundColor(isActive ? .white : Color(white: 0.70))
+                                            .foregroundColor(isActive ? .white : Color(white: 0.55))
                                             .lineLimit(1)
                                             .truncationMode(.tail)
                                         if !song.effectiveKey.isEmpty {
                                             Text("(\(song.effectiveKey))")
                                                 .font(.system(size: 16, weight: isActive ? .bold : .semibold))
-                                                .foregroundColor(isActive ? .white : Color(white: 0.70))
+                                                .foregroundColor(isActive ? .white : Color(white: 0.55))
                                                 .fixedSize(horizontal: true, vertical: false)
                                         }
                                     }
@@ -3352,6 +3393,8 @@ public struct MainView: View {
                 showStatus("Importing \(totalStems) \(totalStems == 1 ? "stem" : "stems")...")
                 Task { @MainActor in
                     await engine.addTracksConcurrentlyAsync(from: audioURLs) { done, total in
+                        guard engine.playbackState != .playing else { return }
+                        statusMessageGeneration &+= 1
                         statusMessage = "Importing stems (\(done)/\(total))..."
                     }
                     engine.ensureClickAndGuideTracksExist()
@@ -3395,12 +3438,19 @@ public struct MainView: View {
     }
     
     private func showStatus(_ msg: String) {
-        withAnimation {
+        let lower = msg.lowercased()
+        let isUrgent = lower.contains("error") || lower.contains("fail") || lower.contains("warning") || lower.contains("unsupported")
+        if engine.playbackState == .playing && !isUrgent {
+            return
+        }
+        statusMessageGeneration &+= 1
+        let gen = statusMessageGeneration
+        withAnimation(.easeInOut(duration: 0.18)) {
             statusMessage = msg
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
-            withAnimation {
-                if statusMessage == msg {
+            withAnimation(.easeInOut(duration: 0.18)) {
+                if statusMessageGeneration == gen {
                     statusMessage = nil
                 }
             }

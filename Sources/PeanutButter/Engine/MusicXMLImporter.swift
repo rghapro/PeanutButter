@@ -176,27 +176,46 @@ public enum MusicXMLImporter {
         try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: tempDir) }
 
+        do {
+            try PlaybackFileManager.validateZipArchive(
+                at: url,
+                maxUncompressedBytes: 64 * 1024 * 1024,
+                maxEntries: 512,
+                verifyContiguousLayoutAndStreams: false
+            )
+        } catch {
+            throw ImportError.mxlExtractionFailed(error.localizedDescription)
+        }
+
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
         process.arguments = ["-qq", "-o", url.path, "-d", tempDir.path]
         let errPipe = Pipe()
+        process.standardOutput = FileHandle.nullDevice
         process.standardError = errPipe
         try process.run()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
 
         guard process.terminationStatus == 0 else {
-            let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "exit \(process.terminationStatus)"
+            let errText = String(data: errData, encoding: .utf8) ?? "exit \(process.terminationStatus)"
             throw ImportError.mxlExtractionFailed(errText.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+
+        do {
+            try PlaybackFileManager.rejectSymlinksAndOutsideFiles(in: tempDir)
+        } catch {
+            throw ImportError.mxlExtractionFailed(error.localizedDescription)
         }
 
         let containerURL = tempDir.appendingPathComponent("META-INF/container.xml")
         if fm.fileExists(atPath: containerURL.path),
            let containerData = try? Data(contentsOf: containerURL),
-           let rootPath = parseMxlContainerRootfile(data: containerData) {
-            let candidate = tempDir.appendingPathComponent(rootPath)
-            if fm.fileExists(atPath: candidate.path), let data = try? Data(contentsOf: candidate) {
-                return (data, rootPath)
-            }
+           let rootPath = parseMxlContainerRootfile(data: containerData),
+           let candidate = PlaybackFileManager.containedFileURL(baseDirectory: tempDir, relativePath: rootPath),
+           fm.fileExists(atPath: candidate.path),
+           let data = try? Data(contentsOf: candidate) {
+            return (data, rootPath)
         }
 
         // Fallback: first .musicxml or .xml outside META-INF
@@ -259,6 +278,8 @@ private final class MusicXMLScanDelegate: NSObject, XMLParserDelegate {
     private var currentPartName = ""
 
     private var partCount = 0
+    private var isTimewiseRoot = false
+    private var firstPartId: String? = nil
     private var inFirstPart = false
     private var currentMeasureNumber = 0
     private var currentMeasureIsImplicit = false
@@ -281,8 +302,12 @@ private final class MusicXMLScanDelegate: NSObject, XMLParserDelegate {
     ) {
         let lower = elementName.lowercased()
         switch lower {
-        case "score-partwise", "score-timewise":
+        case "score-partwise":
             sawScoreRoot = true
+            isTimewiseRoot = false
+        case "score-timewise":
+            sawScoreRoot = true
+            isTimewiseRoot = true
         case "score-part":
             inScorePart = true
         case "part-name":
@@ -291,10 +316,18 @@ private final class MusicXMLScanDelegate: NSObject, XMLParserDelegate {
                 currentPartName = ""
             }
         case "part":
-            partCount += 1
-            inFirstPart = (partCount == 1)
+            if isTimewiseRoot {
+                let pid = attributeDict["id"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+                if firstPartId == nil, let pid, !pid.isEmpty {
+                    firstPartId = pid
+                }
+                inFirstPart = (firstPartId == nil || pid == firstPartId)
+            } else {
+                partCount += 1
+                inFirstPart = (partCount == 1)
+            }
         case "measure":
-            guard inFirstPart else { return }
+            guard isTimewiseRoot || inFirstPart else { return }
             let implicit = attributeDict["implicit"]?.lowercased() == "yes"
             let rawNumber = attributeDict["number"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if implicit || rawNumber == "0" {

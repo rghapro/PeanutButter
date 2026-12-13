@@ -2066,6 +2066,94 @@ public final class LibraryBrowserManager: ObservableObject {
         return updatedLocations
     }
 
+    /// Surgically updates only the chart fields (`chart`, `chartPdfData`, `chartVariants`, `skipInJellyCharts`)
+    /// and `charts/` sidecars on existing Local/Cloud Library `.pbsong` packages for `song`,
+    /// leaving stems, arrangements, sections, mix, and cues untouched.
+    @discardableResult
+    public func persistSongChartsToExistingLibraries(
+        song: Song,
+        cloudSongsDirOverride: URL? = nil,
+        localSongsDirOverride: URL? = nil
+    ) -> [String] {
+        let fm = FileManager.default
+        let rawTitle = song.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Untitled Song" : song.title
+        let fileName = Self.sanitizedPackageFilename(rawTitle, ext: "pbsong")
+
+        var updatedLocations: [String] = []
+        let decoder = JSONDecoder()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+
+        func updatePackage(at pkgURL: URL) -> Bool {
+            let songJsonURL = pkgURL.appendingPathComponent("song.json")
+            guard fm.fileExists(atPath: songJsonURL.path),
+                  let data = try? Data(contentsOf: songJsonURL),
+                  var meta = try? decoder.decode(SongPackageMetadata.self, from: data) else {
+                return false
+            }
+
+            let resolvedVariants = song.resolvedChartVariants
+            meta.chart = song.chart
+            meta.chartPdfData = song.chartPdfData
+            meta.chartVariants = resolvedVariants.isEmpty ? nil : resolvedVariants.map { variant in
+                var chartCopy = variant.chart
+                chartCopy.refreshRevisionHash()
+                return SongChartVariantMetadata(
+                    id: variant.id,
+                    name: variant.name,
+                    instrumentRole: variant.instrumentRole,
+                    sourceFormat: chartCopy.sourceFormat,
+                    isDefault: variant.isDefault,
+                    musicXmlFilename: chartCopy.musicXmlFilename,
+                    partNames: variant.partNames,
+                    revisionHash: chartCopy.revisionHash,
+                    hasPdf: variant.pdfData != nil && chartCopy.sourceFormat == .pdf,
+                    hasMusicXml: variant.musicXmlData != nil && chartCopy.sourceFormat == .musicXml
+                )
+            }
+            meta.skipInJellyCharts = song.skipInJellyCharts ? true : nil
+
+            do {
+                let encoded = try encoder.encode(meta)
+                try PlaybackFileManager.shared.coordinatedWriteData(encoded, to: songJsonURL)
+                try PlaybackFileManager.shared.writeChartVariantSidecars(for: song, into: pkgURL)
+                return true
+            } catch {
+                return false
+            }
+        }
+
+        let localDir = localSongsDirOverride ?? songsDirectory
+        let localMatch: URL = {
+            if localSongsDirOverride == nil,
+               let match = songs.first(where: { $0.source == .local && $0.title.caseInsensitiveCompare(rawTitle) == .orderedSame }) {
+                return match.url
+            }
+            return localDir.appendingPathComponent(fileName)
+        }()
+        if updatePackage(at: localMatch) {
+            updatedLocations.append("Local")
+        }
+
+        if let cloudDir = cloudSongsDirOverride ?? cloudSongsDirectory {
+            let cloudMatch: URL = {
+                if cloudSongsDirOverride == nil,
+                   let match = songs.first(where: { $0.source == .cloud && $0.title.caseInsensitiveCompare(rawTitle) == .orderedSame }) {
+                    return match.url
+                }
+                return cloudDir.appendingPathComponent(fileName)
+            }()
+            if updatePackage(at: cloudMatch) {
+                updatedLocations.append("Cloud")
+                if cloudSongsDirOverride == nil, let cloudRoot = cloudRootURL {
+                    JellyCloudMirror.shared.mirrorSongAsync(song, cloudRoot: cloudRoot)
+                }
+            }
+        }
+
+        return updatedLocations
+    }
+
     public func hasExistingLibraryCopy(for song: Song) -> Bool {
         let fm = FileManager.default
         let rawTitle = song.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Untitled Song" : song.title

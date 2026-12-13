@@ -1419,7 +1419,8 @@ public final class MultitrackAudioEngine: ObservableObject {
     private nonisolated static func decodeAndNormalizeStem(
         index: Int,
         from url: URL,
-        canonicalFormat: AVAudioFormat
+        canonicalFormat: AVAudioFormat,
+        compactInt16: Bool = false
     ) -> LoadedStemPayload? {
         let didStartScope = url.startAccessingSecurityScopedResource()
         defer {
@@ -1441,7 +1442,7 @@ public final class MultitrackAudioEngine: ObservableObject {
             PeanutButterLog.storage.error("Failed reading stem audio \(url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
             return nil
         }
-        let finalBuffer = PlaybackFileManager.normalizeBuffer(fileBuffer, to: canonicalFormat)
+        let finalBuffer = PlaybackFileManager.normalizeBuffer(fileBuffer, to: canonicalFormat, compactInt16: compactInt16)
         let trackName = url.deletingPathExtension().lastPathComponent
         let cat = StemCategory.category(for: trackName)
         let role: TrackRole = cat == .click ? .click : (cat == .guide ? .guide : .stem)
@@ -1525,6 +1526,7 @@ public final class MultitrackAudioEngine: ObservableObject {
     public func addTracksConcurrently(from fileURLs: [URL]) {
         guard !fileURLs.isEmpty else { return }
         let canonicalFormat = getCanonicalProcessingFormat()
+        let useCompact = shouldUseCompactInt16Buffers
 
         let count = fileURLs.count
         let box = UnsafeMutableBufferPointer<LoadedStemPayload?>.allocate(capacity: count)
@@ -1535,7 +1537,7 @@ public final class MultitrackAudioEngine: ObservableObject {
         }
 
         DispatchQueue.concurrentPerform(iterations: count) { idx in
-            box[idx] = Self.decodeAndNormalizeStem(index: idx, from: fileURLs[idx], canonicalFormat: canonicalFormat)
+            box[idx] = Self.decodeAndNormalizeStem(index: idx, from: fileURLs[idx], canonicalFormat: canonicalFormat, compactInt16: useCompact)
         }
 
         let orderedItems = (0..<count).compactMap { box[$0] }
@@ -1550,6 +1552,7 @@ public final class MultitrackAudioEngine: ObservableObject {
         guard !fileURLs.isEmpty else { return }
         let targetSongId = currentSong.id
         let formatBox = SendableFormatBox(format: getCanonicalProcessingFormat())
+        let useCompact = shouldUseCompactInt16Buffers
         let totalCount = fileURLs.count
 
         let decodedItems: [LoadedStemPayload] = await Task.detached(priority: .userInitiated) {
@@ -1565,7 +1568,7 @@ public final class MultitrackAudioEngine: ObservableObject {
                     let url = fileURLs[idx]
                     nextIdx += 1
                     group.addTask {
-                        Self.decodeAndNormalizeStem(index: idx, from: url, canonicalFormat: formatBox.format)
+                        Self.decodeAndNormalizeStem(index: idx, from: url, canonicalFormat: formatBox.format, compactInt16: useCompact)
                     }
                 }
 
@@ -1586,7 +1589,7 @@ public final class MultitrackAudioEngine: ObservableObject {
                         let url = fileURLs[idx]
                         nextIdx += 1
                         group.addTask {
-                            Self.decodeAndNormalizeStem(index: idx, from: url, canonicalFormat: formatBox.format)
+                            Self.decodeAndNormalizeStem(index: idx, from: url, canonicalFormat: formatBox.format, compactInt16: useCompact)
                         }
                     }
                 }
@@ -2010,22 +2013,39 @@ public final class MultitrackAudioEngine: ObservableObject {
         if currentSong.clickSource == .uploaded, let upClick = uploadedClickBuffers[currentSong.id] {
             let sr = upClick.format.sampleRate
             let totalFrames = Int(upClick.frameLength)
-            if sr > 0, totalFrames > 0, let ptr = upClick.floatChannelData?[0] {
+            if sr > 0, totalFrames > 0 {
                 let startF = max(0, Int((sourceSec - 0.08) * sr))
                 let endF = min(totalFrames, Int((sourceSec + 0.03) * sr))
                 var maxAmp: Float = 0.0
-                var idx = startF
-                while idx < endF {
-                    let a = abs(ptr[idx])
-                    if a > maxAmp {
-                        maxAmp = a
-                        if maxAmp >= 0.002 { break }
+                if let ptr = upClick.floatChannelData?[0] {
+                    var idx = startF
+                    while idx < endF {
+                        let a = abs(ptr[idx])
+                        if a > maxAmp {
+                            maxAmp = a
+                            if maxAmp >= 0.002 { break }
+                        }
+                        idx += 16
                     }
-                    idx += 16
-                }
-                if maxAmp < 0.002 {
-                    zeroAllClickMeters()
-                    return
+                    if maxAmp < 0.002 {
+                        zeroAllClickMeters()
+                        return
+                    }
+                } else if let i16Ptr = upClick.int16ChannelData?[0] {
+                    let scale = CompactPCMBuffer.peakScale(for: upClick) / 32767.0
+                    var idx = startF
+                    while idx < endF {
+                        let a = abs(Float(i16Ptr[idx])) * scale
+                        if a > maxAmp {
+                            maxAmp = a
+                            if maxAmp >= 0.002 { break }
+                        }
+                        idx += 16
+                    }
+                    if maxAmp < 0.002 {
+                        zeroAllClickMeters()
+                        return
+                    }
                 }
             }
         }
@@ -3206,25 +3226,11 @@ public final class MultitrackAudioEngine: ObservableObject {
     }
     
     func extractWaveformPeaks(from buffer: AVAudioPCMBuffer, samplesCount: Int) -> [Float] {
-        guard let channelData = buffer.floatChannelData?[0], buffer.frameLength > 0, samplesCount > 0 else {
+        guard buffer.frameLength > 0, samplesCount > 0 else {
             return Array(repeating: 0.1, count: max(1, samplesCount))
         }
-        
-        let totalFrames = Int(buffer.frameLength)
-        var peaks = [Float](repeating: 0.0, count: samplesCount)
-        
-        // SIMD-accelerated peak extraction via `vDSP_maxmgv` using floating-point frame bounds so 0..samplesCount spans 100% of audio
-        for bucket in 0..<samplesCount {
-            let startFrame = Int((Double(bucket) * Double(totalFrames)) / Double(samplesCount))
-            let endFrame = min(totalFrames, max(startFrame + 1, Int((Double(bucket + 1) * Double(totalFrames)) / Double(samplesCount))))
-            let count = endFrame - startFrame
-            if count > 0 {
-                var maxPeak: Float = 0.0
-                vDSP_maxmgv(channelData.advanced(by: startFrame), 1, &maxPeak, vDSP_Length(count))
-                peaks[bucket] = min(1.0, maxPeak)
-            }
-        }
-        return peaks
+        let peaks = PlaybackFileManager.extractPeaks(from: buffer, samplesCount: samplesCount)
+        return peaks.isEmpty ? Array(repeating: 0.1, count: max(1, samplesCount)) : peaks
     }
     
 }

@@ -31,6 +31,7 @@ BLOCKED_PREFIXES = (
     "Sources/PeanutButter/Resources/Audio/Click/",
     "Sources/PeanutButter/Resources/Audio/Dynamic Cues/",
     "Sources/PeanutButter/Resources/Audio/Song Sections/",
+    "Sources/PeanutButter/Resources/Audio/Guides/Rita/",
 )
 
 SECRET_PATTERNS = [

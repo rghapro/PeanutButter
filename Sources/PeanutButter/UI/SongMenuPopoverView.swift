@@ -47,6 +47,11 @@ public struct SongMenuPopoverView: View {
     @State private var renamePadPackText: String = ""
     @State private var renamePadPackError: String? = nil
     @FocusState private var focusedRenamePadPackId: String?
+    @State private var isEditingArrangements: Bool = false
+    @State private var renamingArrangementId: UUID? = nil
+    @State private var renameArrangementText: String = ""
+    @State private var renameArrangementError: String? = nil
+    @FocusState private var focusedRenameArrangementId: UUID?
     
     public init(
         engine: MultitrackAudioEngine,
@@ -265,6 +270,15 @@ public struct SongMenuPopoverView: View {
         onClose()
     }
     
+    private var hasPendingMainChanges: Bool {
+        guard !isPreAddMode else { return false }
+        let arrangementChanged = pendingArrangementId != targetSong.activeArrangementId
+        let formantChanged = pendingPreserveVocalFormants != targetSong.preserveVocalFormants
+        let transposeChanged = pendingTransposeSemitones != targetSong.transposeSemitones
+        let tempoChanged = abs(pendingTempoBPM - targetSong.bpm) > 0.005
+        return arrangementChanged || formantChanged || transposeChanged || tempoChanged
+    }
+
     // MARK: - Headers
     
     private var mainMenuHeader: some View {
@@ -299,9 +313,23 @@ public struct SongMenuPopoverView: View {
             Spacer()
             
             Button(action: handleDone) {
-                Text(isPreAddMode ? "Add" : "Done")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundColor(Color(red: 0.25, green: 0.65, blue: 1.0))
+                if isPreAddMode {
+                    Text("Add")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(Color(red: 0.25, green: 0.65, blue: 1.0))
+                } else if hasPendingMainChanges {
+                    Text("Update")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 4)
+                        .background(Color(red: 0.14, green: 0.56, blue: 1.0))
+                        .cornerRadius(6)
+                } else {
+                    Text("Done")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(Color(red: 0.25, green: 0.65, blue: 1.0))
+                }
             }
             .buttonStyle(.plain)
         }
@@ -313,6 +341,10 @@ public struct SongMenuPopoverView: View {
     private var arrangementSubmenuHeader: some View {
         HStack {
             Button(action: {
+                isEditingArrangements = false
+                renamingArrangementId = nil
+                renameArrangementError = nil
+                focusedRenameArrangementId = nil
                 withAnimation(.easeInOut(duration: 0.18)) {
                     currentScreen = .main
                 }
@@ -335,12 +367,51 @@ public struct SongMenuPopoverView: View {
             
             Spacer()
             
-            Button(action: handleDone) {
-                Text("Done")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundColor(Color(red: 0.25, green: 0.65, blue: 1.0))
+            if isPreAddMode {
+                Button(action: handleDone) {
+                    Text("Add")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(Color(red: 0.25, green: 0.65, blue: 1.0))
+                }
+                .buttonStyle(.plain)
+            } else if isEditingArrangements {
+                Button(action: {
+                    if let activeRenameId = renamingArrangementId {
+                        _ = commitArrangementRename(id: activeRenameId)
+                    }
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        isEditingArrangements = false
+                        renamingArrangementId = nil
+                        renameArrangementError = nil
+                        focusedRenameArrangementId = nil
+                    }
+                }) {
+                    Text("Done")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 4)
+                        .background(Color(red: 0.14, green: 0.56, blue: 1.0))
+                        .cornerRadius(6)
+                }
+                .buttonStyle(.plain)
+            } else if !targetSong.savedArrangements.isEmpty {
+                Button(action: {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        isEditingArrangements = true
+                        renameArrangementError = nil
+                    }
+                }) {
+                    Text("Edit")
+                        .font(.system(size: 14, weight: .regular))
+                        .foregroundColor(Color(red: 0.25, green: 0.65, blue: 1.0))
+                }
+                .buttonStyle(.plain)
+            } else {
+                Text("Edit")
+                    .font(.system(size: 14, weight: .regular))
+                    .foregroundColor(.clear)
             }
-            .buttonStyle(.plain)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
@@ -616,6 +687,20 @@ public struct SongMenuPopoverView: View {
             }
             
             // 2. CONTENT SECTION
+            let trackSummaryText: String = {
+                if targetSong.id == engine.currentSong.id {
+                    let count = engine.tracks.count
+                    return count == 0 ? "None" : "All (\(count))"
+                }
+                if let cached = engine.songBuffersCache[targetSong.id], !cached.isEmpty {
+                    return "All (\(cached.count))"
+                }
+                if let backup = engine.songTrackMetadataBackup[targetSong.id], !backup.isEmpty {
+                    return "All (\(backup.count))"
+                }
+                return isPreAddMode ? "All" : "None"
+            }()
+
             VStack(alignment: .leading, spacing: 5) {
                 sectionHeader("CONTENT")
                 
@@ -625,14 +710,9 @@ public struct SongMenuPopoverView: View {
                             .font(.system(size: 13, weight: .regular))
                             .foregroundColor(.white)
                         Spacer()
-                        HStack(spacing: 4) {
-                            Text(engine.tracks.isEmpty ? "None" : "All")
-                                .font(.system(size: 13, weight: .regular))
-                                .foregroundColor(Color(white: 0.55))
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundColor(Color(white: 0.40))
-                        }
+                        Text(trackSummaryText)
+                            .font(.system(size: 13, weight: .regular))
+                            .foregroundColor(Color(white: 0.55))
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 11)
@@ -1539,24 +1619,26 @@ public struct SongMenuPopoverView: View {
                 // 1. Default Arrangement Row (Always first, protected)
                 let isDefaultSelected = (pendingArrangementId == nil)
                 Button(action: {
-                    withAnimation(.easeInOut(duration: 0.15)) {
-                        pendingArrangementId = nil
-                        if isPreAddMode {
-                            let origBPM = targetSong.originalBPM > 0 ? targetSong.originalBPM : targetSong.bpm
-                            pendingTransposeSemitones = 0
-                            pendingTempoBPM = origBPM
-                            tempoInputText = Self.formatBPM(origBPM, minDecimals: Song.tempoDecimalPrecision(for: origBPM))
-                        }
+                    guard !isEditingArrangements else { return }
+                    pendingArrangementId = nil
+                    if isPreAddMode {
+                        let origBPM = targetSong.originalBPM > 0 ? targetSong.originalBPM : targetSong.bpm
+                        pendingTransposeSemitones = 0
+                        pendingTempoBPM = origBPM
+                        tempoInputText = Self.formatBPM(origBPM, minDecimals: Song.tempoDecimalPrecision(for: origBPM))
+                    }
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        currentScreen = .main
                     }
                 }) {
                     HStack {
                         Text("Default")
                             .font(.system(size: 13, weight: isDefaultSelected ? .bold : .regular))
-                            .foregroundColor(.white)
+                            .foregroundColor(isEditingArrangements ? Color(white: 0.55) : .white)
                         
                         Spacer()
                         
-                        if isDefaultSelected {
+                        if isDefaultSelected && !isEditingArrangements {
                             Image(systemName: "checkmark")
                                 .font(.system(size: 11, weight: .bold))
                                 .foregroundColor(Color(red: 0.25, green: 0.65, blue: 1.0))
@@ -1567,14 +1649,90 @@ public struct SongMenuPopoverView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(isEditingArrangements)
                 
                 // 2. User-Created Arrangements
-                ForEach(Array(targetSong.savedArrangements.enumerated()), id: \.element.id) { idx, arrangement in
+                ForEach(Array(targetSong.savedArrangements.enumerated()), id: \.element.id) { _, arrangement in
                     rowDivider
                     
                     let isSelected = (pendingArrangementId == arrangement.id)
-                    Button(action: {
-                        withAnimation(.easeInOut(duration: 0.15)) {
+                    let isRenamingThis = (isEditingArrangements && renamingArrangementId == arrangement.id)
+                    if isEditingArrangements {
+                        HStack(spacing: 10) {
+                            Button(action: {
+                                if pendingArrangementId == arrangement.id {
+                                    pendingArrangementId = nil
+                                }
+                                if renamingArrangementId == arrangement.id {
+                                    renamingArrangementId = nil
+                                    focusedRenameArrangementId = nil
+                                }
+                                renameArrangementError = nil
+                                engine.deleteSavedArrangement(id: arrangement.id, forSongIndex: effectiveSongIndex)
+                                if targetSong.savedArrangements.count <= 1 {
+                                    isEditingArrangements = false
+                                }
+                            }) {
+                                Image(systemName: "minus.circle.fill")
+                                    .font(.system(size: 16))
+                                    .foregroundColor(Color(red: 0.95, green: 0.28, blue: 0.30))
+                            }
+                            .buttonStyle(.plain)
+                            .help("Delete Arrangement")
+
+                            if isRenamingThis {
+                                TextField("Arrangement Name", text: $renameArrangementText)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 13))
+                                    .focused($focusedRenameArrangementId, equals: arrangement.id)
+                                    .onSubmit {
+                                        _ = commitArrangementRename(id: arrangement.id)
+                                    }
+                                    .onExitCommand {
+                                        renamingArrangementId = nil
+                                        renameArrangementError = nil
+                                        focusedRenameArrangementId = nil
+                                    }
+
+                                Spacer(minLength: 4)
+
+                                Button(action: {
+                                    _ = commitArrangementRename(id: arrangement.id)
+                                }) {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.system(size: 16))
+                                        .foregroundColor(Color(red: 0.25, green: 0.65, blue: 1.0))
+                                }
+                                .buttonStyle(.plain)
+                                .help("Save Name")
+                            } else {
+                                Text(arrangement.name)
+                                    .font(.system(size: 13, weight: isSelected ? .bold : .regular))
+                                    .foregroundColor(.white)
+                                    .lineLimit(1)
+
+                                Spacer()
+
+                                Button(action: {
+                                    renamingArrangementId = arrangement.id
+                                    renameArrangementText = arrangement.name
+                                    renameArrangementError = nil
+                                    DispatchQueue.main.async {
+                                        focusedRenameArrangementId = arrangement.id
+                                    }
+                                }) {
+                                    Image(systemName: "pencil")
+                                        .font(.system(size: 13, weight: .medium))
+                                        .foregroundColor(Color(white: 0.85))
+                                }
+                                .buttonStyle(.plain)
+                                .help("Rename Arrangement")
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, isRenamingThis ? 8 : 11)
+                    } else {
+                        Button(action: {
                             pendingArrangementId = arrangement.id
                             if isPreAddMode {
                                 if let t = arrangement.transposeSemitones {
@@ -1589,40 +1747,81 @@ public struct SongMenuPopoverView: View {
                                     tempoInputText = Self.formatBPM(b, minDecimals: Song.tempoDecimalPrecision(for: origBPM))
                                 }
                             }
-                        }
-                    }) {
-                        HStack {
-                            Text(arrangement.name)
-                                .font(.system(size: 13, weight: isSelected ? .bold : .regular))
-                                .foregroundColor(.white)
-                            
-                            Spacer()
-                            
-                            if isSelected {
-                                Image(systemName: "checkmark")
-                                    .font(.system(size: 11, weight: .bold))
-                                    .foregroundColor(Color(red: 0.25, green: 0.65, blue: 1.0))
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                currentScreen = .main
                             }
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 11)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .contextMenu {
-                        Button(role: .destructive) {
-                            if pendingArrangementId == arrangement.id {
-                                pendingArrangementId = nil
+                        }) {
+                            HStack {
+                                Text(arrangement.name)
+                                    .font(.system(size: 13, weight: isSelected ? .bold : .regular))
+                                    .foregroundColor(.white)
+                                
+                                Spacer()
+                                
+                                if isSelected {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 11, weight: .bold))
+                                        .foregroundColor(Color(red: 0.25, green: 0.65, blue: 1.0))
+                                }
                             }
-                            engine.deleteSavedArrangement(id: arrangement.id, forSongIndex: effectiveSongIndex)
-                        } label: {
-                            Label("Delete Arrangement", systemImage: "trash")
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 11)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            Button {
+                                isEditingArrangements = true
+                                renamingArrangementId = arrangement.id
+                                renameArrangementText = arrangement.name
+                                renameArrangementError = nil
+                                DispatchQueue.main.async {
+                                    focusedRenameArrangementId = arrangement.id
+                                }
+                            } label: {
+                                Label("Rename Arrangement", systemImage: "pencil")
+                            }
+                            Button(role: .destructive) {
+                                if pendingArrangementId == arrangement.id {
+                                    pendingArrangementId = nil
+                                }
+                                engine.deleteSavedArrangement(id: arrangement.id, forSongIndex: effectiveSongIndex)
+                            } label: {
+                                Label("Delete Arrangement", systemImage: "trash")
+                            }
                         }
                     }
                 }
             }
             .background(cardBackground)
             .cornerRadius(10)
+
+            if let err = renameArrangementError {
+                Text(err)
+                    .font(.system(size: 11))
+                    .foregroundColor(Color(red: 0.98, green: 0.45, blue: 0.48))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 4)
+            }
+        }
+    }
+
+    @discardableResult
+    private func commitArrangementRename(id: UUID) -> Bool {
+        let trimmed = renameArrangementText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.lowercased() != "default" else {
+            renameArrangementError = "Enter a valid arrangement name (cannot be Default)."
+            return false
+        }
+        let ok = engine.renameSavedArrangement(id: id, to: trimmed, forSongIndex: effectiveSongIndex)
+        if ok {
+            renamingArrangementId = nil
+            renameArrangementError = nil
+            focusedRenameArrangementId = nil
+            return true
+        } else {
+            renameArrangementError = "An arrangement with that name already exists."
+            return false
         }
     }
     

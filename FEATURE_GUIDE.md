@@ -166,7 +166,7 @@ Click **Edit** (top-right button, toggling to **Done**) to open the bottom **Edi
 - Insert a **Click Section** in the Song Map in either mode:
   - **Default Click:** A variable-bar vamp with Click, Guide, and Pad only (stems muted).
   - **Based on Section:** Mirrors an existing section's exact bar map, meter, and guide cues with backing stems silenced.
-- Save multiple named arrangements (`Sunday Acoustic`, `Short Set`) per song in **Song Menu → Arrangement**, while keeping the original `Default` chart untouched.
+- Save multiple named arrangements (`Sunday Acoustic`, `Short Set`) per song in **Song Menu → Arrangement**, and click **Edit** in the top-right of the Arrangements screen to rename or delete saved arrangements while keeping the original `Default` arrangement untouched. Selecting an arrangement returns to the Song Menu with a staged **Update** button.
 
 ---
 
@@ -253,7 +253,7 @@ Automate lighting, lyric slides, patch changes, and external gear across **8 col
 - Click a section's cue menu to **Copy MIDI Cues**, then jump to another section (e.g., `Chorus 2`) and choose **Paste & Auto-Adjust Velocity** (increments Note velocities `N+1, N+2...` continuing from the previous cue on the same bus for ProPresenter slide triggers) or **Paste Original Velocities**.
 - Push updated MIDI cues and ProPresenter settings back to the master `.pbsong` (Local or Cloud) or pull updates from the library via **Song Menu**.
 - Configure **Playlist** (`F-1`, Note `17`) and **Playlist Item** (`F#-1`, Note `18`) in **Song Menu** to trigger ProPresenter slides when a song starts.
-- In **Configure Buses, Routing, & MIDI... → MIDI Buses**, enable **MIDI Clock Out** and check your **Clock Target Devices** to output **24 PPQN MIDI Beat Clock** (`Start` `0xFA` / `Continue` `0xFB` / `Clock` `0xF8` / `Stop` `0xFC`) synchronized continuously with song tempo, mid-song meter/tempo changes, and post-song Continue Click.
+- In **Configure Buses, Routing, & MIDI... → MIDI Buses**, enable **MIDI Clock Out** and check your **Clock Target Devices**. Each selected destination can independently send either sub-millisecond batched **24 PPQN MIDI Beat Clock** (`Clock (0xF8)`, with `Start` `0xFA` / `Continue` `0xFB` / `Stop` `0xFC`) or **Tap Tempo CC** bursts (`Tap CC`, with per-device `Channel`, `CC` default `64`, `Taps` `2..8`, and a `Tap Now` test button for wireless Bluetooth MIDI hardware), switching seamlessly to the incoming song's tempo at the start of Overlap and Crossfade transitions.
 - Use **Mute MIDI** in the right sidebar to silence all outgoing MIDI cues.
 
 ---
@@ -293,11 +293,11 @@ Render full mixes offline faster than real time:
 4. Switch the Remote **Timeline Display** dropdown (saved per device) between **Waveform** (live color-banded canvas with tap-to-seek when stopped and tap-to-queue while playing), **Progress Bar**, or **None** for compact screens.
 
 ### Visual MIDI & Keyboard Mapping (`Edit → MIDI Mapping` / `Keyboard Mapping`)
-Click any highlighted control on screen (Transport buttons, Song cards `1–10`, Next/Prev Section, Pad toggle, Mute MIDI, Track/Bus Faders, Mutes, Solos), then press a keyboard key or send a MIDI Note/CC to bind it. Mapping a key or MIDI input already used elsewhere prompts you with **Keep Current** or **Reassign**. Use **Reset to Defaults** or **Delete All** anytime from the Keyboard Mapping panel.
+Click any highlighted control on screen (Transport buttons, Song cards `1–10`, Next/Prev Section, Pad toggle, Mute MIDI, Track/Bus Faders, Mutes, Solos), then press a keyboard key or send a MIDI Note, CC (momentary footswitch releases below `64` are ignored on toggle controls), or Program Change (`PC`) to bind it. Mapping a key or MIDI input already used elsewhere prompts you with **Keep Current** or **Reassign**. Use **Reset to Defaults** or **Delete All** anytime from the Keyboard Mapping panel.
 
 ### Software Updates & Builds
 - Open **Quick Settings (`≡`) → Check for Updates...** or **Settings (`Cmd + ,`) → Cloud & Updates → Check for Updates...** (or let the automatic startup check notify you) to download, verify (`Developer ID` + notarization), and install new GitHub Releases in place. If launched from `Downloads`, PeanutButter also offers to move itself into `/Applications`.
-- Developer builds run with `./build.sh --dev` automatically stamp `-dev.N` build numbers (`1.5.0-dev.1`), while GitHub Releases ship as universal notarized `.dmg` and `.zip` packages.
+- Developer builds run with `./build.sh --dev` automatically stamp `-dev.N` build numbers (`1.7.0-dev.1`), while GitHub Releases ship as universal notarized `.dmg` and `.zip` packages.
 
 ### Default Keyboard Shortcuts Reference
 
@@ -335,5 +335,5 @@ Pair PeanutButter with **[Jelly (iPadOS)](https://github.com/rghapro/Jelly)** or
 
 - **Live Wireless Chart Sync (`Settings (Cmd + ,) → Remote & Jelly`):** Shares the built-in Bonjour (`_peanutbutter._tcp`) WebSocket server with an optional separate **Require Charts Passcode (Jelly)** lock and live connected client count.
 - **Real-Time Follow & Bar-Accurate Sync:** Broadcasts active song, transposed key, section index, exact `Bar X/Y` pill progress (`startBar` and `barCount`), and per-bar odd-meter updates (such as `2/4`, `5/4`, or `6/8` bars from the beat grid), as well as trimmed and split section slices (`1ST HALF`, `2ND HALF`, or custom line ranges).
-- **Song Chart Editor (`Song Card ... → Chord Chart (Jelly)...`):** Author or paste **ChordPro** charts, or import **MusicXML** (`.musicxml` / `.mxl`) scores, create multiple **Chart Variants** per song tagged by instrument role (e.g., Piano, Acoustic, Electric, Vocals), configure **Section Bindings** with custom `Lines` ranges, export a standalone chart via **`Export .jellychart...`**, or toggle **Skip in Jelly Charts** in the Song Menu for bumpers and Click & Pad items.
+- **Song Chart Editor (`Song Card ... → Chord Chart (Jelly)...`):** Author or paste **ChordPro** charts in the unified 2-tab floating editor (**`Edit & Map`** and **`Live Preview`**) with automatic plain-text section header detection, smart arrangement-following auto-mapping in the **`Track Sections`** sidebar (`Auto`, `First Half`, `Second Half`, or custom line ranges), 1-click track-section scaffolding, and 2-column PDF-to-ChordPro draft extraction. You can also import **PDF** charts or **MusicXML** (`.musicxml` / `.mxl`) scores, create multiple **Chart Variants** per song tagged by instrument role (automatically persisted to your Local/Cloud `.pbsong` library), export a standalone chart via **`Export .jellychart...`**, export multitrack **`.jellypractice`** bundles (including `pdfs/` and `variant_pdfs/`), or toggle **Skip in Jelly Charts** in the Song Menu.
 - **Jelly Cloud Mirror & `.jellyset` Sync:** Click **Sync Charts to Jelly Folder** in **Settings (`Cmd + ,`) → Cloud & Updates** to automatically mirror your setlist (`.jellyset`) and chart (`.jellychart` / `.pdf`) files into your connected cloud folder for offline tablets.

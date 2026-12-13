@@ -2233,9 +2233,26 @@ public final class PlaybackImporter {
                 }
             }
             
-            let sections = arrPK.map { fetchSections(db: db, arrangementPK: $0, sectionMetaMap: sectionMetaMap, bpm: bpm) } ?? []
             let timeSignatures = parseTimeSignaturesJSON(timeSignaturesData)
-            let initialTS = timeSignatures.first ?? PlaybackTimeSigEntry(time: 0.0, numerator: 4, denominator: 4)
+            let initialTS: PlaybackTimeSigEntry = {
+                if let first = timeSignatures.first {
+                    return first
+                }
+                if let mapped = timeSigMap[storedTimeSigId] {
+                    return PlaybackTimeSigEntry(time: 0.0, numerator: mapped.num, denominator: mapped.den)
+                }
+                return PlaybackTimeSigEntry(time: 0.0, numerator: 4, denominator: 4)
+            }()
+            let sections = arrPK.map {
+                fetchSections(
+                    db: db,
+                    arrangementPK: $0,
+                    sectionMetaMap: sectionMetaMap,
+                    bpm: bpm,
+                    timeSigNum: initialTS.numerator,
+                    timeSigDen: initialTS.denominator
+                )
+            } ?? []
             
             let (defaultSections, rawSavedArrangements, activeArrangementId, arrTrackNamesById) = buildArrangements(
                 db: db,
@@ -2246,6 +2263,7 @@ public final class PlaybackImporter {
                 snapshotsData: arrangementSnapshotsData,
                 sectionMetaMap: sectionMetaMap,
                 bpm: bpm,
+                timeSigNum: initialTS.numerator,
                 timeSigDen: initialTS.denominator,
                 songsDirURL: songsDirURL,
                 contentTypeId: contentTypeId,
@@ -2978,6 +2996,7 @@ public final class PlaybackImporter {
         snapshotsData: Data?,
         sectionMetaMap: [Int64: (title: String, abbr: String)],
         bpm: Double,
+        timeSigNum: Int = 4,
         timeSigDen: Int = 4,
         songsDirURL: URL? = nil,
         contentTypeId: Int64 = 0,
@@ -3013,7 +3032,7 @@ public final class PlaybackImporter {
                 let rawTitle = (columnString(stmt, 2) ?? "Default").trimmingCharacters(in: .whitespacesAndNewlines)
                 let secs = (pk == workingArrPK && !workingSections.isEmpty)
                     ? workingSections
-                    : fetchSections(db: db, arrangementPK: pk, sectionMetaMap: sectionMetaMap, bpm: bpm)
+                    : fetchSections(db: db, arrangementPK: pk, sectionMetaMap: sectionMetaMap, bpm: bpm, timeSigNum: timeSigNum, timeSigDen: timeSigDen)
 
                 if zid == 0 && defaultSecsFromTable == nil {
                     defaultSecsFromTable = secs
@@ -3059,10 +3078,12 @@ public final class PlaybackImporter {
            let snapshots = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
            !snapshots.isEmpty {
             var durationByAudioStart: [Int: TimeInterval] = [:]
+            var defaultStartDurationPairs: [(start: TimeInterval, duration: TimeInterval, name: String)] = []
             if let defSecs = defaultSecsFromTable {
                 for sec in defSecs {
                     let key = Int((sec.baseAudioStartTime * 100.0).rounded())
                     durationByAudioStart[key] = sec.baseDuration
+                    defaultStartDurationPairs.append((sec.baseAudioStartTime, sec.baseDuration, sec.name))
                 }
             }
             if let defSnap = snapshots.first(where: { ($0["isDefault"] as? Bool) == true }),
@@ -3075,11 +3096,14 @@ public final class PlaybackImporter {
                     let key = Int((s * 100.0).rounded())
                     if durationByAudioStart[key] == nil {
                         durationByAudioStart[key] = dur
+                        let pid = (defRawSecs[idx]["partID"] as? NSNumber)?.int64Value ?? 0
+                        let title = sectionMetaMap[pid]?.title ?? ""
+                        defaultStartDurationPairs.append((s, dur, title))
                     }
                 }
             }
 
-            let secPerBar = (60.0 / max(20.0, bpm)) * 4.0
+            let secPerBar = (60.0 / max(20.0, bpm)) * (4.0 / Double(max(1, timeSigDen))) * Double(max(1, timeSigNum))
             for snap in snapshots {
                 let snapId = (snap["id"] as? NSNumber)?.int64Value ?? 0
                 let isDef = (snap["isDefault"] as? Bool) ?? false
@@ -3096,29 +3120,52 @@ public final class PlaybackImporter {
                     parsedSections = defFromTable
                 } else if let rawSecs = snap["sections"] as? [[String: Any]] {
                     let snapEnd = (snap["endTime"] as? Double) ?? 0.0
-                    var cursorTime: TimeInterval = 0.0
-                    var currentMeasure = 1
-                    var built: [SongSection] = []
-                    for idx in 0..<rawSecs.count {
-                        let raw = rawSecs[idx]
+                    let snapTempo = (snap["tempo"] as? Double)
+                    let rawItems: [(partId: Int64, name: String, start: TimeInterval, trimStart: TimeInterval, trimEnd: TimeInterval)] = rawSecs.map { raw in
                         let editedPartId = (raw["editedPartID"] as? NSNumber)?.int64Value
                             ?? (raw["editedSectionTypeID"] as? NSNumber)?.int64Value
                             ?? (raw["editedPartId"] as? NSNumber)?.int64Value
                             ?? 0
                         let rawPartId = (raw["partID"] as? NSNumber)?.int64Value ?? 0
                         let partId = editedPartId > 0 ? editedPartId : rawPartId
-                        let origStart = (raw["startTime"] as? Double) ?? 0.0
-                        let trimStart = max(0.0, (raw["startTimeTrimOffset"] as? Double) ?? 0.0)
-                        let trimEnd = max(0.0, (raw["endTimeTrimOffset"] as? Double) ?? 0.0)
-                        let key = Int((origStart * 100.0).rounded())
-                        let fallbackNext = (idx + 1 < rawSecs.count) ? ((rawSecs[idx + 1]["startTime"] as? Double) ?? snapEnd) : snapEnd
-                        let origDur = durationByAudioStart[key] ?? max(0.1, fallbackNext - origStart)
-                        let effectiveDur = max(0.1, origDur - trimStart - trimEnd)
-                        let bars = max(1, Int((effectiveDur / secPerBar).rounded()))
                         let meta = sectionMetaMap[partId]
                         let name = meta?.title ?? "Section"
-                        built.append(SongSection(
+                        return (
+                            partId: partId,
                             name: name,
+                            start: (raw["startTime"] as? Double) ?? 0.0,
+                            trimStart: max(0.0, (raw["startTimeTrimOffset"] as? Double) ?? 0.0),
+                            trimEnd: max(0.0, (raw["endTimeTrimOffset"] as? Double) ?? 0.0)
+                        )
+                    }
+                    let scale = Self.snapshotTempoScaleToOriginal(
+                        rawStartsAndNames: rawItems.map { ($0.start, $0.name) },
+                        defaultStartDurationPairs: defaultStartDurationPairs,
+                        snapshotBPM: snapTempo,
+                        originalBPM: bpm
+                    )
+                    let scaledEnd = snapEnd * scale
+                    var cursorTime: TimeInterval = 0.0
+                    var currentMeasure = 1
+                    var built: [SongSection] = []
+                    for idx in 0..<rawItems.count {
+                        let item = rawItems[idx]
+                        let rawOrigStart = item.start * scale
+                        let trimStart = item.trimStart * scale
+                        let trimEnd = item.trimEnd * scale
+                        let fallbackNext = (idx + 1 < rawItems.count) ? (rawItems[idx + 1].start * scale) : scaledEnd
+                        let matched = Self.lookupSnapshotDefaultMatch(
+                            forAudioStart: rawOrigStart,
+                            durationByAudioStart: durationByAudioStart,
+                            defaultPairs: defaultStartDurationPairs
+                        )
+                        let origStart = matched?.snappedStart ?? rawOrigStart
+                        let origDur = matched?.duration ?? max(0.1, fallbackNext - origStart)
+                        let effectiveDur = max(0.1, origDur - trimStart - trimEnd)
+                        let bars = max(1, Int((effectiveDur / secPerBar).rounded()))
+                        let meta = sectionMetaMap[item.partId]
+                        built.append(SongSection(
+                            name: item.name,
                             abbreviation: meta?.abbr,
                             startTime: cursorTime,
                             audioStartTime: origStart + trimStart,
@@ -3296,6 +3343,76 @@ public final class PlaybackImporter {
         return (resolvedDefault, saved, activeId, combinedTrackNamesById)
     }
 
+    /// Computes the multiplier needed to convert Playback snapshot timestamps (which may be saved at a shifted BPM)
+    /// back into original-tempo audio seconds matching `Default`.
+    static func snapshotTempoScaleToOriginal(
+        rawStartsAndNames: [(start: TimeInterval, name: String)],
+        defaultStartDurationPairs: [(start: TimeInterval, duration: TimeInterval, name: String)],
+        snapshotBPM: Double?,
+        originalBPM: Double
+    ) -> Double {
+        if let snapBPM = snapshotBPM, snapBPM > 20.0, originalBPM > 20.0, abs(snapBPM - originalBPM) > 0.05 {
+            return snapBPM / originalBPM
+        }
+        guard !defaultStartDurationPairs.isEmpty, rawStartsAndNames.count >= 2 else {
+            return 1.0
+        }
+
+        func countAligned(scale: Double) -> Int {
+            var hits = 0
+            for item in rawStartsAndNames where item.start > 0.25 {
+                let candidate = item.start * scale
+                if defaultStartDurationPairs.contains(where: { abs($0.start - candidate) <= 0.25 }) {
+                    hits += 1
+                }
+            }
+            return hits
+        }
+
+        let unscaledHits = countAligned(scale: 1.0)
+        let nonZeroCount = rawStartsAndNames.filter { $0.start > 0.25 }.count
+        if nonZeroCount == 0 || unscaledHits >= max(2, nonZeroCount - 1) {
+            return 1.0
+        }
+
+        // Infer ratio from the first non-zero section whose name matches a Default section
+        for item in rawStartsAndNames where item.start > 0.25 {
+            let norm = item.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            for def in defaultStartDurationPairs where def.start > 0.25 && def.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == norm {
+                let candidateScale = def.start / item.start
+                guard candidateScale >= 0.5 && candidateScale <= 2.0 && abs(candidateScale - 1.0) > 0.005 else { continue }
+                let scaledHits = countAligned(scale: candidateScale)
+                if scaledHits >= max(3, unscaledHits + 2) {
+                    return candidateScale
+                }
+            }
+        }
+        return 1.0
+    }
+
+    /// Looks up the matching `Default` start/duration for a snapshot's `audioStartTime` within `0.25s`.
+    static func lookupSnapshotDefaultMatch(
+        forAudioStart target: TimeInterval,
+        durationByAudioStart: [Int: TimeInterval],
+        defaultPairs: [(start: TimeInterval, duration: TimeInterval, name: String)]
+    ) -> (snappedStart: TimeInterval, duration: TimeInterval)? {
+        let exactKey = Int((target * 100.0).rounded())
+        if let dur = durationByAudioStart[exactKey] {
+            let snapped = defaultPairs.first(where: { abs($0.start - target) < 0.02 })?.start ?? target
+            return (snapped, dur)
+        }
+        var best: (snappedStart: TimeInterval, duration: TimeInterval)? = nil
+        var bestDist = 0.25
+        for pair in defaultPairs {
+            let dist = abs(pair.start - target)
+            if dist < bestDist {
+                bestDist = dist
+                best = (pair.start, pair.duration)
+            }
+        }
+        return best
+    }
+
     // MARK: - Recover Saved Arrangements Across All ZSONG Rows
 
     private func fetchAllSavedArrangementsByContentKey(
@@ -3304,11 +3421,25 @@ public final class PlaybackImporter {
         songsDirURL: URL? = nil,
         padTitleMap: [Int64: String] = [:]
     ) -> [String: (song: PlaybackUniqueSong, arrangements: [SavedArrangement], trackNamesById: [UUID: String])] {
+        let hasTimeSignaturesCol: Bool = {
+            var infoStmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "PRAGMA table_info(ZSONG)", -1, &infoStmt, nil) == SQLITE_OK else { return false }
+            defer { sqlite3_finalize(infoStmt) }
+            while sqlite3_step(infoStmt) == SQLITE_ROW {
+                if let colName = columnString(infoStmt, 1),
+                   colName.caseInsensitiveCompare("ZTIMESIGNATURESDATA") == .orderedSame {
+                    return true
+                }
+            }
+            return false
+        }()
+        let tsExpr = hasTimeSignaturesCol ? "ZTIMESIGNATURESDATA" : "NULL"
         let sql = """
         SELECT Z_PK, COALESCE(ZTITLE, ''), COALESCE(ZARTISTNAME, ''),
                COALESCE(ZCONTENTID, 0), COALESCE(ZCONTENTTYPEID, 0),
                COALESCE(ZBPM, 120.0), COALESCE(ZWORKINGCOPYARRANGEMENTID, 0),
-               ZSTOREDARRANGEMENTSNAPSHOTS, COALESCE(ZSTOREDBEHAVIORTYPE, 0)
+               ZSTOREDARRANGEMENTSNAPSHOTS, COALESCE(ZSTOREDBEHAVIORTYPE, 0),
+               \(tsExpr)
         FROM ZSONG
         """
         var stmt: OpaquePointer?
@@ -3327,15 +3458,26 @@ public final class PlaybackImporter {
             let workingArrId = sqlite3_column_int64(stmt, 6)
             let snapshotsData = columnData(stmt, 7)
             let behaviorType = sqlite3_column_int64(stmt, 8)
+            let timeSignaturesData = columnData(stmt, 9)
 
             if Self.isClickAndPadSong(contentTypeId: contentTypeId, storedBehaviorType: behaviorType) {
                 continue
             }
 
             let bpm = bpmRaw > 0 ? bpmRaw : 120.0
+            let initialTS = parseTimeSignaturesJSON(timeSignaturesData).first ?? PlaybackTimeSigEntry(time: 0.0, numerator: 4, denominator: 4)
             let contentKey = Self.makeContentKey(contentTypeId: contentTypeId, contentId: contentId, title: title, artist: artist)
             let arrPK = resolveWorkingArrangementPK(db: db, songPK: songPK, workingArrId: workingArrId)
-            let sections = arrPK.map { fetchSections(db: db, arrangementPK: $0, sectionMetaMap: sectionMetaMap, bpm: bpm) } ?? []
+            let sections = arrPK.map {
+                fetchSections(
+                    db: db,
+                    arrangementPK: $0,
+                    sectionMetaMap: sectionMetaMap,
+                    bpm: bpm,
+                    timeSigNum: initialTS.numerator,
+                    timeSigDen: initialTS.denominator
+                )
+            } ?? []
             let (_, savedArrangements, _, arrTrackNames) = buildArrangements(
                 db: db,
                 songPK: songPK,
@@ -3345,6 +3487,8 @@ public final class PlaybackImporter {
                 snapshotsData: snapshotsData,
                 sectionMetaMap: sectionMetaMap,
                 bpm: bpm,
+                timeSigNum: initialTS.numerator,
+                timeSigDen: initialTS.denominator,
                 songsDirURL: songsDirURL,
                 contentTypeId: contentTypeId,
                 contentId: contentId,
@@ -3664,7 +3808,9 @@ public final class PlaybackImporter {
         db: OpaquePointer,
         arrangementPK: Int64,
         sectionMetaMap: [Int64: (title: String, abbr: String)],
-        bpm: Double
+        bpm: Double,
+        timeSigNum: Int = 4,
+        timeSigDen: Int = 4
     ) -> [SongSection] {
         var sections: [SongSection] = []
         var stmt: OpaquePointer?
@@ -3686,7 +3832,7 @@ public final class PlaybackImporter {
         
         var cursorTime: TimeInterval = 0.0
         var currentMeasure = 1
-        let secPerBar = (60.0 / max(20.0, bpm)) * 4.0
+        let secPerBar = (60.0 / max(20.0, bpm)) * (4.0 / Double(max(1, timeSigDen))) * Double(max(1, timeSigNum))
         
         while sqlite3_step(stmt) == SQLITE_ROW {
             let typeId = sqlite3_column_int64(stmt, 0)

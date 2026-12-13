@@ -18,6 +18,41 @@ public struct MIDIOutputDestination: Identifiable, Hashable, Sendable {
     }
 }
 
+/// Synchronization mode for MIDI Clock Out
+public enum MIDIClockMode: String, CaseIterable, Codable, Sendable {
+    case beatClock = "beatClock"
+    case tapTempoCC = "tapTempoCC"
+}
+
+/// Per-device configuration for MIDI Clock Out (continuous 24 PPQN Beat Clock vs. Tap Tempo CC burst)
+public struct MIDIClockDeviceConfig: Codable, Equatable, Sendable {
+    public var mode: MIDIClockMode
+    public var channel: Int
+    public var ccNumber: Int
+    public var burstCount: Int
+
+    public init(
+        mode: MIDIClockMode = .beatClock,
+        channel: Int = 1,
+        ccNumber: Int = 64,
+        burstCount: Int = 4
+    ) {
+        self.mode = mode
+        self.channel = max(1, min(16, channel))
+        self.ccNumber = max(0, min(127, ccNumber))
+        self.burstCount = max(2, min(8, burstCount))
+    }
+
+    public func clamped() -> MIDIClockDeviceConfig {
+        MIDIClockDeviceConfig(
+            mode: mode,
+            channel: max(1, min(16, channel)),
+            ccNumber: max(0, min(127, ccNumber)),
+            burstCount: max(2, min(8, burstCount))
+        )
+    }
+}
+
 /// CoreMIDI Output Engine that discovers connected MIDI output devices, exposes Virtual MIDI Sources,
 /// and transmits MIDI Cues & ProPresenter Playlist/Item triggers across the 8 MultiTracks Playback buses.
 public final class MIDICueEngine: ObservableObject, @unchecked Sendable {
@@ -36,7 +71,12 @@ public final class MIDICueEngine: ObservableObject, @unchecked Sendable {
     }
     
     /// Optional per-bus MIDI output destination override (defaults to `nil` = use `selectedDestinationID`)
-    @Published public var busDestinationOverrides: [MIDIBus: String] = [:]
+    @Published public var busDestinationOverrides: [MIDIBus: String] = [:] {
+        didSet {
+            let rawMap = Dictionary(uniqueKeysWithValues: busDestinationOverrides.map { ($0.key.rawValue, $0.value) })
+            UserDefaults.standard.set(rawMap, forKey: "PeanutButter_MIDIBusDestinationOverrides")
+        }
+    }
     
     /// Per-bus mute/disable state: disabled buses hide their cues on the timeline and do not transmit MIDI
     @Published public var disabledBuses: Set<MIDIBus> = [] {
@@ -64,12 +104,18 @@ public final class MIDICueEngine: ObservableObject, @unchecked Sendable {
             map[bus] = Int(bus.defaultChannel)
         }
         return map
-    }()
+    }() {
+        didSet {
+            let rawMap = Dictionary(uniqueKeysWithValues: busChannels.map { ($0.key.rawValue, max(1, min(16, $0.value))) })
+            UserDefaults.standard.set(rawMap, forKey: "PeanutButter_MIDIBusChannels")
+        }
+    }
     
     /// Enables transmitting 24 PPQN MIDI Beat Clock (`0xF8`) + Start/Continue/Stop (`0xFA`/`0xFB`/`0xFC`)
     @Published public var isMIDIClockEnabled: Bool = false {
         didSet {
             UserDefaults.standard.set(isMIDIClockEnabled, forKey: "PeanutButter_MIDIClockEnabled")
+            invalidateClockSyncCache()
             if !isMIDIClockEnabled {
                 stopMIDIClock()
             }
@@ -81,14 +127,87 @@ public final class MIDICueEngine: ObservableObject, @unchecked Sendable {
         didSet {
             UserDefaults.standard.set(Array(midiClockDestinationIDs), forKey: "PeanutButter_MIDIClockDestinationIDs")
             let snapshot = midiClockDestinationIDs
+            invalidateClockSyncCache()
             clockQueue.async { [weak self] in
-                self?.clockTargetIDs = snapshot
+                self?.updateMIDIClockDestinationsLocked(to: snapshot)
+            }
+        }
+    }
+
+    /// Per-destination MIDI Clock / Tap Tempo configuration keyed by `MIDIOutputDestination.id`
+    @Published public var midiClockDeviceConfigs: [String: MIDIClockDeviceConfig] = [:] {
+        didSet {
+            if let encoded = try? JSONEncoder().encode(midiClockDeviceConfigs) {
+                UserDefaults.standard.set(encoded, forKey: "PeanutButter_MIDIClockDeviceConfigs")
+            }
+            let snapshot = midiClockDeviceConfigs
+            invalidateClockSyncCache()
+            clockQueue.async { [weak self] in
+                self?.updateClockDeviceConfigsLocked(to: snapshot)
+            }
+        }
+    }
+
+    /// Clock synchronization mode: continuous 24 PPQN Beat Clock (`0xF8`) or Tap Tempo CC burst
+    @Published public var midiClockMode: MIDIClockMode = .beatClock {
+        didSet {
+            UserDefaults.standard.set(midiClockMode.rawValue, forKey: "PeanutButter_MIDIClockMode")
+            let newMode = midiClockMode
+            invalidateClockSyncCache()
+            clockQueue.async { [weak self] in
+                self?.switchClockModeLocked(to: newMode)
+            }
+        }
+    }
+
+    /// 1-based MIDI channel (1..16) used for Tap Tempo CC bursts
+    @Published public var tapTempoChannel: Int = 1 {
+        didSet {
+            let clamped = max(1, min(16, tapTempoChannel))
+            if clamped != tapTempoChannel {
+                tapTempoChannel = clamped
+                return
+            }
+            UserDefaults.standard.set(clamped, forKey: "PeanutButter_TapTempoChannel")
+            clockQueue.async { [weak self] in
+                self?.clockTapChannel = clamped
+            }
+        }
+    }
+
+    /// MIDI CC number (0..127) used for Tap Tempo CC bursts (Helix uses CC 64)
+    @Published public var tapTempoCCNumber: Int = 64 {
+        didSet {
+            let clamped = max(0, min(127, tapTempoCCNumber))
+            if clamped != tapTempoCCNumber {
+                tapTempoCCNumber = clamped
+                return
+            }
+            UserDefaults.standard.set(clamped, forKey: "PeanutButter_TapTempoCCNumber")
+            clockQueue.async { [weak self] in
+                self?.clockTapCCNumber = clamped
+            }
+        }
+    }
+
+    /// Number of quarter-note tap pulses (2..8) sent per Tap Tempo burst
+    @Published public var tapTempoBurstCount: Int = 4 {
+        didSet {
+            let clamped = max(2, min(8, tapTempoBurstCount))
+            if clamped != tapTempoBurstCount {
+                tapTempoBurstCount = clamped
+                return
+            }
+            UserDefaults.standard.set(clamped, forKey: "PeanutButter_TapTempoBurstCount")
+            clockQueue.async { [weak self] in
+                self?.clockTapBurstCount = clamped
             }
         }
     }
     
     private var midiClient: MIDIClientRef = 0
     private var outputPort: MIDIPortRef = 0
+    private var clockOutputPort: MIDIPortRef = 0
     private var masterVirtualSource: MIDIEndpointRef = 0
     private var busVirtualSources: [MIDIBus: MIDIEndpointRef] = [:]
     private let queue = DispatchQueue(label: "com.peanutbutter.midicueengine", qos: .userInteractive)
@@ -98,9 +217,44 @@ public final class MIDICueEngine: ObservableObject, @unchecked Sendable {
     private var clockTimer: DispatchSourceTimer?
     private var isClockRunning: Bool = false
     private var clockBPM: Double = 120.0
-    private var nextPulseHostTime: UInt64 = 0
+    private var anchorHostTime: UInt64 = 0
+    private var pulseIndex: UInt64 = 0
+    private var virtualNextPulseIndex: UInt64 = 0
+    private var lastScheduledPulseHostTime: UInt64 = 0
+    private var lastTempoUpdateHostTime: UInt64 = 0
     private var clockTargetIDs: Set<String> = []
     private var clockEndpointsCache: [MIDIOutputDestination] = []
+    private var clockMode: MIDIClockMode = .beatClock
+    private var clockTapChannel: Int = 1
+    private var clockTapCCNumber: Int = 64
+    private var clockTapBurstCount: Int = 4
+
+    // Tap Tempo CC burst scheduler state (mutated only on `clockQueue`)
+    private struct ActiveTapBurstState {
+        let destinationID: String
+        let config: MIDIClockDeviceConfig
+        let anchorHostTime: UInt64
+        let bpm: Double
+        var nextHardwareIndex: Int = 0
+        var nextVirtualIndex: Int = 0
+    }
+
+    private var clockDeviceConfigs: [String: MIDIClockDeviceConfig] = [:]
+    private var tapBurstTimer: DispatchSourceTimer?
+    private var tapDebounceWorkItem: DispatchWorkItem?
+    private var activeTapBursts: [String: ActiveTapBurstState] = [:]
+    private var lastCompletedOrActiveTapBPM: Double? = nil
+    private var lastTapTargetBPM: Double = -1.0
+
+    // Lock-protected debounce cache for `syncMIDIClockPlayback`
+    private let syncStateLock = NSLock()
+    private var lastSyncedRunning: Bool = false
+    private var lastSyncedBPM: Double = -1.0
+    private var syncCacheValid: Bool = false
+
+    /// Test hook: invoked on `clockQueue` whenever clock packets are scheduled.
+    public var onClockPacketsScheduledForTesting: (([(bytes: [UInt8], timestamp: MIDITimeStamp)]) -> Void)?
+
     private let timebaseInfo: mach_timebase_info_data_t = {
         var info = mach_timebase_info_data_t()
         mach_timebase_info(&info)
@@ -120,6 +274,50 @@ public final class MIDICueEngine: ObservableObject, @unchecked Sendable {
         if let savedDisabled = UserDefaults.standard.stringArray(forKey: "PeanutButter_DisabledMIDIBuses") {
             self.disabledBuses = Set(savedDisabled.compactMap { MIDIBus(rawValue: $0) })
         }
+        if let savedBusOverrides = UserDefaults.standard.dictionary(forKey: "PeanutButter_MIDIBusDestinationOverrides") as? [String: String] {
+            var map: [MIDIBus: String] = [:]
+            for (rawBus, destID) in savedBusOverrides {
+                if let bus = MIDIBus(rawValue: rawBus), !destID.isEmpty {
+                    map[bus] = destID
+                }
+            }
+            self.busDestinationOverrides = map
+        }
+        if let savedBusChannels = UserDefaults.standard.dictionary(forKey: "PeanutButter_MIDIBusChannels") as? [String: Int] {
+            var map = self.busChannels
+            for (rawBus, ch) in savedBusChannels {
+                if let bus = MIDIBus(rawValue: rawBus) {
+                    map[bus] = max(1, min(16, ch))
+                }
+            }
+            self.busChannels = map
+        }
+        if let rawMode = UserDefaults.standard.string(forKey: "PeanutButter_MIDIClockMode"),
+           let mode = MIDIClockMode(rawValue: rawMode) {
+            self.midiClockMode = mode
+            self.clockMode = mode
+        }
+        if UserDefaults.standard.object(forKey: "PeanutButter_TapTempoChannel") != nil {
+            let ch = max(1, min(16, UserDefaults.standard.integer(forKey: "PeanutButter_TapTempoChannel")))
+            self.tapTempoChannel = ch
+            self.clockTapChannel = ch
+        }
+        if UserDefaults.standard.object(forKey: "PeanutButter_TapTempoCCNumber") != nil {
+            let cc = max(0, min(127, UserDefaults.standard.integer(forKey: "PeanutButter_TapTempoCCNumber")))
+            self.tapTempoCCNumber = cc
+            self.clockTapCCNumber = cc
+        }
+        if UserDefaults.standard.object(forKey: "PeanutButter_TapTempoBurstCount") != nil {
+            let count = max(2, min(8, UserDefaults.standard.integer(forKey: "PeanutButter_TapTempoBurstCount")))
+            self.tapTempoBurstCount = count
+            self.clockTapBurstCount = count
+        }
+        if let savedConfigsData = UserDefaults.standard.data(forKey: "PeanutButter_MIDIClockDeviceConfigs"),
+           let decoded = try? JSONDecoder().decode([String: MIDIClockDeviceConfig].self, from: savedConfigsData) {
+            let clampedMap = decoded.mapValues { $0.clamped() }
+            self.midiClockDeviceConfigs = clampedMap
+            self.clockDeviceConfigs = clampedMap
+        }
         setupCoreMIDI()
         refreshDestinations()
     }
@@ -127,6 +325,10 @@ public final class MIDICueEngine: ObservableObject, @unchecked Sendable {
     deinit {
         clockTimer?.cancel()
         clockTimer = nil
+        tapBurstTimer?.cancel()
+        tapBurstTimer = nil
+        tapDebounceWorkItem?.cancel()
+        tapDebounceWorkItem = nil
         if masterVirtualSource != 0 {
             MIDIEndpointDispose(masterVirtualSource)
         }
@@ -137,6 +339,9 @@ public final class MIDICueEngine: ObservableObject, @unchecked Sendable {
         }
         if outputPort != 0 {
             MIDIPortDispose(outputPort)
+        }
+        if clockOutputPort != 0 {
+            MIDIPortDispose(clockOutputPort)
         }
         if midiClient != 0 {
             MIDIClientDispose(midiClient)
@@ -155,6 +360,7 @@ public final class MIDICueEngine: ObservableObject, @unchecked Sendable {
         guard clientStatus == noErr else { return }
         
         MIDIOutputPortCreate(midiClient, "PeanutButter Output Port" as CFString, &outputPort)
+        MIDIOutputPortCreate(midiClient, "PeanutButter Clock Output Port" as CFString, &clockOutputPort)
         MIDISourceCreate(midiClient, "PeanutButter MIDI Out" as CFString, &masterVirtualSource)
         
         for bus in MIDIBus.allCases {
@@ -215,6 +421,7 @@ public final class MIDICueEngine: ObservableObject, @unchecked Sendable {
             }
         }
         let clockSnapshot = results
+        invalidateClockSyncCache()
         clockQueue.async { [weak self] in
             self?.clockEndpointsCache = clockSnapshot
         }
@@ -386,6 +593,24 @@ public final class MIDICueEngine: ObservableObject, @unchecked Sendable {
     public func clearMIDIClockDestinations() {
         midiClockDestinationIDs.removeAll()
     }
+
+    /// Returns the effective MIDI Clock / Tap Tempo configuration for a given destination ID.
+    public func clockConfig(for destinationID: String) -> MIDIClockDeviceConfig {
+        if let existing = midiClockDeviceConfigs[destinationID] {
+            return existing.clamped()
+        }
+        return MIDIClockDeviceConfig(
+            mode: midiClockMode,
+            channel: tapTempoChannel,
+            ccNumber: tapTempoCCNumber,
+            burstCount: tapTempoBurstCount
+        )
+    }
+
+    /// Saves per-destination MIDI Clock / Tap Tempo configuration.
+    public func setClockConfig(_ config: MIDIClockDeviceConfig, for destinationID: String) {
+        midiClockDeviceConfigs[destinationID] = config.clamped()
+    }
     
     /// Starts (or restarts) 24 PPQN MIDI Clock transmission with `0xFA` (Start) or `0xFB` (Continue).
     public func startMIDIClock(bpm: Double, isResume: Bool) {
@@ -393,84 +618,632 @@ public final class MIDICueEngine: ObservableObject, @unchecked Sendable {
         let clampedBPM = max(20.0, min(300.0, bpm))
         let targetIDs = midiClockDestinationIDs
         let endpoints = availableDestinations
-        
+        updateClockSyncCache(isRunning: true, bpm: clampedBPM)
+
         clockQueue.async { [weak self] in
-            guard let self = self else { return }
-            self.clockTargetIDs = targetIDs
-            self.clockEndpointsCache = endpoints
-            self.clockBPM = clampedBPM
-            
+            self?.startMIDIClockLocked(
+                bpm: clampedBPM,
+                isResume: isResume,
+                targetIDs: targetIDs,
+                endpoints: endpoints
+            )
+        }
+    }
+
+    private func startMIDIClockLocked(
+        bpm: Double,
+        isResume: Bool,
+        targetIDs: Set<String>,
+        endpoints: [MIDIOutputDestination]
+    ) {
+        self.clockTargetIDs = targetIDs
+        self.clockEndpointsCache = endpoints
+        self.clockBPM = bpm
+        self.isClockRunning = true
+
+        let beatTargets = self.activeBeatClockTargetIDsLocked()
+        let wantsBeatClock = self.hasBeatClockConsumersLocked()
+        let wantsTapTempo = self.hasTapTempoConsumersLocked()
+
+        if wantsBeatClock {
+            self.startBeatClockTimerLocked(
+                bpm: bpm,
+                isResume: isResume,
+                targetIDs: beatTargets
+            )
+        } else {
             self.clockTimer?.cancel()
             self.clockTimer = nil
-            
-            let now = mach_absolute_time()
-            let startHostTime = now + self.nanosToHostTicks(3_000_000.0)
-            self.nextPulseHostTime = startHostTime
-            self.isClockRunning = true
-            
-            // 0xFB = Continue, 0xFA = Start
-            self.sendClockBytes([isResume ? 0xFB : 0xFA], timestamp: startHostTime)
-            self.scheduleUpcomingClockPulses(now: now)
-            
-            let timer = DispatchSource.makeTimerSource(flags: .strict, queue: self.clockQueue)
-            timer.schedule(deadline: .now(), repeating: .milliseconds(8), leeway: .milliseconds(1))
-            timer.setEventHandler { [weak self] in
-                guard let self = self, self.isClockRunning else { return }
-                self.scheduleUpcomingClockPulses(now: mach_absolute_time())
-            }
-            self.clockTimer = timer
-            timer.resume()
         }
+
+        if wantsTapTempo {
+            let tapTargets = self.activeTapTempoTargetIDsLocked()
+            let shouldBurst = !isResume
+                || self.lastCompletedOrActiveTapBPM == nil
+                || abs(bpm - (self.lastCompletedOrActiveTapBPM ?? -1.0)) >= 0.05
+            if shouldBurst {
+                self.startTapTempoBurstLocked(
+                    bpm: bpm,
+                    targetIDs: tapTargets.isEmpty ? nil : tapTargets,
+                    now: mach_absolute_time()
+                )
+            } else {
+                self.lastTapTargetBPM = bpm
+            }
+        } else {
+            self.tapBurstTimer?.cancel()
+            self.tapBurstTimer = nil
+            self.tapDebounceWorkItem?.cancel()
+            self.tapDebounceWorkItem = nil
+            self.activeTapBursts.removeAll()
+        }
+    }
+
+    private func startBeatClockTimerLocked(
+        bpm: Double,
+        isResume: Bool,
+        targetIDs: Set<String>
+    ) {
+        self.clockTimer?.cancel()
+        self.clockTimer = nil
+
+        if !targetIDs.isEmpty {
+            self.flushHardwareDestinationsLocked(ids: targetIDs)
+        }
+
+        let now = mach_absolute_time()
+        // Separate 0xFA/0xFB transport byte by 2.0 ms from Tick 0 so USB/BLE MIDI receivers don't coalesce them
+        let startMsgTime = now &+ self.nanosToHostTicks(3_000_000.0)
+        let firstPulseTime = now &+ self.nanosToHostTicks(5_000_000.0)
+        self.anchorHostTime = firstPulseTime
+        self.pulseIndex = 0
+        self.virtualNextPulseIndex = 0
+        self.lastScheduledPulseHostTime = 0
+        self.lastTempoUpdateHostTime = 0
+
+        // 0xFB = Continue, 0xFA = Start
+        self.sendSingleClockByteLocked(isResume ? 0xFB : 0xFA, timestamp: startMsgTime, targetIDs: targetIDs)
+        self.scheduleUpcomingClockPulsesLocked(now: now)
+
+        let timer = DispatchSource.makeTimerSource(flags: .strict, queue: self.clockQueue)
+        timer.schedule(deadline: .now() + .milliseconds(20), repeating: .milliseconds(20), leeway: .milliseconds(1))
+        timer.setEventHandler { [weak self] in
+            guard let self = self, self.isClockRunning else { return }
+            self.scheduleUpcomingClockPulsesLocked(now: mach_absolute_time())
+        }
+        self.clockTimer = timer
+        timer.resume()
     }
     
     /// Dynamically updates the MIDI Clock tempo without interrupting pulse phase.
     public func updateMIDIClockTempo(_ bpm: Double) {
         let clampedBPM = max(20.0, min(300.0, bpm))
+        updateClockSyncCache(isRunning: true, bpm: clampedBPM)
         clockQueue.async { [weak self] in
-            self?.clockBPM = clampedBPM
+            self?.updateMIDIClockTempoLocked(clampedBPM, now: mach_absolute_time())
+        }
+    }
+
+    private func updateMIDIClockTempoLocked(_ clampedBPM: Double, now: UInt64) {
+        let wantsBeatClock = hasBeatClockConsumersLocked()
+        let wantsTapTempo = hasTapTempoConsumersLocked()
+
+        guard abs(clampedBPM - clockBPM) >= 0.0005 else { return }
+        guard isClockRunning else {
+            clockBPM = clampedBPM
+            return
+        }
+
+        let previousBPM = clockBPM
+
+        if wantsBeatClock {
+            let rampThresholdTicks = nanosToHostTicks(200_000_000.0)
+            let isRamp = (lastTempoUpdateHostTime != 0 && now &- lastTempoUpdateHostTime < rampThresholdTicks)
+            lastTempoUpdateHostTime = now
+
+            if !isRamp {
+                // Step tempo change: flush queued future hardware packets ONLY for Beat Clock destinations
+                let beatTargets = activeBeatClockTargetIDsLocked()
+                if !beatTargets.isEmpty {
+                    flushHardwareDestinationsLocked(ids: beatTargets)
+                }
+                var lastPassedTime = now
+                if lastScheduledPulseHostTime > 0 && pulseIndex > 0 {
+                    var idx = pulseIndex - 1
+                    while true {
+                        let ts = pulseTimestamp(anchor: anchorHostTime, index: idx, bpm: previousBPM)
+                        if ts <= now {
+                            lastPassedTime = ts
+                            break
+                        }
+                        if idx == 0 {
+                            lastPassedTime = now
+                            break
+                        }
+                        idx -= 1
+                    }
+                }
+                anchorHostTime = lastPassedTime
+                pulseIndex = (lastPassedTime < now) ? 1 : 0
+                virtualNextPulseIndex = pulseIndex
+                lastScheduledPulseHostTime = (pulseIndex > 0) ? lastPassedTime : 0
+                clockBPM = clampedBPM
+                scheduleUpcomingClockPulsesLocked(now: now)
+            } else {
+                // Continuous tempo ramp: avoid MIDIFlushOutput jitter and re-anchor after the last scheduled pulse
+                if lastScheduledPulseHostTime > now {
+                    anchorHostTime = lastScheduledPulseHostTime
+                    pulseIndex = 1
+                    virtualNextPulseIndex = 1
+                } else {
+                    anchorHostTime = now
+                    pulseIndex = 0
+                    virtualNextPulseIndex = 0
+                }
+                clockBPM = clampedBPM
+            }
+        } else {
+            clockBPM = clampedBPM
+        }
+
+        if wantsTapTempo && abs(clampedBPM - lastTapTargetBPM) >= 0.05 {
+            lastTapTargetBPM = clampedBPM
+            let tapTargets = activeTapTempoTargetIDsLocked()
+            if !tapTargets.isEmpty {
+                flushHardwareDestinationsLocked(ids: tapTargets)
+            }
+            for id in tapTargets {
+                activeTapBursts.removeValue(forKey: id)
+            }
+            if tapTargets.isEmpty {
+                activeTapBursts.removeValue(forKey: Self.defaultTapFallbackKey)
+            }
+            if activeTapBursts.isEmpty {
+                tapBurstTimer?.cancel()
+                tapBurstTimer = nil
+            }
+            tapDebounceWorkItem?.cancel()
+            tapDebounceWorkItem = nil
+
+            let targetBPM = clampedBPM
+            let workItem = DispatchWorkItem { [weak self] in
+                guard let self = self, self.isClockRunning, self.hasTapTempoConsumersLocked() else { return }
+                let currentTapTargets = self.activeTapTempoTargetIDsLocked()
+                self.startTapTempoBurstLocked(
+                    bpm: targetBPM,
+                    targetIDs: currentTapTargets.isEmpty ? nil : currentTapTargets,
+                    now: mach_absolute_time()
+                )
+            }
+            tapDebounceWorkItem = workItem
+            clockQueue.asyncAfter(deadline: .now() + .milliseconds(120), execute: workItem)
         }
     }
 
     public func currentMIDIClockStatusForTesting() -> (isRunning: Bool, bpm: Double) {
         clockQueue.sync { (isClockRunning, clockBPM) }
     }
+
+    public func flushClockQueueForTesting() {
+        clockQueue.sync {}
+    }
     
-    /// Stops MIDI Clock transmission and sends `0xFC` (Stop) if currently running.
+    /// Stops MIDI Clock transmission and sends `0xFC` (Stop) to active Beat Clock destinations.
     public func stopMIDIClock() {
+        updateClockSyncCache(isRunning: false, bpm: -1.0)
         clockQueue.async { [weak self] in
             guard let self = self else { return }
             let wasRunning = self.isClockRunning
             self.isClockRunning = false
             self.clockTimer?.cancel()
             self.clockTimer = nil
-            if wasRunning {
-                self.sendClockBytes([0xFC], timestamp: mach_absolute_time())
+            self.tapDebounceWorkItem?.cancel()
+            self.tapDebounceWorkItem = nil
+
+            let activeBurstIDs = Set(self.activeTapBursts.keys.filter { $0 != Self.defaultTapFallbackKey })
+            self.tapBurstTimer?.cancel()
+            self.tapBurstTimer = nil
+            self.activeTapBursts.removeAll()
+            if !activeBurstIDs.isEmpty {
+                self.flushHardwareDestinationsLocked(ids: activeBurstIDs)
+            }
+
+            if wasRunning && self.hasBeatClockConsumersLocked() {
+                let beatTargets = self.activeBeatClockTargetIDsLocked()
+                if !beatTargets.isEmpty {
+                    self.flushHardwareDestinationsLocked(ids: beatTargets)
+                }
+                self.sendSingleClockByteLocked(0xFC, timestamp: mach_absolute_time(), targetIDs: beatTargets)
             }
         }
     }
-    
-    /// Keeps MIDI Clock running/stopped and tempo-synced during playback ticks (e.g., if toggled mid-song or muted).
-    public func syncMIDIClockPlayback(isPlayingAndUnmuted: Bool, bpm: Double, isResume: Bool = true) {
-        guard isPlayingAndUnmuted && isMIDIClockEnabled else {
-            stopMIDIClock()
-            return
-        }
+
+    /// Manually triggers a Tap Tempo CC burst at the given BPM (works even when transport is stopped).
+    /// Pass `destinationID` to burst a single device with its own config, or `nil` for all active Tap Tempo devices.
+    public func sendManualTapTempoBurst(bpm: Double, for destinationID: String? = nil) {
         let clampedBPM = max(20.0, min(300.0, bpm))
         let targetIDs = midiClockDestinationIDs
         let endpoints = availableDestinations
-        
         clockQueue.async { [weak self] in
             guard let self = self else { return }
             self.clockTargetIDs = targetIDs
             self.clockEndpointsCache = endpoints
-            if self.isClockRunning {
-                self.clockBPM = clampedBPM
+            if let destinationID {
+                self.startTapTempoBurstLocked(
+                    bpm: clampedBPM,
+                    targetIDs: [destinationID],
+                    now: mach_absolute_time()
+                )
             } else {
-                // Start cleanly if MIDI Clock was just enabled or unmuted mid-playback
-                DispatchQueue.main.async { [weak self] in
-                    self?.startMIDIClock(bpm: clampedBPM, isResume: isResume)
+                let tapTargets = self.activeTapTempoTargetIDsLocked()
+                self.startTapTempoBurstLocked(
+                    bpm: clampedBPM,
+                    targetIDs: tapTargets.isEmpty ? nil : tapTargets,
+                    now: mach_absolute_time()
+                )
+            }
+        }
+    }
+
+    private func switchClockModeLocked(to newMode: MIDIClockMode) {
+        guard clockMode != newMode else { return }
+        let oldMode = clockMode
+        clockMode = newMode
+
+        // Update any selected destinations that did not have an explicit per-device override
+        let inheritedIDs = clockTargetIDs.filter { clockDeviceConfigs[$0] == nil }
+
+        guard isClockRunning else {
+            if !hasTapTempoConsumersLocked() {
+                tapBurstTimer?.cancel()
+                tapBurstTimer = nil
+                tapDebounceWorkItem?.cancel()
+                tapDebounceWorkItem = nil
+                activeTapBursts.removeAll()
+                lastCompletedOrActiveTapBPM = nil
+            }
+            if !hasBeatClockConsumersLocked() {
+                clockTimer?.cancel()
+                clockTimer = nil
+            }
+            return
+        }
+
+        if oldMode == .beatClock && newMode == .tapTempoCC {
+            let stopTargets = clockTargetIDs.isEmpty ? Set<String>() : inheritedIDs
+            if !stopTargets.isEmpty || clockTargetIDs.isEmpty {
+                if !stopTargets.isEmpty {
+                    flushHardwareDestinationsLocked(ids: stopTargets)
+                }
+                sendSingleClockByteLocked(0xFC, timestamp: mach_absolute_time(), targetIDs: stopTargets)
+            }
+            if !hasBeatClockConsumersLocked() {
+                clockTimer?.cancel()
+                clockTimer = nil
+            }
+            startTapTempoBurstLocked(
+                bpm: clockBPM,
+                targetIDs: stopTargets.isEmpty ? nil : stopTargets,
+                now: mach_absolute_time()
+            )
+        } else if oldMode == .tapTempoCC && newMode == .beatClock {
+            for id in inheritedIDs {
+                activeTapBursts.removeValue(forKey: id)
+            }
+            activeTapBursts.removeValue(forKey: Self.defaultTapFallbackKey)
+            if activeTapBursts.isEmpty {
+                tapBurstTimer?.cancel()
+                tapBurstTimer = nil
+            }
+            tapDebounceWorkItem?.cancel()
+            tapDebounceWorkItem = nil
+            lastCompletedOrActiveTapBPM = nil
+            if clockTimer == nil {
+                startBeatClockTimerLocked(
+                    bpm: clockBPM,
+                    isResume: true,
+                    targetIDs: activeBeatClockTargetIDsLocked()
+                )
+            } else if !inheritedIDs.isEmpty {
+                sendSingleClockByteLocked(0xFB, timestamp: mach_absolute_time(), targetIDs: inheritedIDs)
+            }
+        }
+    }
+
+    private func updateMIDIClockDestinationsLocked(to newTargetIDs: Set<String>) {
+        let removed = clockTargetIDs.subtracting(newTargetIDs)
+        clockTargetIDs = newTargetIDs
+        guard isClockRunning else { return }
+
+        if !removed.isEmpty {
+            let removedBeat = removed.filter { effectiveClockConfigLocked(for: $0).mode == .beatClock }
+            if !removedBeat.isEmpty {
+                flushHardwareDestinationsLocked(ids: removedBeat)
+                sendSingleClockByteLocked(0xFC, timestamp: mach_absolute_time(), targetIDs: removedBeat)
+            }
+            for id in removed {
+                activeTapBursts.removeValue(forKey: id)
+            }
+            if activeTapBursts.isEmpty {
+                tapBurstTimer?.cancel()
+                tapBurstTimer = nil
+            }
+            if !hasBeatClockConsumersLocked() {
+                clockTimer?.cancel()
+                clockTimer = nil
+            }
+        }
+    }
+
+    private func updateClockDeviceConfigsLocked(to newConfigs: [String: MIDIClockDeviceConfig]) {
+        let oldConfigs = clockDeviceConfigs
+        clockDeviceConfigs = newConfigs
+        guard isClockRunning else { return }
+
+        var flippedToTap: Set<String> = []
+        var flippedToClock: Set<String> = []
+
+        for id in clockTargetIDs {
+            let oldMode = (oldConfigs[id]?.mode) ?? clockMode
+            let newMode = (newConfigs[id]?.mode) ?? clockMode
+            if oldMode != newMode {
+                if newMode == .tapTempoCC {
+                    flippedToTap.insert(id)
+                } else {
+                    flippedToClock.insert(id)
                 }
             }
+        }
+
+        if !flippedToTap.isEmpty {
+            flushHardwareDestinationsLocked(ids: flippedToTap)
+            sendSingleClockByteLocked(0xFC, timestamp: mach_absolute_time(), targetIDs: flippedToTap)
+            if !hasBeatClockConsumersLocked() {
+                clockTimer?.cancel()
+                clockTimer = nil
+            }
+            startTapTempoBurstLocked(bpm: clockBPM, targetIDs: flippedToTap, now: mach_absolute_time())
+        }
+
+        if !flippedToClock.isEmpty {
+            for id in flippedToClock {
+                activeTapBursts.removeValue(forKey: id)
+            }
+            flushHardwareDestinationsLocked(ids: flippedToClock)
+            if activeTapBursts.isEmpty {
+                tapBurstTimer?.cancel()
+                tapBurstTimer = nil
+            }
+            if clockTimer == nil {
+                startBeatClockTimerLocked(
+                    bpm: clockBPM,
+                    isResume: true,
+                    targetIDs: activeBeatClockTargetIDsLocked()
+                )
+            } else {
+                sendSingleClockByteLocked(0xFB, timestamp: mach_absolute_time(), targetIDs: flippedToClock)
+            }
+        }
+    }
+    
+    /// Keeps MIDI Clock running/stopped and tempo-synced during playback ticks (debounced for zero-overhead no-ops).
+    public func syncMIDIClockPlayback(isPlayingAndUnmuted: Bool, bpm: Double, isResume: Bool = true) {
+        let shouldRun = isPlayingAndUnmuted && isMIDIClockEnabled
+        let clampedBPM = max(20.0, min(300.0, bpm))
+
+        syncStateLock.lock()
+        let alreadySynced = syncCacheValid
+            && (lastSyncedRunning == shouldRun)
+            && (!shouldRun || abs(clampedBPM - lastSyncedBPM) < 0.0005)
+        if alreadySynced {
+            syncStateLock.unlock()
+            return
+        }
+        syncCacheValid = true
+        lastSyncedRunning = shouldRun
+        lastSyncedBPM = shouldRun ? clampedBPM : -1.0
+        syncStateLock.unlock()
+
+        guard shouldRun else {
+            stopMIDIClock()
+            return
+        }
+
+        let targetIDs = midiClockDestinationIDs
+        let endpoints = availableDestinations
+        clockQueue.async { [weak self] in
+            guard let self = self else { return }
+            if self.isClockRunning {
+                self.clockTargetIDs = targetIDs
+                self.clockEndpointsCache = endpoints
+                self.updateMIDIClockTempoLocked(clampedBPM, now: mach_absolute_time())
+            } else {
+                self.startMIDIClockLocked(
+                    bpm: clampedBPM,
+                    isResume: isResume,
+                    targetIDs: targetIDs,
+                    endpoints: endpoints
+                )
+            }
+        }
+    }
+
+    private func invalidateClockSyncCache() {
+        syncStateLock.lock()
+        syncCacheValid = false
+        syncStateLock.unlock()
+    }
+
+    private func updateClockSyncCache(isRunning: Bool, bpm: Double) {
+        syncStateLock.lock()
+        syncCacheValid = true
+        lastSyncedRunning = isRunning
+        lastSyncedBPM = isRunning ? bpm : -1.0
+        syncStateLock.unlock()
+    }
+
+    func exactHostTicksPerPulse(bpm: Double) -> Double {
+        let pulseNanos = (60.0 / (max(20.0, bpm) * 24.0)) * 1_000_000_000.0
+        guard timebaseInfo.numer > 0 else { return max(1.0, pulseNanos) }
+        return max(1.0, pulseNanos * Double(timebaseInfo.denom) / Double(timebaseInfo.numer))
+    }
+
+    func pulseTimestamp(anchor: UInt64, index: UInt64, bpm: Double) -> UInt64 {
+        let offset = (Double(index) * exactHostTicksPerPulse(bpm: bpm)).rounded()
+        return anchor &+ UInt64(max(0.0, offset))
+    }
+
+    func exactHostTicksPerBeat(bpm: Double) -> Double {
+        let beatNanos = (60.0 / max(20.0, bpm)) * 1_000_000_000.0
+        guard timebaseInfo.numer > 0 else { return max(1.0, beatNanos) }
+        return max(1.0, beatNanos * Double(timebaseInfo.denom) / Double(timebaseInfo.numer))
+    }
+
+    func tapTimestamp(anchor: UInt64, index: Int, bpm: Double) -> UInt64 {
+        let offset = (Double(max(0, index)) * exactHostTicksPerBeat(bpm: bpm)).rounded()
+        return anchor &+ UInt64(max(0.0, offset))
+    }
+
+    private static let defaultTapFallbackKey = "__default__"
+
+    private func effectiveClockConfigLocked(for destinationID: String) -> MIDIClockDeviceConfig {
+        if let existing = clockDeviceConfigs[destinationID] {
+            return existing.clamped()
+        }
+        return MIDIClockDeviceConfig(
+            mode: clockMode,
+            channel: clockTapChannel,
+            ccNumber: clockTapCCNumber,
+            burstCount: clockTapBurstCount
+        )
+    }
+
+    private func activeBeatClockTargetIDsLocked() -> Set<String> {
+        Set(clockTargetIDs.filter { effectiveClockConfigLocked(for: $0).mode == .beatClock })
+    }
+
+    private func activeTapTempoTargetIDsLocked() -> Set<String> {
+        Set(clockTargetIDs.filter { effectiveClockConfigLocked(for: $0).mode == .tapTempoCC })
+    }
+
+    private func hasBeatClockConsumersLocked() -> Bool {
+        !activeBeatClockTargetIDsLocked().isEmpty || (clockTargetIDs.isEmpty && clockMode == .beatClock)
+    }
+
+    private func hasTapTempoConsumersLocked() -> Bool {
+        !activeTapTempoTargetIDsLocked().isEmpty || (clockTargetIDs.isEmpty && clockMode == .tapTempoCC)
+    }
+
+    private func startTapTempoBurstLocked(bpm: Double, targetIDs: Set<String>?, now: UInt64) {
+        tapDebounceWorkItem?.cancel()
+        tapDebounceWorkItem = nil
+
+        let anchor = now &+ nanosToHostTicks(5_000_000.0)
+        lastCompletedOrActiveTapBPM = bpm
+        lastTapTargetBPM = bpm
+
+        if let targetIDs, !targetIDs.isEmpty {
+            flushHardwareDestinationsLocked(ids: targetIDs)
+            for id in targetIDs {
+                let cfg = effectiveClockConfigLocked(for: id)
+                activeTapBursts[id] = ActiveTapBurstState(
+                    destinationID: id,
+                    config: cfg,
+                    anchorHostTime: anchor,
+                    bpm: bpm
+                )
+            }
+        } else {
+            // Fallback when no destination IDs are selected (e.g. unit test hook)
+            let cfg = MIDIClockDeviceConfig(
+                mode: .tapTempoCC,
+                channel: clockTapChannel,
+                ccNumber: clockTapCCNumber,
+                burstCount: clockTapBurstCount
+            )
+            activeTapBursts[Self.defaultTapFallbackKey] = ActiveTapBurstState(
+                destinationID: Self.defaultTapFallbackKey,
+                config: cfg,
+                anchorHostTime: anchor,
+                bpm: bpm
+            )
+        }
+
+        scheduleUpcomingTapPulsesLocked(now: now)
+
+        guard !activeTapBursts.isEmpty else {
+            tapBurstTimer?.cancel()
+            tapBurstTimer = nil
+            return
+        }
+
+        if tapBurstTimer == nil {
+            let timer = DispatchSource.makeTimerSource(flags: .strict, queue: self.clockQueue)
+            timer.schedule(deadline: .now() + .milliseconds(15), repeating: .milliseconds(15), leeway: .milliseconds(1))
+            timer.setEventHandler { [weak self] in
+                self?.scheduleUpcomingTapPulsesLocked(now: mach_absolute_time())
+            }
+            tapBurstTimer = timer
+            timer.resume()
+        }
+    }
+
+    private func scheduleUpcomingTapPulsesLocked(now: UInt64) {
+        let hwHorizon = now &+ nanosToHostTicks(25_000_000.0)
+        let virtualHorizon = now &+ nanosToHostTicks(15_000_000.0)
+        var finishedKeys: [String] = []
+
+        for key in activeTapBursts.keys.sorted() {
+            guard var state = activeTapBursts[key] else { continue }
+            let statusByte: UInt8 = 0xB0 | UInt8((state.config.channel - 1) & 0x0F)
+            let ccByte: UInt8 = UInt8(state.config.ccNumber & 0x7F)
+            let tapBytes: [UInt8] = [statusByte, ccByte, 127]
+            let targetCount = max(2, min(8, state.config.burstCount))
+
+            var batch: [(bytes: [UInt8], timestamp: MIDITimeStamp)] = []
+            while state.nextHardwareIndex < targetCount {
+                let ts = tapTimestamp(anchor: state.anchorHostTime, index: state.nextHardwareIndex, bpm: state.bpm)
+                if ts > hwHorizon { break }
+                batch.append((tapBytes, ts))
+                state.nextHardwareIndex += 1
+            }
+
+            if !batch.isEmpty {
+                onClockPacketsScheduledForTesting?(batch)
+                if key != Self.defaultTapFallbackKey {
+                    sendClockPulseBatchToHardwareLocked(batch, targetIDs: [state.destinationID])
+                }
+            }
+
+            let wantsVirtual = (state.destinationID == Self.virtualOnlyID) && masterVirtualSource != 0
+            if wantsVirtual {
+                while state.nextVirtualIndex < targetCount {
+                    let vTs = tapTimestamp(anchor: state.anchorHostTime, index: state.nextVirtualIndex, bpm: state.bpm)
+                    if vTs > virtualHorizon { break }
+                    var vPacketList = MIDIPacketList()
+                    let pkt = MIDIPacketListInit(&vPacketList)
+                    _ = MIDIPacketListAdd(&vPacketList, MemoryLayout<MIDIPacketList>.size, pkt, vTs, tapBytes.count, tapBytes)
+                    MIDIReceived(masterVirtualSource, &vPacketList)
+                    state.nextVirtualIndex += 1
+                }
+            }
+
+            let hardwareDone = state.nextHardwareIndex >= targetCount
+            let virtualDone = !wantsVirtual || state.nextVirtualIndex >= targetCount
+            if hardwareDone && virtualDone {
+                finishedKeys.append(key)
+            } else {
+                activeTapBursts[key] = state
+            }
+        }
+
+        for key in finishedKeys {
+            activeTapBursts.removeValue(forKey: key)
+        }
+
+        if activeTapBursts.isEmpty {
+            tapBurstTimer?.cancel()
+            tapBurstTimer = nil
         }
     }
     
@@ -479,38 +1252,128 @@ public final class MIDICueEngine: ObservableObject, @unchecked Sendable {
         let ticks = nanos * Double(timebaseInfo.denom) / Double(timebaseInfo.numer)
         return UInt64(max(1.0, ticks.rounded()))
     }
-    
-    private func scheduleUpcomingClockPulses(now: UInt64) {
-        guard isClockRunning else { return }
-        let lookaheadTicks = nanosToHostTicks(25_000_000.0) // 25ms lookahead for jitter-free CoreMIDI scheduling
-        let maxLagTicks = nanosToHostTicks(120_000_000.0)
-        if now > nextPulseHostTime + maxLagTicks {
-            // Recover cleanly after system sleep or debugger pause without burst-firing stale pulses
-            nextPulseHostTime = now
-        }
-        let pulseNanos = (60.0 / (max(20.0, clockBPM) * 24.0)) * 1_000_000_000.0
-        let pulseTicks = nanosToHostTicks(pulseNanos)
-        let horizon = now + lookaheadTicks
-        
-        while nextPulseHostTime <= horizon {
-            sendClockBytes([0xF8], timestamp: nextPulseHostTime)
-            nextPulseHostTime &+= pulseTicks
+
+    private func flushHardwareDestinationsLocked(ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        for dest in clockEndpointsCache where !dest.isVirtual && ids.contains(dest.id) && dest.endpointRef != 0 {
+            MIDIFlushOutput(dest.endpointRef)
         }
     }
     
-    private func sendClockBytes(_ bytes: [UInt8], timestamp: MIDITimeStamp) {
-        guard !bytes.isEmpty, !clockTargetIDs.isEmpty else { return }
+    private func scheduleUpcomingClockPulsesLocked(now: UInt64) {
+        guard isClockRunning else { return }
+
+        let maxLagTicks = nanosToHostTicks(120_000_000.0)
+        let currentNextTs = pulseTimestamp(anchor: anchorHostTime, index: pulseIndex, bpm: clockBPM)
+        if now > currentNextTs &+ maxLagTicks {
+            // Recover cleanly after system sleep or debugger pause without burst-firing stale pulses
+            anchorHostTime = now
+            pulseIndex = 0
+            virtualNextPulseIndex = 0
+            lastScheduledPulseHostTime = 0
+        }
+
+        let isRamping = (lastTempoUpdateHostTime != 0 && now &- lastTempoUpdateHostTime < nanosToHostTicks(220_000_000.0))
+        let hwLookaheadTicks = nanosToHostTicks(isRamping ? 30_000_000.0 : 95_000_000.0)
+        let hwHorizon = now &+ hwLookaheadTicks
+
+        var batch: [(bytes: [UInt8], timestamp: MIDITimeStamp)] = []
+        batch.reserveCapacity(16)
+
+        while true {
+            let ts = pulseTimestamp(anchor: anchorHostTime, index: pulseIndex, bpm: clockBPM)
+            if ts > hwHorizon { break }
+            batch.append(([0xF8], ts))
+            lastScheduledPulseHostTime = ts
+            pulseIndex &+= 1
+        }
+
+        let beatTargets = activeBeatClockTargetIDsLocked()
+
+        if !batch.isEmpty {
+            onClockPacketsScheduledForTesting?(batch)
+            if !beatTargets.isEmpty {
+                sendClockPulseBatchToHardwareLocked(batch, targetIDs: beatTargets)
+            }
+        }
+
+        // Virtual source listeners often ignore future MIDITimeStamp; keep virtual ticks in a tight 20 ms window
+        if beatTargets.contains(Self.virtualOnlyID), masterVirtualSource != 0 {
+            let virtualHorizon = now &+ nanosToHostTicks(20_000_000.0)
+            while virtualNextPulseIndex < pulseIndex {
+                let vTs = pulseTimestamp(anchor: anchorHostTime, index: virtualNextPulseIndex, bpm: clockBPM)
+                if vTs > virtualHorizon { break }
+                var vPacketList = MIDIPacketList()
+                let pkt = MIDIPacketListInit(&vPacketList)
+                _ = MIDIPacketListAdd(&vPacketList, MemoryLayout<MIDIPacketList>.size, pkt, vTs, 1, [0xF8])
+                MIDIReceived(masterVirtualSource, &vPacketList)
+                virtualNextPulseIndex &+= 1
+            }
+        }
+    }
+
+    private func sendSingleClockByteLocked(_ byte: UInt8, timestamp: MIDITimeStamp, targetIDs: Set<String>) {
+        onClockPacketsScheduledForTesting?([([byte], timestamp)])
+        guard !targetIDs.isEmpty else { return }
+
         var packetList = MIDIPacketList()
         let packet = MIDIPacketListInit(&packetList)
-        _ = MIDIPacketListAdd(&packetList, MemoryLayout<MIDIPacketList>.size, packet, timestamp, bytes.count, bytes)
-        
-        if clockTargetIDs.contains(Self.virtualOnlyID), masterVirtualSource != 0 {
+        _ = MIDIPacketListAdd(&packetList, MemoryLayout<MIDIPacketList>.size, packet, timestamp, 1, [byte])
+
+        if targetIDs.contains(Self.virtualOnlyID), masterVirtualSource != 0 {
             MIDIReceived(masterVirtualSource, &packetList)
         }
-        
-        guard outputPort != 0 else { return }
-        for dest in clockEndpointsCache where !dest.isVirtual && clockTargetIDs.contains(dest.id) && dest.endpointRef != 0 {
-            MIDISend(outputPort, dest.endpointRef, &packetList)
+
+        let port = clockOutputPort != 0 ? clockOutputPort : outputPort
+        guard port != 0 else { return }
+        for dest in clockEndpointsCache where !dest.isVirtual && targetIDs.contains(dest.id) && dest.endpointRef != 0 {
+            MIDISend(port, dest.endpointRef, &packetList)
+        }
+    }
+
+    private func sendClockPulseBatchToHardwareLocked(_ batch: [(bytes: [UInt8], timestamp: MIDITimeStamp)], targetIDs: Set<String>) {
+        guard !batch.isEmpty, !targetIDs.isEmpty else { return }
+        let port = clockOutputPort != 0 ? clockOutputPort : outputPort
+        guard port != 0 else { return }
+
+        let activeHardware = clockEndpointsCache.filter {
+            !$0.isVirtual && targetIDs.contains($0.id) && $0.endpointRef != 0
+        }
+        guard !activeHardware.isEmpty else { return }
+
+        let bufferSize = 2048
+        let rawBuffer = UnsafeMutableRawPointer.allocate(
+            byteCount: bufferSize,
+            alignment: MemoryLayout<MIDIPacketList>.alignment
+        )
+        defer { rawBuffer.deallocate() }
+        let packetListPtr = rawBuffer.assumingMemoryBound(to: MIDIPacketList.self)
+        var currentPacket = MIDIPacketListInit(packetListPtr)
+        var packetsInList = 0
+
+        for item in batch {
+            if packetsInList >= 64 {
+                for dest in activeHardware {
+                    MIDISend(port, dest.endpointRef, packetListPtr)
+                }
+                currentPacket = MIDIPacketListInit(packetListPtr)
+                packetsInList = 0
+            }
+            currentPacket = MIDIPacketListAdd(
+                packetListPtr,
+                bufferSize,
+                currentPacket,
+                item.timestamp,
+                item.bytes.count,
+                item.bytes
+            )
+            packetsInList += 1
+        }
+
+        if packetsInList > 0 {
+            for dest in activeHardware {
+                MIDISend(port, dest.endpointRef, packetListPtr)
+            }
         }
     }
 }

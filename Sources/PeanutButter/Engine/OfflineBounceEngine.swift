@@ -106,8 +106,28 @@ public final class OfflineBounceEngine {
         fileExtension: String
     ) -> String {
         let safeTitle = sanitizeFileComponent(song.title.isEmpty ? "Untitled" : song.title)
-        let safeKey = sanitizeFileComponent(song.musicalKey.isEmpty ? "C" : song.musicalKey)
+        let keyCandidate = !song.effectiveKey.isEmpty ? song.effectiveKey : (song.musicalKey.isEmpty ? "C" : song.musicalKey)
+        let safeKey = sanitizeFileComponent(keyCandidate)
         return "\(safeTitle) - \(instrument.fileLabel) - Key of \(safeKey).\(fileExtension)"
+    }
+
+    private struct BusBounceSnapshot: Sendable {
+        let name: String
+        let linearGain: Float
+        let isMuted: Bool
+        let isSoloed: Bool
+        let isSoloSafe: Bool
+        let isMono: Bool
+    }
+
+    public static func consoleLinearGain(for volume: Float) -> Float {
+        if volume <= 0.001 { return 0.0 }
+        if volume >= 0.80 {
+            let db = ((volume - 0.80) / 0.20) * 6.0
+            return powf(10.0, db / 20.0)
+        }
+        let norm = volume / 0.80
+        return norm * norm
     }
 
     public static func transitionGapSeconds(for transition: SongTransitionType) -> TimeInterval {
@@ -187,6 +207,17 @@ public final class OfflineBounceEngine {
             return anyBusSoloed ? 0.0 : 1.0
         }()
         let defaultPackId = PadLibraryManager.shared.activePackId
+        let busSnapshots: [BusBounceSnapshot] = engine.busses.map {
+            BusBounceSnapshot(
+                name: $0.name,
+                linearGain: $0.linearGain,
+                isMuted: $0.isMuted,
+                isSoloed: $0.isSoloed,
+                isSoloSafe: $0.isSoloSafe,
+                isMono: $0.isMono
+            )
+        }
+        let padChannelSoloed = engine.padChannelSoloed
 
         let totalSongs = songs.count
         var preparedSongs: [(
@@ -237,15 +268,60 @@ public final class OfflineBounceEngine {
         await withTaskGroup(of: (Int, [Float], [Float]).self) { group in
             for (idx, item) in preparedSongs.enumerated() {
                 group.addTask(priority: .userInitiated) {
+                    let anyTrackSoloed = padChannelSoloed || item.trackBuffers.contains { $0.track.isSoloed }
+                    let anyBusSoloed = busSnapshots.contains { $0.isSoloed }
+                    let resolveBus: (StemTrack) -> BusBounceSnapshot? = { track in
+                        let assignedLower = track.assignedBusName.lowercased()
+                        if let exact = busSnapshots.first(where: { $0.name.lowercased() == assignedLower }) {
+                            return exact
+                        }
+                        let autoName = StemTrack.autoAssignBus(for: track.name).lowercased()
+                        return busSnapshots.first(where: { $0.name.lowercased() == autoName })
+                    }
                     let mix = Self.renderSongMix(
                         song: item.song,
                         trackBuffers: item.trackBuffers,
                         sampleRate: sampleRate,
                         applyAutomation: true,
+                        applySongEndFade: true,
+                        useConsoleTaperOnAutomation: true,
+                        isMonoBusProvider: { track in
+                            resolveBus(track)?.isMono ?? false
+                        },
+                        busScaleProvider: { track in
+                            guard let b = resolveBus(track) else {
+                                return anyBusSoloed ? 0.0 : 1.0
+                            }
+                            let busMuted: Bool
+                            if anyBusSoloed {
+                                busMuted = b.isSoloed ? false : (b.isSoloSafe ? b.isMuted : true)
+                            } else {
+                                busMuted = b.isMuted
+                            }
+                            if track.isSoloed && !anyBusSoloed {
+                                return b.linearGain
+                            }
+                            return busMuted ? 0.0 : b.linearGain
+                        },
                         gainProvider: { track in
-                            if track.role == .click { return includeClick ? track.volume : 0.0 }
-                            if track.role == .guide { return includeGuide ? track.volume : 0.0 }
-                            return track.isMuted ? 0.0 : track.volume
+                            if track.role == .click && !includeClick { return 0.0 }
+                            if track.role == .guide && !includeGuide { return 0.0 }
+                            let trackMuted: Bool
+                            if anyTrackSoloed {
+                                trackMuted = track.isSoloed ? false : (track.isSoloSafe ? track.isMuted : true)
+                            } else {
+                                trackMuted = track.isMuted
+                            }
+                            let b = resolveBus(track)
+                            let busMuted: Bool
+                            if let b {
+                                busMuted = anyBusSoloed ? (b.isSoloed ? false : (b.isSoloSafe ? b.isMuted : true)) : b.isMuted
+                            } else {
+                                busMuted = anyBusSoloed
+                            }
+                            let effectiveMute = track.isSoloed ? (anyBusSoloed && busMuted) : (trackMuted || busMuted)
+                            if effectiveMute { return 0.0 }
+                            return track.linearGain * (b?.linearGain ?? 1.0)
                         }
                     )
                     return (idx, mix.left, mix.right)
@@ -491,6 +567,10 @@ public final class OfflineBounceEngine {
         trackBuffers: [(track: StemTrack, buffer: AVAudioPCMBuffer)],
         sampleRate: Double,
         applyAutomation: Bool = false,
+        applySongEndFade: Bool = false,
+        useConsoleTaperOnAutomation: Bool = false,
+        isMonoBusProvider: ((StemTrack) -> Bool)? = nil,
+        busScaleProvider: ((StemTrack) -> Float)? = nil,
         gainProvider: (StemTrack) -> Float
     ) -> (left: [Float], right: [Float]) {
         let arrangementSlices: [(startSec: Double, endSec: Double, sourceStartSec: Double, muteStems: Bool)] = {
@@ -520,120 +600,163 @@ public final class OfflineBounceEngine {
 
         let bounceStereoFormat = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2)!
 
-        for (track, rawBuffer) in trackBuffers {
-            let baseGain = gainProvider(track)
-            let isUtility = (track.role == .click || track.role == .guide)
-            let isTimelineAligned = (track.role == .click && song.clickSource == .generated)
-                || (track.role == .guide && song.guideSource == .generated)
-            let hasTrackAutomation = !sortedAutomation.isEmpty && !isUtility && sortedAutomation.contains {
-                $0.trackFaders[track.id] != nil || $0.trackPans[track.id] != nil || $0.trackMutes[track.id] != nil
-            }
-            if !hasTrackAutomation && baseGain <= 0.0001 { continue }
+        func mixTrackSubset(_ subset: [(track: StemTrack, buffer: AVAudioPCMBuffer)]) {
+            for (track, rawBuffer) in subset {
+                let baseGain = gainProvider(track)
+                let isUtility = (track.role == .click || track.role == .guide)
+                let isTimelineAligned = (track.role == .click && song.clickSource == .generated)
+                    || (track.role == .guide && song.guideSource == .generated)
+                let hasTrackAutomation = !sortedAutomation.isEmpty && !isUtility && sortedAutomation.contains {
+                    $0.trackFaders[track.id] != nil || $0.trackPans[track.id] != nil || $0.trackMutes[track.id] != nil
+                }
+                if !hasTrackAutomation && baseGain <= 0.0001 { continue }
 
-            let buffer: AVAudioPCMBuffer
-            if abs(rawBuffer.format.sampleRate - sampleRate) > 0.5 {
-                buffer = PlaybackFileManager.normalizeBuffer(rawBuffer, to: bounceStereoFormat)
-            } else {
-                buffer = CompactPCMBuffer.expandToFloat32(rawBuffer)
-            }
-            guard let channelData = buffer.floatChannelData else { continue }
+                let buffer: AVAudioPCMBuffer
+                if abs(rawBuffer.format.sampleRate - sampleRate) > 0.5 {
+                    buffer = PlaybackFileManager.normalizeBuffer(rawBuffer, to: bounceStereoFormat)
+                } else {
+                    buffer = CompactPCMBuffer.expandToFloat32(rawBuffer)
+                }
+                guard let channelData = buffer.floatChannelData else { continue }
 
-            let bufRate = buffer.format.sampleRate
-            let bufFrames = Int(buffer.frameLength)
-            let channelCount = Int(buffer.format.channelCount)
-            guard bufFrames > 0, channelCount > 0 else { continue }
+                let bufRate = buffer.format.sampleRate
+                let bufFrames = Int(buffer.frameLength)
+                let channelCount = Int(buffer.format.channelCount)
+                guard bufFrames > 0, channelCount > 0 else { continue }
 
-            let basePan = max(-1.0, min(1.0, track.pan))
-            let staticLeftGain = baseGain * cosf((basePan + 1.0) * Float.pi * 0.25) * 1.4142135
-            let staticRightGain = baseGain * sinf((basePan + 1.0) * Float.pi * 0.25) * 1.4142135
+                let isMonoBus = isMonoBusProvider?(track) ?? false
+                let basePan = isMonoBus ? 0.0 : max(-1.0, min(1.0, track.pan))
+                let staticLeftGain: Float = basePan > 0.0 ? baseGain * (1.0 - basePan) : baseGain
+                let staticRightGain: Float = basePan < 0.0 ? baseGain * (1.0 + basePan) : baseGain
 
-            let srcLeft = channelData[0]
-            let srcRight = channelCount > 1 ? channelData[1] : channelData[0]
+                let srcLeft = channelData[0]
+                let srcRight = channelCount > 1 ? channelData[1] : channelData[0]
 
-            for slice in arrangementSlices {
-                if slice.muteStems && !isUtility { continue }
+                for slice in arrangementSlices {
+                    if slice.muteStems && !isUtility { continue }
 
-                let destStartFrame = max(0, Int((slice.startSec * sampleRate).rounded()))
-                let destEndFrame = min(totalFrames, Int((slice.endSec * sampleRate).rounded()))
-                let sliceFrameCount = destEndFrame - destStartFrame
-                guard sliceFrameCount > 0 else { continue }
+                    let destStartFrame = max(0, Int((slice.startSec * sampleRate).rounded()))
+                    let destEndFrame = min(totalFrames, Int((slice.endSec * sampleRate).rounded()))
+                    let sliceFrameCount = destEndFrame - destStartFrame
+                    guard sliceFrameCount > 0 else { continue }
 
-                let effectiveSourceStartSec = isTimelineAligned ? slice.startSec : slice.sourceStartSec
-                let srcStartSample = Int((effectiveSourceStartSec * bufRate).rounded())
-                let rateRatio = bufRate / sampleRate
-                let isUnityRate = abs(rateRatio - 1.0) < 1e-6
+                    let effectiveSourceStartSec = isTimelineAligned ? slice.startSec : slice.sourceStartSec
+                    let srcStartSample = Int((effectiveSourceStartSec * bufRate).rounded())
+                    let rateRatio = bufRate / sampleRate
+                    let isUnityRate = abs(rateRatio - 1.0) < 1e-6
 
-                if !hasTrackAutomation {
-                    if isUnityRate {
-                        let validStart = max(0, -srcStartSample)
-                        let validEnd = min(sliceFrameCount, bufFrames - srcStartSample)
-                        let count = validEnd - validStart
-                        if count > 0 {
-                            var lGain = staticLeftGain
-                            var rGain = staticRightGain
-                            let srcOffset = srcStartSample + validStart
-                            let dstOffset = destStartFrame + validStart
-                            outLeft.withUnsafeMutableBufferPointer { dstLPtr in
-                                outRight.withUnsafeMutableBufferPointer { dstRPtr in
-                                    guard let dstLBase = dstLPtr.baseAddress, let dstRBase = dstRPtr.baseAddress else { return }
-                                    vDSP_vsma(srcLeft.advanced(by: srcOffset), 1, &lGain, dstLBase.advanced(by: dstOffset), 1, dstLBase.advanced(by: dstOffset), 1, vDSP_Length(count))
-                                    vDSP_vsma(srcRight.advanced(by: srcOffset), 1, &rGain, dstRBase.advanced(by: dstOffset), 1, dstRBase.advanced(by: dstOffset), 1, vDSP_Length(count))
+                    if !hasTrackAutomation {
+                        if isUnityRate {
+                            let validStart = max(0, -srcStartSample)
+                            let validEnd = min(sliceFrameCount, bufFrames - srcStartSample)
+                            let count = validEnd - validStart
+                            if count > 0 {
+                                var lGain = staticLeftGain
+                                var rGain = staticRightGain
+                                let srcOffset = srcStartSample + validStart
+                                let dstOffset = destStartFrame + validStart
+                                outLeft.withUnsafeMutableBufferPointer { dstLPtr in
+                                    outRight.withUnsafeMutableBufferPointer { dstRPtr in
+                                        guard let dstLBase = dstLPtr.baseAddress, let dstRBase = dstRPtr.baseAddress else { return }
+                                        vDSP_vsma(srcLeft.advanced(by: srcOffset), 1, &lGain, dstLBase.advanced(by: dstOffset), 1, dstLBase.advanced(by: dstOffset), 1, vDSP_Length(count))
+                                        vDSP_vsma(srcRight.advanced(by: srcOffset), 1, &rGain, dstRBase.advanced(by: dstOffset), 1, dstRBase.advanced(by: dstOffset), 1, vDSP_Length(count))
+                                    }
                                 }
+                            }
+                        } else {
+                            for i in 0..<sliceFrameCount {
+                                let srcIdx = srcStartSample + Int(Double(i) * rateRatio)
+                                guard srcIdx >= 0 && srcIdx < bufFrames else { continue }
+                                let dIdx = destStartFrame + i
+                                outLeft[dIdx] += srcLeft[srcIdx] * staticLeftGain
+                                outRight[dIdx] += srcRight[srcIdx] * staticRightGain
                             }
                         }
                     } else {
-                        for i in 0..<sliceFrameCount {
-                            let srcIdx = srcStartSample + Int(Double(i) * rateRatio)
-                            guard srcIdx >= 0 && srcIdx < bufFrames else { continue }
-                            let dIdx = destStartFrame + i
-                            outLeft[dIdx] += srcLeft[srcIdx] * staticLeftGain
-                            outRight[dIdx] += srcRight[srcIdx] * staticRightGain
-                        }
-                    }
-                } else {
-                    var i = 0
-                    while i < sliceFrameCount {
-                        let blockEnd = min(sliceFrameCount, i + blockSize)
-                        let tSec = Double(destStartFrame + i) / sampleRate
-                        let (effVol, effPan, effMuted) = Self.evaluateTrackAutomation(
-                            track: track,
-                            at: tSec,
-                            sortedPoints: sortedAutomation,
-                            secPerBeat: secPerBeat
-                        )
-                        if !effMuted && effVol > 0.0001 {
-                            let pan = max(-1.0, min(1.0, effPan))
-                            var lGain = effVol * cosf((pan + 1.0) * Float.pi * 0.25) * 1.4142135
-                            var rGain = effVol * sinf((pan + 1.0) * Float.pi * 0.25) * 1.4142135
-                            if isUnityRate {
-                                let validStart = max(i, -srcStartSample)
-                                let validEnd = min(blockEnd, bufFrames - srcStartSample)
-                                let count = validEnd - validStart
-                                if count > 0 {
-                                    let srcOffset = srcStartSample + validStart
-                                    let dstOffset = destStartFrame + validStart
-                                    outLeft.withUnsafeMutableBufferPointer { dstLPtr in
-                                        outRight.withUnsafeMutableBufferPointer { dstRPtr in
-                                            guard let dstLBase = dstLPtr.baseAddress, let dstRBase = dstRPtr.baseAddress else { return }
-                                            vDSP_vsma(srcLeft.advanced(by: srcOffset), 1, &lGain, dstLBase.advanced(by: dstOffset), 1, dstLBase.advanced(by: dstOffset), 1, vDSP_Length(count))
-                                            vDSP_vsma(srcRight.advanced(by: srcOffset), 1, &rGain, dstRBase.advanced(by: dstOffset), 1, dstRBase.advanced(by: dstOffset), 1, vDSP_Length(count))
+                        var i = 0
+                        while i < sliceFrameCount {
+                            let blockEnd = min(sliceFrameCount, i + blockSize)
+                            let tSec = Double(destStartFrame + i) / sampleRate
+                            let (effVol, effPan, effMuted) = Self.evaluateTrackAutomation(
+                                track: track,
+                                at: tSec,
+                                sortedPoints: sortedAutomation,
+                                secPerBeat: secPerBeat
+                            )
+                            if !effMuted && effVol > 0.0001 {
+                                let pan = isMonoBus ? 0.0 : max(-1.0, min(1.0, effPan))
+                                let linearVol = useConsoleTaperOnAutomation
+                                    ? (Self.consoleLinearGain(for: effVol) * (busScaleProvider?(track) ?? 1.0))
+                                    : effVol
+                                var lGain: Float = pan > 0.0 ? linearVol * (1.0 - pan) : linearVol
+                                var rGain: Float = pan < 0.0 ? linearVol * (1.0 + pan) : linearVol
+                                if isUnityRate {
+                                    let validStart = max(i, -srcStartSample)
+                                    let validEnd = min(blockEnd, bufFrames - srcStartSample)
+                                    let count = validEnd - validStart
+                                    if count > 0 {
+                                        let srcOffset = srcStartSample + validStart
+                                        let dstOffset = destStartFrame + validStart
+                                        outLeft.withUnsafeMutableBufferPointer { dstLPtr in
+                                            outRight.withUnsafeMutableBufferPointer { dstRPtr in
+                                                guard let dstLBase = dstLPtr.baseAddress, let dstRBase = dstRPtr.baseAddress else { return }
+                                                vDSP_vsma(srcLeft.advanced(by: srcOffset), 1, &lGain, dstLBase.advanced(by: dstOffset), 1, dstLBase.advanced(by: dstOffset), 1, vDSP_Length(count))
+                                                vDSP_vsma(srcRight.advanced(by: srcOffset), 1, &rGain, dstRBase.advanced(by: dstOffset), 1, dstRBase.advanced(by: dstOffset), 1, vDSP_Length(count))
+                                            }
                                         }
                                     }
-                                }
-                            } else {
-                                for j in i..<blockEnd {
-                                    let srcIdx = srcStartSample + Int(Double(j) * rateRatio)
-                                    guard srcIdx >= 0 && srcIdx < bufFrames else { continue }
-                                    let dIdx = destStartFrame + j
-                                    outLeft[dIdx] += srcLeft[srcIdx] * lGain
-                                    outRight[dIdx] += srcRight[srcIdx] * rGain
+                                } else {
+                                    for j in i..<blockEnd {
+                                        let srcIdx = srcStartSample + Int(Double(j) * rateRatio)
+                                        guard srcIdx >= 0 && srcIdx < bufFrames else { continue }
+                                        let dIdx = destStartFrame + j
+                                        outLeft[dIdx] += srcLeft[srcIdx] * lGain
+                                        outRight[dIdx] += srcRight[srcIdx] * rGain
+                                    }
                                 }
                             }
+                            i = blockEnd
                         }
-                        i = blockEnd
                     }
                 }
             }
+        }
+
+        let musicalTracks = trackBuffers.filter { $0.track.role != .click && $0.track.role != .guide }
+        let utilityTracks = trackBuffers.filter { $0.track.role == .click || $0.track.role == .guide }
+        mixTrackSubset(musicalTracks)
+
+        if applySongEndFade && totalFrames > 0 {
+            let fadeWindow: (startSec: Double, endSec: Double)? = {
+                if song.fadeEndSectionEnabled, let endSec = song.endSectionForFade, endSec.endTime > endSec.startTime + 0.05 {
+                    return (endSec.startTime, min(totalSeconds, endSec.endTime))
+                } else if song.endFadeOutEnabled && totalSeconds > 5.0 {
+                    return (max(0.0, totalSeconds - 5.0), totalSeconds)
+                }
+                return nil
+            }()
+            if let fw = fadeWindow, fw.endSec > fw.startSec + 0.01 {
+                let fStart = max(0, min(totalFrames, Int((fw.startSec * sampleRate).rounded())))
+                let fEnd = max(fStart, min(totalFrames, Int((fw.endSec * sampleRate).rounded())))
+                let span = max(1, fEnd - fStart)
+                for f in fStart..<fEnd {
+                    let prog = Float(f - fStart) / Float(span)
+                    let gain = 0.5 * (1.0 + cosf(Float.pi * prog))
+                    outLeft[f] *= gain
+                    outRight[f] *= gain
+                }
+                if fEnd < totalFrames {
+                    for f in fEnd..<totalFrames {
+                        outLeft[f] = 0.0
+                        outRight[f] = 0.0
+                    }
+                }
+            }
+        }
+
+        // Mix Click and Guide after Song End Fade so utility tracks remain unfaded like live playback
+        if !utilityTracks.isEmpty {
+            mixTrackSubset(utilityTracks)
         }
 
         return (outLeft, outRight)
@@ -697,14 +820,17 @@ public final class OfflineBounceEngine {
     }
 
     private static func padChannelLinearGain(volume: Float, muted: Bool) -> Float {
-        if muted || volume <= 0.01 { return 0.0 }
-        if volume >= 0.80 {
-            let db = ((volume - 0.80) / 0.20) * 6.0
-            return pow(10.0, db / 20.0)
+        if muted { return 0.0 }
+        return consoleLinearGain(for: volume)
+    }
+
+    private static func sourceTimeForArrangementTime(_ arrangementTime: Double, sections: [SongSection]) -> Double {
+        guard !sections.isEmpty else { return arrangementTime }
+        if let sec = sections.first(where: { arrangementTime >= $0.startTime && arrangementTime < $0.endTime }) ?? sections.last {
+            let offset = max(0.0, min(sec.duration, arrangementTime - sec.startTime))
+            return sec.sourceAudioStartTime + offset
         }
-        let norm = (volume - 0.01) / 0.79
-        let db = -60.0 * (1.0 - norm)
-        return pow(10.0, db / 20.0)
+        return arrangementTime
     }
 
     private static func sampleLoopingPad(
@@ -851,7 +977,8 @@ public final class OfflineBounceEngine {
             // Evaluate effective pad state at tSec
             var padOn = initialPadActive
             var effKey = baseKey
-            if let activeKeyChange = song.keyChanges.last(where: { $0.audioTime <= tSec }) {
+            let srcTime = Self.sourceTimeForArrangementTime(tSec, sections: song.sections)
+            if let activeKeyChange = song.keyChanges.last(where: { $0.audioTime <= srcTime }) {
                 let effectiveKCKey = MusicalKeyHelper.transposedKey(originalKey: activeKeyChange.targetKey, semitones: song.transposeSemitones)
                 effKey = AudioSampleBank.normalizeKeyForPad(effectiveKCKey)
             }

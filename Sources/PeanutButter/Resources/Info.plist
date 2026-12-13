@@ -13,9 +13,9 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.6.0</string>
+    <string>1.7.0</string>
     <key>CFBundleVersion</key>
-    <string>27</string>
+    <string>28</string>
     <key>NSUpdateSecurityPolicy</key>
     <dict>
         <key>AllowProcesses</key>
@@ -118,6 +118,23 @@
                 <key>public.filename-extension</key>
                 <array>
                     <string>pbsong</string>
+                </array>
+            </dict>
+        </dict>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>com.peanutbutter.multitrack</string>
+            <key>UTTypeDescription</key>
+            <string>PeanutButter Multitrack Song Package</string>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>com.apple.package</string>
+                <string>public.composite-content</string>
+            </array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key>
+                <array>
                     <string>multitrack</string>
                 </array>
             </dict>

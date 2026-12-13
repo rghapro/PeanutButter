@@ -607,43 +607,9 @@ public struct BussesDrawerView: View {
             }
             
             let selectable = midiEngine.clockSelectableDestinations
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 6) {
+            VStack(spacing: 6) {
                 ForEach(selectable) { dest in
-                    let isSelected = midiEngine.midiClockDestinationIDs.contains(dest.id)
-                    Button(action: {
-                        midiEngine.toggleMIDIClockDestination(dest.id)
-                    }) {
-                        HStack(spacing: 8) {
-                            Image(systemName: isSelected ? "checkmark.square.fill" : "square")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(isSelected ? Color(red: 0.20, green: 0.75, blue: 0.95) : Color(white: 0.45))
-                            
-                            Text(dest.name)
-                                .font(.system(size: 11, weight: isSelected ? .bold : .medium))
-                                .foregroundColor(isSelected ? .white : Color(white: 0.75))
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                            
-                            Spacer()
-                            
-                            Text(dest.isVirtual ? "VIRTUAL" : "MIDI")
-                                .font(.system(size: 8, weight: .black, design: .monospaced))
-                                .foregroundColor(dest.isVirtual ? Color(red: 0.98, green: 0.65, blue: 0.20) : Color(white: 0.55))
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 2)
-                                .background(Color(white: 0.18))
-                                .cornerRadius(3)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(isSelected ? Color(red: 0.20, green: 0.75, blue: 0.95).opacity(0.14) : Color(white: 0.09))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 5)
-                                .stroke(isSelected ? Color(red: 0.20, green: 0.75, blue: 0.95).opacity(0.45) : Color(white: 0.18), lineWidth: 1)
-                        )
-                        .cornerRadius(5)
-                    }
-                    .buttonStyle(.plain)
+                    deviceClockRow(for: dest)
                 }
             }
             .opacity(midiEngine.isMIDIClockEnabled ? 1.0 : 0.65)
@@ -653,7 +619,7 @@ public struct BussesDrawerView: View {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 10))
                         .foregroundColor(.orange)
-                    Text("Select one or more MIDI devices above to transmit MIDI Clock.")
+                    Text("Select one or more MIDI devices above to transmit MIDI Clock / Tap Tempo.")
                         .font(.system(size: 10, weight: .medium))
                         .foregroundColor(.orange)
                 }
@@ -661,12 +627,190 @@ public struct BussesDrawerView: View {
                 Text("No external MIDI interfaces detected (Virtual Out is still available).")
                     .font(.system(size: 9))
                     .foregroundColor(Color(white: 0.48))
+            } else if midiEngine.midiClockDestinationIDs.contains(where: { midiEngine.clockConfig(for: $0).mode == .tapTempoCC }) {
+                Text("Tip: For Tap CC devices (like Helix over WIDI), turn Receive MIDI Clock OFF on the pedal.")
+                    .font(.system(size: 9))
+                    .foregroundColor(Color(white: 0.50))
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
         .background(Color(white: 0.12))
         .cornerRadius(6)
+    }
+
+    private func deviceClockRow(for dest: MIDIOutputDestination) -> some View {
+        let isSelected = midiEngine.midiClockDestinationIDs.contains(dest.id)
+        let config = midiEngine.clockConfig(for: dest.id)
+        let accent = Color(red: 0.20, green: 0.75, blue: 0.95)
+
+        return VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Button(action: {
+                    midiEngine.toggleMIDIClockDestination(dest.id)
+                }) {
+                    HStack(spacing: 8) {
+                        Image(systemName: isSelected ? "checkmark.square.fill" : "square")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(isSelected ? accent : Color(white: 0.45))
+
+                        Text(dest.name)
+                            .font(.system(size: 11, weight: isSelected ? .bold : .medium))
+                            .foregroundColor(isSelected ? .white : Color(white: 0.75))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+
+                        Text(dest.isVirtual ? "VIRTUAL" : "MIDI")
+                            .font(.system(size: 8, weight: .black, design: .monospaced))
+                            .foregroundColor(dest.isVirtual ? Color(red: 0.98, green: 0.65, blue: 0.20) : Color(white: 0.55))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Color(white: 0.18))
+                            .cornerRadius(3)
+
+                        Spacer(minLength: 4)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if isSelected {
+                    HStack(spacing: 2) {
+                        deviceModePill(title: "Clock (0xF8)", isActive: config.mode == .beatClock) {
+                            var updated = config
+                            updated.mode = .beatClock
+                            midiEngine.setClockConfig(updated, for: dest.id)
+                        }
+                        deviceModePill(title: "Tap CC", isActive: config.mode == .tapTempoCC) {
+                            var updated = config
+                            updated.mode = .tapTempoCC
+                            midiEngine.setClockConfig(updated, for: dest.id)
+                        }
+                    }
+                    .padding(2)
+                    .background(Color(white: 0.08))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 4)
+                            .stroke(Color(white: 0.20), lineWidth: 1)
+                    )
+                    .cornerRadius(4)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+
+            if isSelected && config.mode == .tapTempoCC {
+                Divider()
+                    .background(accent.opacity(0.22))
+                deviceTapConfigRow(for: dest, config: config)
+            }
+        }
+        .background(isSelected ? accent.opacity(0.12) : Color(white: 0.09))
+        .overlay(
+            RoundedRectangle(cornerRadius: 5)
+                .stroke(isSelected ? accent.opacity(0.45) : Color(white: 0.18), lineWidth: 1)
+        )
+        .cornerRadius(5)
+    }
+
+    private func deviceModePill(title: String, isActive: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 9, weight: isActive ? .bold : .medium))
+                .foregroundColor(isActive ? .white : Color(white: 0.60))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(isActive ? Color(red: 0.20, green: 0.75, blue: 0.95).opacity(0.26) : Color.clear)
+                .cornerRadius(3)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func deviceTapConfigRow(for dest: MIDIOutputDestination, config: MIDIClockDeviceConfig) -> some View {
+        let accent = Color(red: 0.20, green: 0.75, blue: 0.95)
+        let channelBinding = Binding<Int>(
+            get: { midiEngine.clockConfig(for: dest.id).channel },
+            set: { newValue in
+                var updated = midiEngine.clockConfig(for: dest.id)
+                updated.channel = newValue
+                midiEngine.setClockConfig(updated, for: dest.id)
+            }
+        )
+        let ccBinding = Binding<Int>(
+            get: { midiEngine.clockConfig(for: dest.id).ccNumber },
+            set: { newValue in
+                var updated = midiEngine.clockConfig(for: dest.id)
+                updated.ccNumber = newValue
+                midiEngine.setClockConfig(updated, for: dest.id)
+            }
+        )
+        let tapsBinding = Binding<Int>(
+            get: { midiEngine.clockConfig(for: dest.id).burstCount },
+            set: { newValue in
+                var updated = midiEngine.clockConfig(for: dest.id)
+                updated.burstCount = newValue
+                midiEngine.setClockConfig(updated, for: dest.id)
+            }
+        )
+
+        return HStack(spacing: 10) {
+            HStack(spacing: 4) {
+                Text("Ch")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(Color(white: 0.6))
+                Picker("", selection: channelBinding) {
+                    ForEach(1...16, id: \.self) { ch in
+                        Text("\(ch)").tag(ch)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 52)
+            }
+
+            HStack(spacing: 4) {
+                Text("CC")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(Color(white: 0.6))
+                Stepper(value: ccBinding, in: 0...127) {
+                    Text("\(config.ccNumber)")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundColor(.white)
+                        .frame(width: 26, alignment: .trailing)
+                }
+            }
+
+            HStack(spacing: 4) {
+                Text("Taps")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(Color(white: 0.6))
+                Stepper(value: tapsBinding, in: 2...8) {
+                    Text("\(config.burstCount)")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundColor(.white)
+                        .frame(width: 14, alignment: .trailing)
+                }
+            }
+
+            Spacer()
+
+            Button("Tap Now") {
+                midiEngine.sendManualTapTempoBurst(bpm: engine.currentSong.bpm, for: dest.id)
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 10, weight: .bold))
+            .foregroundColor(.white)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(accent.opacity(0.30))
+            .overlay(
+                RoundedRectangle(cornerRadius: 4)
+                    .stroke(accent.opacity(0.60), lineWidth: 1)
+            )
+            .cornerRadius(4)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(Color(white: 0.08).opacity(0.85))
     }
     
     // MARK: - Auto-Assign Helper
@@ -680,5 +824,6 @@ public struct BussesDrawerView: View {
         }
         engine.recalculateAggregateWaveform()
         engine.updateMatrix()
+        engine.markSessionChanged()
     }
 }

@@ -279,7 +279,7 @@ public struct SongBuilderView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(isImportingStems)
-                .help("Save standalone .pbsong directly into your Local Song Library (~/Music/PeanutButter/Songs)")
+                .help("Save standalone .pbsong directly into your Local Song Library (~/Library/Application Support/PeanutButter/Songs)")
 
                 if libraryManager.isCloudConnected {
                     Button(action: saveToCloudLibraryFromBuilder) {

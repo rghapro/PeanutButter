@@ -356,7 +356,15 @@ extension MultitrackAudioEngine {
         var songBuffers: [UUID: AVAudioPCMBuffer] = [:]
         if idx == currentSongIndex {
             songTracks = tracks
-            for (tid, ch) in channels { songBuffers[tid] = ch.buffer }
+            for track in tracks {
+                if Self.isClickTrack(track), let upClick = uploadedClickBuffers[song.id] {
+                    songBuffers[track.id] = upClick
+                } else if Self.isGuideTrack(track), let upGuide = uploadedGuideBuffers[song.id] {
+                    songBuffers[track.id] = upGuide
+                } else if let buf = pristineMasterBuffers[track.id] ?? channels[track.id]?.buffer {
+                    songBuffers[track.id] = buf
+                }
+            }
         } else if let cached = songBuffersCache[song.id] {
             songTracks = cached.map { $0.track }
             for item in cached { songBuffers[item.track.id] = item.buffer }
@@ -1279,22 +1287,26 @@ extension MultitrackAudioEngine {
             }
 
             // 2. Smoothly move faders and pans matching the duration of the automation [rampStart ... rampStart + duration]
-            if durationSec > 0.001 && currentSec >= rampStart && currentSec <= rampEnd {
-                let progress = Float((currentSec - rampStart) / durationSec)
+            let crossedRampEnd = (durationSec > 0.001 && prevSec < rampEnd && currentSec > rampEnd)
+            if durationSec > 0.001 && ((currentSec >= rampStart && currentSec <= rampEnd) || crossedRampEnd) {
+                let progress: Float = crossedRampEnd ? 1.0 : Float((currentSec - rampStart) / durationSec)
+                var didChangeBusOrPan = false
                 
                 for track in tracks {
-                    guard let targetVol = point.trackFaders[track.id] else { continue }
-                    var priorVol: Float? = nil
-                    var j = idx - 1
-                    while j >= 0 {
-                        if sorted[j].startSec < rampStart, let v = sorted[j].point.trackFaders[track.id] {
-                            priorVol = v
-                            break
+                    if let targetVol = point.trackFaders[track.id] {
+                        var priorVol: Float? = nil
+                        var j = idx - 1
+                        while j >= 0 {
+                            if sorted[j].startSec < rampStart, let v = sorted[j].point.trackFaders[track.id] {
+                                priorVol = v
+                                break
+                            }
+                            j -= 1
                         }
-                        j -= 1
+                        let startVol = priorVol ?? baseTrackVolumes[track.id] ?? 0.80
+                        let nextVol = max(0.0, min(1.0, startVol + (targetVol - startVol) * progress))
+                        track.setLiveVolume(nextVol, forceDisplay: crossedRampEnd)
                     }
-                    let startVol = priorVol ?? baseTrackVolumes[track.id] ?? 0.80
-                    track.volume = max(0.0, min(1.0, startVol + (targetVol - startVol) * progress))
                     
                     if let targetPan = point.trackPans[track.id] {
                         var priorPan: Float? = nil
@@ -1308,6 +1320,7 @@ extension MultitrackAudioEngine {
                         }
                         let startPan = priorPan ?? baseTrackPans[track.id] ?? 0.0
                         track.pan = max(-1.0, min(1.0, startPan + (targetPan - startPan) * progress))
+                        didChangeBusOrPan = true
                     }
                 }
                 
@@ -1328,6 +1341,7 @@ extension MultitrackAudioEngine {
                     }
                     let startBusVol = priorBusVol ?? baseBusVolumes[bus.name] ?? 0.80
                     bus.volume = max(0.0, min(1.0, startBusVol + (targetBusVol - startBusVol) * progress))
+                    didChangeBusOrPan = true
                 }
                 
                 if let targetPadVol = point.padVolume {
@@ -1342,6 +1356,7 @@ extension MultitrackAudioEngine {
                     }
                     let startPadVol = priorPadVol ?? basePadVolume
                     padChannelVolume = max(0.0, min(1.0, startPadVol + (targetPadVol - startPadVol) * progress))
+                    didChangeBusOrPan = true
                 }
                 if let targetPadPan = point.padPan {
                     var priorPadPan: Float? = nil
@@ -1355,10 +1370,14 @@ extension MultitrackAudioEngine {
                     }
                     let startPadPan = priorPadPan ?? basePadPan
                     padChannelPan = max(-1.0, min(1.0, startPadPan + (targetPadPan - startPadPan) * progress))
+                    didChangeBusOrPan = true
                 }
                 
-                updateMatrix()
-                objectWillChange.send()
+                if didChangeBusOrPan || crossedRampEnd {
+                    updateMatrix(persistBusRouting: false)
+                } else {
+                    updateAllNonPadTrackGainsFastPath()
+                }
             }
         }
     }
@@ -1724,9 +1743,10 @@ extension MultitrackAudioEngine {
                 var finalBuf: AVAudioPCMBuffer
                 if guideSoloedSubChannels.isEmpty {
                     finalBuf = upBuf
-                } else if let silentBase = AVAudioPCMBuffer(pcmFormat: upBuf.format, frameCapacity: upBuf.frameLength) {
+                } else if let floatFmt = AVAudioFormat(standardFormatWithSampleRate: upBuf.format.sampleRate, channels: upBuf.format.channelCount),
+                          let silentBase = AVAudioPCMBuffer(pcmFormat: floatFmt, frameCapacity: upBuf.frameLength) {
                     silentBase.frameLength = upBuf.frameLength
-                    for ch in 0..<Int(upBuf.format.channelCount) {
+                    for ch in 0..<Int(floatFmt.channelCount) {
                         if let ptr = silentBase.floatChannelData?[ch] {
                             memset(ptr, 0, Int(upBuf.frameLength) * MemoryLayout<Float>.size)
                         }

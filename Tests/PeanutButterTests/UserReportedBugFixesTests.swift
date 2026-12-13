@@ -1664,4 +1664,182 @@ struct UserReportedBugFixesTests {
         #expect(projectedStale[0].primaryValue == 22)
         #expect(projectedStale[0].sectionId == cutVerse.id)
     }
+
+    @MainActor
+    @Test func automationDoesNotBleedAcrossArrangementsOrDefault() {
+        let engine = MultitrackAudioEngine()
+        let trackId = UUID()
+        let secIntro = SongSection(name: "Intro", startTime: 0.0, audioStartTime: 0.0, duration: 8.0)
+        let secVerse = SongSection(name: "Verse 1", startTime: 8.0, audioStartTime: 8.0, duration: 8.0)
+
+        let autoPoint = AutomationPoint(
+            time: 4.0,
+            sectionId: secIntro.id,
+            trackFaders: [trackId: 0.35],
+            trackMutes: [trackId: true]
+        )
+
+        let withAutoArr = SavedArrangement(
+            name: "WithAuto",
+            sections: [secIntro, secVerse],
+            automationPoints: [autoPoint]
+        )
+        let noAutoArr = SavedArrangement(
+            name: "NoAuto",
+            sections: [secIntro, secVerse],
+            automationPoints: []
+        )
+
+        let song = Song(
+            title: "Automation Isolation Test",
+            bpm: 120.0,
+            musicalKey: "G",
+            sections: [secIntro, secVerse],
+            defaultSections: [secIntro, secVerse],
+            savedArrangements: [withAutoArr, noAutoArr]
+        )
+
+        engine.currentSetlist = Setlist(name: "Test Set", songs: [song])
+        engine.currentSongIndex = 0
+        engine.currentSong = song
+
+        // 1. Select WithAuto -> automation is active
+        engine.selectArrangement(id: withAutoArr.id, forSongIndex: 0)
+        #expect(engine.currentSong.automationPoints.count == 1)
+
+        // 2. Select NoAuto -> automation is empty and NoAuto arrangement is not polluted
+        engine.selectArrangement(id: noAutoArr.id, forSongIndex: 0)
+        #expect(engine.currentSong.automationPoints.isEmpty)
+        let storedNoAuto = engine.currentSong.savedArrangements.first(where: { $0.id == noAutoArr.id })
+        #expect(storedNoAuto?.automationPoints.isEmpty == true)
+
+        // 3. Switch back to WithAuto -> its automation is preserved
+        engine.selectArrangement(id: withAutoArr.id, forSongIndex: 0)
+        #expect(engine.currentSong.automationPoints.count == 1)
+
+        // 4. Switch to Default -> Default stays clean with no leaked automation
+        engine.selectArrangement(id: nil, forSongIndex: 0)
+        #expect(engine.currentSong.automationPoints.isEmpty)
+        #expect(engine.currentSong.defaultAutomationPoints.isEmpty)
+
+        // 5. Switch back to WithAuto -> its automation is still intact
+        engine.selectArrangement(id: withAutoArr.id, forSongIndex: 0)
+        #expect(engine.currentSong.automationPoints.count == 1)
+    }
+
+    @MainActor
+    @Test func renameSavedArrangementUpdatesSongSetlistRejectsDuplicatesAndSyncsFromLibrary() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("RenameArrTest-\(UUID().uuidString)", isDirectory: true)
+        let localSongsDir = tempRoot.appendingPathComponent("LocalSongs", isDirectory: true)
+        try fm.createDirectory(at: localSongsDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let secIntro = SongSection(name: "Intro", startTime: 0.0, audioStartTime: 0.0, duration: 8.0)
+        let arrA = SavedArrangement(name: "1 Guitar Main", sections: [secIntro])
+        let arrB = SavedArrangement(name: "Simplified", sections: [secIntro])
+
+        let song = Song(
+            title: "Rename Test Song",
+            bpm: 128.0,
+            musicalKey: "G",
+            sections: [secIntro],
+            defaultSections: [secIntro],
+            savedArrangements: [arrA, arrB],
+            activeArrangementId: arrA.id
+        )
+
+        let engine = MultitrackAudioEngine()
+        engine.currentSetlist = Setlist(name: "Test Set", songs: [song])
+        engine.currentSongIndex = 0
+        engine.currentSong = song
+
+        // Rejects empty, "Default", and case-insensitive duplicates
+        #expect(engine.renameSavedArrangement(id: arrA.id, to: "   ", forSongIndex: 0) == false)
+        #expect(engine.renameSavedArrangement(id: arrA.id, to: "default", forSongIndex: 0) == false)
+        #expect(engine.renameSavedArrangement(id: arrA.id, to: "simplified", forSongIndex: 0) == false)
+        #expect(engine.currentSong.savedArrangements.first(where: { $0.id == arrA.id })?.name == "1 Guitar Main")
+
+        // Valid rename updates currentSong & currentSetlist while keeping UUID and activeArrangementId
+        #expect(engine.renameSavedArrangement(id: arrA.id, to: "  Acoustic Main  ", forSongIndex: 0) == true)
+        #expect(engine.currentSong.savedArrangements.first(where: { $0.id == arrA.id })?.name == "Acoustic Main")
+        #expect(engine.currentSetlist.songs[0].savedArrangements.first(where: { $0.id == arrA.id })?.name == "Acoustic Main")
+        #expect(engine.currentSong.activeArrangementId == arrA.id)
+
+        // Library sync propagates a renamed arrangement (matching UUID) to an older setlist copy
+        let pkgDir = localSongsDir.appendingPathComponent("Rename Test Song.pbsong", isDirectory: true)
+        try fm.createDirectory(at: pkgDir, withIntermediateDirectories: true)
+        var libArrA = arrA
+        libArrA.name = "Acoustic Updated In Library"
+        let libMeta = SongPackageMetadata(
+            id: song.id,
+            title: song.title,
+            artist: song.artist,
+            bpm: song.bpm,
+            originalBPM: song.bpm,
+            timeSignatureNumerator: 4,
+            timeSignatureDenominator: 4,
+            musicalKey: song.musicalKey,
+            sections: [secIntro],
+            savedArrangements: [libArrA, arrB],
+            tracks: []
+        )
+        let encoder = JSONEncoder()
+        try encoder.encode(libMeta).write(to: pkgDir.appendingPathComponent("song.json"))
+
+        // Reset setlist song back to old name and sync from library
+        engine.currentSetlist.songs[0].savedArrangements[0].name = "1 Guitar Main"
+        engine.currentSong.savedArrangements[0].name = "1 Guitar Main"
+        engine.syncLibraryArrangements(forSongIndex: 0, localSongsDirOverride: localSongsDir)
+
+        let syncedArr = engine.currentSetlist.songs[0].savedArrangements.filter { $0.id == arrA.id }
+        #expect(syncedArr.count == 1)
+        #expect(syncedArr[0].name == "Acoustic Updated In Library")
+    }
+
+    @Test func playbackImporterSnapshotTempoScaleNormalizesShiftedArrangementTimestamps() {
+        // Simulates How Great Thou Art (Live): original 67.5 BPM vs snapshot stored at 70 BPM
+        let defaultPairs: [(start: TimeInterval, duration: TimeInterval, name: String)] = [
+            (0.0, 7.11, "Count Off"),
+            (7.11, 14.22, "Intro"),
+            (21.33, 28.44, "Verse 1"),
+            (49.78, 28.44, "Verse 2"),
+            (78.22, 28.44, "Chorus"),
+            (501.57, 7.11, "Ending")
+        ]
+        let durationMap = Dictionary(
+            defaultPairs.map { (Int(($0.start * 100.0).rounded()), $0.duration) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        // Snapshot stored at 70 BPM (67.5 / 70.0 = 0.9642857x) with Intro cut
+        let ratio = 67.5 / 70.0
+        let rawStartsAndNames: [(start: TimeInterval, name: String)] = [
+            (0.0, "Count Off"),
+            (21.33 * ratio, "Verse 1"),
+            (49.78 * ratio, "Verse 2"),
+            (78.22 * ratio, "Chorus"),
+            (501.57 * ratio, "Ending")
+        ]
+
+        // Even when snap["tempo"] is absent, ratio is inferred from matching section timestamps
+        let inferredScale = PlaybackImporter.snapshotTempoScaleToOriginal(
+            rawStartsAndNames: rawStartsAndNames,
+            defaultStartDurationPairs: defaultPairs,
+            snapshotBPM: nil,
+            originalBPM: 67.5
+        )
+        #expect(abs(inferredScale - (70.0 / 67.5)) < 0.01)
+
+        // Scaled Ending snaps cleanly to 501.57 with its full 7.11s duration (not 0.10s)
+        let scaledEnding = rawStartsAndNames.last!.start * inferredScale
+        let matchedEnding = PlaybackImporter.lookupSnapshotDefaultMatch(
+            forAudioStart: scaledEnding,
+            durationByAudioStart: durationMap,
+            defaultPairs: defaultPairs
+        )
+        #expect(matchedEnding != nil)
+        #expect(abs((matchedEnding?.snappedStart ?? 0) - 501.57) < 0.01)
+        #expect(abs((matchedEnding?.duration ?? 0) - 7.11) < 0.01)
+    }
 }

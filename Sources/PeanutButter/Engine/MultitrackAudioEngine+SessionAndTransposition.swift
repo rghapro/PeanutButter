@@ -1610,6 +1610,13 @@ extension MultitrackAudioEngine {
         songTrackMetadataBackup.removeValue(forKey: removedSong.id)
         songWaveformCache.removeValue(forKey: removedSong.id)
         songTransposedBuffersCache.removeValue(forKey: removedSong.id)
+        uploadedClickBuffers.removeValue(forKey: removedSong.id)
+        uploadedGuideBuffers.removeValue(forKey: removedSong.id)
+        generatedClickBuffers.removeValue(forKey: removedSong.id)
+        generatedGuideBuffers.removeValue(forKey: removedSong.id)
+        generatedGuideLoopStates.removeValue(forKey: removedSong.id)
+        guideCueMeterEvents.removeValue(forKey: removedSong.id)
+        lastTransposeSourceBySong.removeValue(forKey: removedSong.id)
         songAnnouncementCache.removeValue(forKey: removedSong.id)
         
         if currentSetlist.songs.isEmpty {
@@ -1648,9 +1655,13 @@ extension MultitrackAudioEngine {
         songWaveformCache.removeAll()
         previewWaveformSongIds.removeAll()
         songTransposedBuffersCache.removeAll()
+        uploadedClickBuffers.removeAll()
+        uploadedGuideBuffers.removeAll()
         generatedClickBuffers.removeAll()
         generatedGuideBuffers.removeAll()
         generatedGuideLoopStates.removeAll()
+        guideCueMeterEvents.removeAll()
+        lastTransposeSourceBySong.removeAll()
         songAnnouncementCache.removeAll()
         songAnnouncementWarmingKeys.removeAll()
         cancelSongAnnouncement(stopClockIfIdle: false)
@@ -1682,9 +1693,13 @@ extension MultitrackAudioEngine {
         let previousIdx: Int? = currentSetlist.songs.isEmpty ? nil : currentSongIndex
         
         if !currentSong.title.isEmpty && !tracks.isEmpty {
+            restoreSongEndFadeVolumesIfNeeded()
+            if !currentSong.automationPoints.isEmpty {
+                restoreAutomatedParametersToBaseMix(updateAudioMatrix: false)
+            }
             var currentBuffers: [(StemTrack, AVAudioPCMBuffer)] = []
             for track in tracks {
-                if let ch = channels[track.id], let buf = ch.buffer {
+                if let buf = pristineMasterBuffers[track.id] ?? channels[track.id]?.buffer {
                     currentBuffers.append((track, buf))
                 }
             }
@@ -2675,9 +2690,13 @@ extension MultitrackAudioEngine {
         songWaveformCache.removeAll()
         previewWaveformSongIds.removeAll()
         songTransposedBuffersCache.removeAll()
+        uploadedClickBuffers.removeAll()
+        uploadedGuideBuffers.removeAll()
         generatedClickBuffers.removeAll()
         generatedGuideBuffers.removeAll()
         generatedGuideLoopStates.removeAll()
+        guideCueMeterEvents.removeAll()
+        lastTransposeSourceBySong.removeAll()
         songAnnouncementCache.removeAll()
         songAnnouncementWarmingKeys.removeAll()
         cancelSongAnnouncement(stopClockIfIdle: false)

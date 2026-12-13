@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import Testing
+import JellyChartKit
 @testable import PeanutButter
 
 @Suite("Practice Mode Export")
@@ -227,6 +228,8 @@ struct PracticeModeExportTests {
         #expect(listing.contains("practice_manifest.json"))
         #expect(listing.contains("stems/\(songFolder)/click.m4a"))
         #expect(listing.contains("Stored"))
+        #expect(!listing.contains("pdfs/"))
+        #expect(!listing.contains("variant_pdfs/"))
     }
 
     @Test
@@ -248,5 +251,93 @@ struct PracticeModeExportTests {
         song.directionalCues[0] = DirectionalCue(id: cueId, time: 4.0, label: "Softly")
         let hashEditedCue = PracticeAudioBouncer.revisionHash(for: song, tracks: [guide])
         #expect(hashEditedCue != hashWithCue)
+    }
+
+    @Test
+    func writePracticeBundleIncludesSongAndVariantPDFs() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("PracticePdfZipTest-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let defaultPdfData = Data("%PDF-1.4 default chart".utf8)
+        let pianoPdfData = Data("%PDF-1.4 piano chart".utf8)
+
+        let defaultVariant = SongChartVariant(
+            name: "Lead Sheet (PDF)",
+            instrumentRole: .chordChart,
+            chart: SongChart(title: "Holy Forever", artist: "Chris Tomlin", baseKey: "Bb", sourceFormat: .pdf, sections: []),
+            pdfData: defaultPdfData,
+            isDefault: true
+        )
+        let pianoVariant = SongChartVariant(
+            name: "Piano (PDF)",
+            instrumentRole: .piano,
+            chart: SongChart(title: "Holy Forever", artist: "Chris Tomlin", baseKey: "Bb", sourceFormat: .pdf, sections: []),
+            pdfData: pianoPdfData,
+            isDefault: false
+        )
+        let chordProVariant = SongChartVariant(
+            name: "ChordPro",
+            instrumentRole: .acousticGuitar,
+            chart: SongChart(title: "Holy Forever", artist: "Chris Tomlin", baseKey: "Bb", sourceFormat: .structured, sections: []),
+            pdfData: nil,
+            isDefault: false
+        )
+
+        let song = Song(
+            title: "Holy Forever",
+            artist: "Chris Tomlin",
+            bpm: 72.0,
+            musicalKey: "Bb",
+            sections: [SongSection(name: "Intro", startTime: 0.0, duration: 1.0)],
+            chart: defaultVariant.chart,
+            chartPdfData: defaultPdfData,
+            chartVariants: [defaultVariant, pianoVariant, chordProVariant]
+        )
+
+        let click = StemTrack(name: "Click", role: .click)
+        let buf = try makeToneBuffer(sampleRate: 44100.0, duration: 1.0)
+        let cacheRoot = tempRoot.appendingPathComponent("cache", isDirectory: true)
+        let (entry, stemURLs) = try PracticeAudioBouncer.bakeSongStems(
+            song: song,
+            trackBuffers: [(click, buf)],
+            sampleRate: 44100.0,
+            cacheRootURL: cacheRoot
+        )
+
+        let setlist = Setlist(name: "Sunday PDF Practice", songs: [song])
+        let manifest = PracticeSetManifest(setlistId: setlist.id, setlistName: setlist.name, songs: [entry])
+        let archiveURL = tempRoot.appendingPathComponent("Sunday PDF Practice.jellypractice")
+
+        try PracticeAudioBouncer.writePracticeBundle(
+            setlist: setlist,
+            manifest: manifest,
+            stemURLsBySong: [song.id: stemURLs],
+            to: archiveURL
+        )
+        try PlaybackFileManager.validateZipArchive(at: archiveURL)
+
+        let extractDir = tempRoot.appendingPathComponent("extracted", isDirectory: true)
+        try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+        proc.arguments = ["-q", archiveURL.path, "-d", extractDir.path]
+        try proc.run()
+        proc.waitUntilExit()
+        #expect(proc.terminationStatus == 0)
+
+        let primaryPdfURL = extractDir.appendingPathComponent("pdfs/\(song.id.uuidString).pdf")
+        let defaultVariantPdfURL = extractDir.appendingPathComponent("variant_pdfs/\(defaultVariant.id.uuidString).pdf")
+        let pianoVariantPdfURL = extractDir.appendingPathComponent("variant_pdfs/\(pianoVariant.id.uuidString).pdf")
+        let chordProVariantPdfURL = extractDir.appendingPathComponent("variant_pdfs/\(chordProVariant.id.uuidString).pdf")
+
+        #expect(fm.fileExists(atPath: primaryPdfURL.path))
+        #expect(try Data(contentsOf: primaryPdfURL) == defaultPdfData)
+        #expect(fm.fileExists(atPath: defaultVariantPdfURL.path))
+        #expect(try Data(contentsOf: defaultVariantPdfURL) == defaultPdfData)
+        #expect(fm.fileExists(atPath: pianoVariantPdfURL.path))
+        #expect(try Data(contentsOf: pianoVariantPdfURL) == pianoPdfData)
+        #expect(!fm.fileExists(atPath: chordProVariantPdfURL.path))
     }
 }

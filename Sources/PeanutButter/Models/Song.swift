@@ -2034,7 +2034,7 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
     
     enum CodingKeys: String, CodingKey {
         case id, title, artist, bpm, originalBPM, timeSignatureNumerator, timeSignatureDenominator, timeSignatureChanges, tempoEvents, keyChanges, musicalKey, transposeSemitones, preserveVocalFormants, sections, defaultSections, savedArrangements, activeArrangementId, defaultMidiCues, defaultDirectionalCues, defaultAutomationPoints, defaultSmpteCue, stemURLs, beatGrid, midiCues, directionalCues, automationPoints, smpteCue, proPresenterPlaylist, proPresenterPlaylistItem, transitionType, continuePad, continueClick, cueNextSongSection, announceSongEnabled, endFadeOutEnabled, fadeEndSectionEnabled, startPadWithSong, padPresetId, padIntroOutroOnly
-        case clickSource, guideSource, guideVoice, guideFallbackVoice, clickSound, usesDefaultClickSound, usesDefaultGuideVoice, usesDefaultGuideFallback, clickAccentEnabled, clickQuarterEnabled, clickEighthEnabled, clickSixteenthEnabled, clickAccentVolume, clickQuarterVolume, clickEighthVolume, clickSixteenthVolume, guideCountInEnabled, speakDirectionalCuesOnUploadedGuide, guideSectionsVolume, guideSectionsEnabled, guideDirectionsVolume, guideDirectionsEnabled, guideFallbackVolume, guideFallbackEnabled, autoInfiniteLoop, excludesClickAndGuide, chart, chartPdfData, chartVariants, skipInJellyCharts, playbackContentKey
+        case clickSource, guideSource, guideVoice, guideFallbackVoice, clickSound, usesDefaultClickSound, usesDefaultGuideVoice, usesDefaultGuideFallback, clickAccentEnabled, clickQuarterEnabled, clickEighthEnabled, clickSixteenthEnabled, clickAccentVolume, clickQuarterVolume, clickEighthVolume, clickSixteenthVolume, guideCountInEnabled, speakDirectionalCuesOnUploadedGuide, guideSectionsVolume, guideSectionsEnabled, guideDirectionsVolume, guideDirectionsEnabled, guideFallbackVolume, guideFallbackEnabled, autoInfiniteLoop, excludesClickAndGuide, chart, chartPdfData, chartVariants, skipInJellyCharts, playbackContentKey, sourceSongId
     }
     
     public init(from decoder: Decoder) throws {
@@ -2120,6 +2120,7 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         self.chartVariants = try container.decodeIfPresent([SongChartVariant].self, forKey: .chartVariants) ?? []
         self.skipInJellyCharts = try container.decodeIfPresent(Bool.self, forKey: .skipInJellyCharts) ?? false
         self.playbackContentKey = try container.decodeIfPresent(String.self, forKey: .playbackContentKey)
+        self.sourceSongId = try container.decodeIfPresent(UUID.self, forKey: .sourceSongId)
         self.normalizeChartVariants()
         
         if !self.beatGrid.isEmpty || !self.timeSignatureChanges.isEmpty || !self.tempoEvents.isEmpty {
@@ -2214,7 +2215,12 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
             return trimmed
         }
 
-        return sections.map { sec in
+        let hasDynamicGrid = !beatGrid.isEmpty || !timeSignatureChanges.isEmpty || !tempoEvents.isEmpty
+        let srcGrid = hasDynamicGrid ? sourceBeatGrid() : beatGrid
+        let effGrid = hasDynamicGrid ? effectiveBeatGrid(totalDuration: totalDuration) : []
+        let sortedTSChanges = timeSignatureChanges.sorted { $0.audioTime < $1.audioTime }
+
+        return sections.map { sec -> ArrangementSectionRef in
             var trimStart: Double? = nil
             var trimEnd: Double? = nil
 
@@ -2244,15 +2250,30 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
                 }
             }
 
-            let startBar = activeMarker(at: sec.startTime)?.bar ?? sec.startMeasure
-            let barCount = Song.measureCount(
-                inSourceGrid: beatGrid,
-                audioStart: sec.startTime,
-                duration: sec.duration,
-                fallbackBPM: bpm,
-                timeSignatureNumerator: timeSignatureNumerator,
-                timeSignatureDenominator: timeSignatureDenominator
-            )
+            let startBar: Int = {
+                if !effGrid.isEmpty, let marker = effGrid.last(where: { $0.time <= sec.startTime + 0.05 }) {
+                    return marker.bar
+                }
+                return activeMarker(at: sec.sourceAudioStartTime)?.bar ?? sec.startMeasure
+            }()
+
+            let barCount: Int = {
+                let isBlankClick = sec.effectiveIsClickSection &&
+                    (sec.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "click section" || sec.abbreviation == "CLK")
+                if isBlankClick || sec.duration <= 0.05 {
+                    return max(1, sec.measureCount)
+                }
+                let srcStart = sec.sourceAudioStartTime
+                let activeTS = sortedTSChanges.last(where: { srcStart + 0.005 >= $0.audioTime })
+                return Song.measureCount(
+                    inSourceGrid: srcGrid,
+                    audioStart: srcStart,
+                    duration: sec.duration,
+                    fallbackBPM: bpm,
+                    timeSignatureNumerator: activeTS?.numerator ?? timeSignatureNumerator,
+                    timeSignatureDenominator: activeTS?.denominator ?? timeSignatureDenominator
+                )
+            }()
 
             return ArrangementSectionRef(
                 id: sec.id,
@@ -2282,19 +2303,19 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         transposeSemitones = 0
 
         if preserveDefaultCues {
-            let hasAnyDefaultCue = !defaultMidiCues.isEmpty || !defaultDirectionalCues.isEmpty || !defaultAutomationPoints.isEmpty || defaultSmpteCue != nil
+            let hasAnyDefaultCue = !defaultMidiCues.isEmpty || !defaultDirectionalCues.isEmpty || defaultSmpteCue != nil
             if hasAnyDefaultCue {
                 midiCues = defaultMidiCues
                 directionalCues = defaultDirectionalCues
-                automationPoints = defaultAutomationPoints
                 smpteCue = defaultSmpteCue
             } else {
                 defaultMidiCues = midiCues
                 defaultDirectionalCues = directionalCues
-                defaultAutomationPoints = automationPoints
                 defaultSmpteCue = smpteCue
             }
         }
+        automationPoints = []
+        defaultAutomationPoints = []
 
         let clickDefaults = Self.defaultClickSubdivisionSettings(
             bpm: origBPM,

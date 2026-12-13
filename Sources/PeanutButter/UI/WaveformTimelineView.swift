@@ -163,6 +163,7 @@ public struct WaveformTimelineView: View {
     
     // Scrubbing drag state
     @State private var isScrubbing: Bool = false
+    @State private var pinchStartZoomScale: CGFloat? = nil
     @State private var scrubStartTime: TimeInterval = 0.0
     @State private var scrubAccumulatedDelta: CGFloat = 0.0
     
@@ -566,7 +567,14 @@ public struct WaveformTimelineView: View {
                 MagnificationGesture()
                     .onChanged { value in
                         guard !isUserScrollBlocked else { return }
-                        engine.waveformZoomScale = max(0.4, min(4.0, 1.0 * value))
+                        let baseZoom = pinchStartZoomScale ?? engine.waveformZoomScale
+                        if pinchStartZoomScale == nil {
+                            pinchStartZoomScale = baseZoom
+                        }
+                        engine.waveformZoomScale = max(0.4, min(4.0, baseZoom * value))
+                    }
+                    .onEnded { _ in
+                        pinchStartZoomScale = nil
                     }
             )
             .onChange(of: isStationary) { stationary in
@@ -1864,9 +1872,6 @@ public struct WaveformTimelineView: View {
                 .frame(width: 28, height: 28)
                 .contentShape(Rectangle())
                 .offset(x: playheadAnchorX - 14, y: midY - 14)
-                .onTapGesture {
-                    triggerAddAtPlayhead()
-                }
                 .help(engine.isEditMIDICuesMode ? "Add MIDI Cue at Playhead Position" : (engine.isEditDirectionalCuesMode ? "Add Directional Cue at Playhead Position" : (engine.isEditAutomationMode ? "Add Automation at Playhead Position" : (engine.isEditSMPTEMode ? "Add / Move SMPTE Cue at Playhead Position" : "Add / Label Song Section at Playhead Position"))))
             }
         }
@@ -1874,7 +1879,6 @@ public struct WaveformTimelineView: View {
     }
     
     private func triggerAddAtPlayhead() {
-        NSLog("TRIGGER_ADD_AT_PLAYHEAD called! isEditMIDICuesMode=%d, isEditSectionsMode=%d, selectedDrawerItem=%@", engine.isEditMIDICuesMode, engine.isEditSectionsMode, engine.selectedEditDrawerItem.rawValue)
         let isSMPTEActive = engine.isEditSMPTEMode && engine.isEditDrawerOpen && engine.selectedEditDrawerItem == .smpte
         if engine.isEditMIDICuesMode {
             editingMIDICue = nil

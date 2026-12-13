@@ -2243,6 +2243,8 @@ public final class RealTimeMixEngineState: @unchecked Sendable {
                                 sampleRate: sr,
                                 frameRate: localSMPTERate
                             )
+                        } else {
+                            vDSP_vclr(outPtr, 1, vDSP_Length(frameCount))
                         }
                     } else if promotedToNextSong {
                         if promotionOutOffset > 0 {
@@ -2287,6 +2289,8 @@ public final class RealTimeMixEngineState: @unchecked Sendable {
                             sampleRate: sr,
                             frameRate: localSMPTERate
                         )
+                    } else {
+                        vDSP_vclr(outPtr, 1, vDSP_Length(frameCount))
                     }
                 }
 

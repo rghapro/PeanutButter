@@ -63,6 +63,15 @@ struct TransposedFastHydrationTests {
     }
 
     private func withPreservedLastSessionPath(_ body: () async throws -> Void) async throws {
+        let key = "Playback_LastSessionPath"
+        let savedPath = UserDefaults.standard.string(forKey: key)
+        defer {
+            if let savedPath {
+                UserDefaults.standard.set(savedPath, forKey: key)
+            } else {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+        }
         try await body()
     }
 

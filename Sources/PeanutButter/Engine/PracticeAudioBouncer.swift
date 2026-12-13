@@ -47,12 +47,17 @@ public final class PracticeAudioBouncer: ObservableObject {
             let tracks: [StemTrack]
             if song.id == engine.currentSong.id && !engine.tracks.isEmpty {
                 tracks = engine.tracks
-            } else if let cached = engine.songBuffersCache[song.id] {
+            } else if let cached = engine.songBuffersCache[song.id], !cached.isEmpty {
                 tracks = cached.map { $0.track }
+            } else if let backup = engine.songTrackMetadataBackup[song.id], !backup.isEmpty {
+                tracks = backup
             } else {
                 tracks = []
             }
-            parts.append("\(song.id.uuidString.lowercased()):\(Self.revisionHash(for: song, tracks: tracks))")
+            let faderSig = tracks.map {
+                String(format: "%@:%.4f:%.4f", $0.id.uuidString.lowercased(), $0.volume, $0.pan)
+            }.joined(separator: ",")
+            parts.append("\(song.id.uuidString.lowercased()):\(Self.revisionHash(for: song, tracks: tracks)):\(faderSig)")
         }
         return parts.joined(separator: "|")
     }
@@ -247,12 +252,10 @@ public final class PracticeAudioBouncer: ObservableObject {
         }
         for track in tracks {
             components.append(String(
-                format: "trk=%@:%@:%@:%.4f:%.4f",
+                format: "trk=%@:%@:%@",
                 track.id.uuidString.lowercased(),
                 track.name,
-                track.role.rawValue,
-                track.volume,
-                track.pan
+                track.role.rawValue
             ))
         }
         let digest = SHA256.hash(data: Data(components.joined(separator: ";").utf8))
@@ -346,8 +349,46 @@ public final class PracticeAudioBouncer: ObservableObject {
                     break
                 }
             }
-            if allPresent {
-                return (cachedEntry, cachedMap)
+            if allPresent && cachedEntry.stems.count == orderedTracks.count {
+                let refreshedStems: [PracticeStemEntry] = zip(cachedEntry.stems, orderedTracks).map { existingStem, item in
+                    PracticeStemEntry(
+                        id: existingStem.id,
+                        name: existingStem.name,
+                        category: existingStem.category,
+                        isClick: existingStem.isClick,
+                        isGuide: existingStem.isGuide,
+                        defaultVolume: Double(max(0.0, min(1.0, item.track.volume))),
+                        defaultPan: Double(max(-1.0, min(1.0, item.track.pan))),
+                        fileSizeBytes: existingStem.fileSizeBytes
+                    )
+                }
+                let refreshedEntry = PracticeSongEntry(
+                    songId: cachedEntry.songId,
+                    title: song.title,
+                    duration: cachedEntry.duration,
+                    bpm: cachedEntry.bpm,
+                    originalKey: cachedEntry.originalKey,
+                    effectiveKey: cachedEntry.effectiveKey,
+                    timeSignatureNumerator: cachedEntry.timeSignatureNumerator,
+                    timeSignatureDenominator: cachedEntry.timeSignatureDenominator,
+                    revisionHash: cachedEntry.revisionHash,
+                    keyChanges: cachedEntry.keyChanges,
+                    timeSignatureChanges: cachedEntry.timeSignatureChanges,
+                    stems: refreshedStems
+                )
+                if refreshedEntry != cachedEntry,
+                   let metaData = try? PracticeManifestJSON.encoder.encode(refreshedEntry) {
+                    try? metaData.write(to: metaURL, options: .atomic)
+                }
+                return (refreshedEntry, cachedMap)
+            }
+        }
+
+        // Prune older cache folders for this songId before writing the new revision
+        let songPrefix = "\(song.id.uuidString.lowercased())_"
+        if let siblings = try? fm.contentsOfDirectory(at: cacheRootURL, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+            for sibling in siblings where sibling.lastPathComponent.hasPrefix(songPrefix) && sibling.lastPathComponent != songCacheDir.lastPathComponent {
+                try? fm.removeItem(at: sibling)
             }
         }
 
@@ -608,6 +649,35 @@ public final class PracticeAudioBouncer: ObservableObject {
                 } catch {
                     try fm.copyItem(at: srcURL, to: dstURL)
                 }
+            }
+        }
+
+        let pdfsRoot = stagingDir.appendingPathComponent("pdfs", isDirectory: true)
+        let variantPdfsRoot = stagingDir.appendingPathComponent("variant_pdfs", isDirectory: true)
+        var createdPdfsDir = false
+        var createdVariantPdfsDir = false
+
+        for song in setlist.songs {
+            let variants = song.resolvedChartVariants
+            for variant in variants {
+                if let pdfData = variant.pdfData, (variant.chart.sourceFormat == .pdf || variant.isDefault) {
+                    if !createdVariantPdfsDir {
+                        try fm.createDirectory(at: variantPdfsRoot, withIntermediateDirectories: true)
+                        createdVariantPdfsDir = true
+                    }
+                    let variantPdfURL = variantPdfsRoot.appendingPathComponent("\(variant.id.uuidString).pdf")
+                    try pdfData.write(to: variantPdfURL, options: .atomic)
+                }
+            }
+
+            let defaultVariant = variants.first(where: { $0.isDefault }) ?? variants.first
+            if let primaryPdfData = defaultVariant?.pdfData ?? song.chartPdfData {
+                if !createdPdfsDir {
+                    try fm.createDirectory(at: pdfsRoot, withIntermediateDirectories: true)
+                    createdPdfsDir = true
+                }
+                let primaryPdfURL = pdfsRoot.appendingPathComponent("\(song.id.uuidString).pdf")
+                try primaryPdfData.write(to: primaryPdfURL, options: .atomic)
             }
         }
 

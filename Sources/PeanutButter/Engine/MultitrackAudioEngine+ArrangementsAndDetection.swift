@@ -182,10 +182,17 @@ extension MultitrackAudioEngine {
     /// Converts a timeline display timestamp back into raw song time and containing section ID.
     public func rawTimeAndSection(forDisplayTime displayTime: TimeInterval) -> (rawTime: TimeInterval, sectionId: UUID?) {
         let clampedDisp = max(0.0, displayTime)
+        if !isEditingArrangement {
+            if let rawSec = currentSong.sections.first(where: { clampedDisp >= $0.startTime - 0.001 && clampedDisp <= $0.endTime + 0.001 }) ?? currentSong.sections.last {
+                let rawT = max(rawSec.startTime, min(rawSec.endTime, clampedDisp))
+                return (rawT, rawSec.id)
+            }
+            return (clampedDisp, nil)
+        }
         if let dispSec = displaySections.first(where: { clampedDisp >= $0.startTime - 0.001 && clampedDisp <= $0.endTime + 0.001 }) ?? displaySections.last,
            let rawSec = currentSong.sections.first(where: { $0.id == dispSec.id }) {
             let offsetInDisp = clampedDisp - dispSec.startTime
-            let rawT = max(rawSec.startTime, min(rawSec.endTime, rawSec.startTime + rawSec.leadingTrimDuration + offsetInDisp))
+            let rawT = max(rawSec.startTime, min(rawSec.endTime, rawSec.startTime + offsetInDisp - rawSec.leadingTrimDuration))
             return (rawT, rawSec.id)
         }
         return (clampedDisp, nil)
@@ -701,6 +708,12 @@ extension MultitrackAudioEngine {
                         busFaders: pt.busFaders,
                         busMutes: pt.busMutes,
                         padActive: pt.padActive,
+                        padMuted: pt.padMuted,
+                        padVolume: pt.padVolume,
+                        padPan: pt.padPan,
+                        padKey: pt.padKey,
+                        padPackId: pt.padPackId,
+                        padLinked: pt.padLinked,
                         midiMuted: pt.midiMuted
                     ))
                 }
@@ -857,6 +870,33 @@ extension MultitrackAudioEngine {
                     currentSong.directionalCues.append(
                         DirectionalCue(id: UUID(), time: initialStartTime + rel, label: cue.label, sectionId: newSection.id)
                     )
+                }
+            }
+            let donorAuto = currentSong.automationPoints.filter { $0.sectionId == activeDonor.id }
+            for pt in donorAuto {
+                let rel = max(0.0, pt.time - activeDonor.startTime)
+                if rel < newSection.duration {
+                    currentSong.automationPoints.append(AutomationPoint(
+                        id: UUID(),
+                        time: initialStartTime + rel,
+                        name: pt.name,
+                        transitionBeats: pt.transitionBeats,
+                        descriptionText: pt.descriptionText,
+                        sectionId: newSection.id,
+                        trackFaders: pt.trackFaders,
+                        trackPans: pt.trackPans,
+                        trackMutes: pt.trackMutes,
+                        busFaders: pt.busFaders,
+                        busMutes: pt.busMutes,
+                        padActive: pt.padActive,
+                        padMuted: pt.padMuted,
+                        padVolume: pt.padVolume,
+                        padPan: pt.padPan,
+                        padKey: pt.padKey,
+                        padPackId: pt.padPackId,
+                        padLinked: pt.padLinked,
+                        midiMuted: pt.midiMuted
+                    ))
                 }
             }
         } else if let defaultDonor = currentSong.defaultSections.first(where: {
@@ -1352,6 +1392,12 @@ extension MultitrackAudioEngine {
                             busFaders: pt.busFaders,
                             busMutes: pt.busMutes,
                             padActive: pt.padActive,
+                            padMuted: pt.padMuted,
+                            padVolume: pt.padVolume,
+                            padPan: pt.padPan,
+                            padKey: pt.padKey,
+                            padPackId: pt.padPackId,
+                            padLinked: pt.padLinked,
                             midiMuted: pt.midiMuted
                         ))
                     }
@@ -1544,6 +1590,9 @@ extension MultitrackAudioEngine {
     /// Switches the target song to the specified arrangement (`nil` for "Default", or a `SavedArrangement.id`).
     public func selectArrangement(id: UUID?, forSongIndex targetIndex: Int? = nil) {
         let idx = targetIndex ?? currentSongIndex
+        if idx == currentSongIndex && !currentSong.automationPoints.isEmpty {
+            restoreAutomatedParametersToBaseMix(updateAudioMatrix: false)
+        }
         var song: Song = (idx == currentSongIndex) ? currentSong : (
             (idx >= 0 && idx < currentSetlist.songs.count) ? currentSetlist.songs[idx] : currentSong
         )
@@ -1557,7 +1606,6 @@ extension MultitrackAudioEngine {
         if song.activeArrangementId == nil && song.isCurrentSectionsMatchingDefault {
             song.defaultMidiCues = song.midiCues
             song.defaultDirectionalCues = song.directionalCues
-            song.defaultAutomationPoints = song.automationPoints
             song.defaultSmpteCue = song.smpteCue
         }
 
@@ -1570,11 +1618,11 @@ extension MultitrackAudioEngine {
             var arr = song.savedArrangements[arrIdx]
             
             // If this arrangement was created before cues were added to the song, project baseline cues onto its sections
-            let (projMidi, projDir, projAuto) = projectCuesOntoSections(
+            let (projMidi, projDir, _) = projectCuesOntoSections(
                 sourceSections: !song.defaultMidiCues.isEmpty ? song.defaultSections : song.sections,
                 sourceMidi: !song.defaultMidiCues.isEmpty ? song.defaultMidiCues : song.midiCues,
                 sourceDirectional: !song.defaultDirectionalCues.isEmpty ? song.defaultDirectionalCues : song.directionalCues,
-                sourceAutomation: !song.defaultAutomationPoints.isEmpty ? song.defaultAutomationPoints : song.automationPoints,
+                sourceAutomation: [],
                 targetSections: arr.sections,
                 bpm: song.originalBPM > 0 ? song.originalBPM : song.bpm,
                 timeSignatureNumerator: song.timeSignatureNumerator,
@@ -1587,9 +1635,6 @@ extension MultitrackAudioEngine {
             }
             if arr.directionalCues.isEmpty && !projDir.isEmpty {
                 arr.directionalCues = projDir
-            }
-            if arr.automationPoints.isEmpty && !projAuto.isEmpty {
-                arr.automationPoints = projAuto
             }
             if arr.smpteCue == nil {
                 arr.smpteCue = song.defaultSmpteCue ?? song.smpteCue
@@ -1614,11 +1659,11 @@ extension MultitrackAudioEngine {
             if let f = arr.preserveVocalFormants { targetFormants = f }
         } else {
             // Switching to "Default" restores clean Default state
-            let (projMidi, projDir, projAuto) = projectCuesOntoSections(
+            let (projMidi, projDir, _) = projectCuesOntoSections(
                 sourceSections: song.sections,
                 sourceMidi: song.midiCues,
                 sourceDirectional: song.directionalCues,
-                sourceAutomation: song.automationPoints,
+                sourceAutomation: [],
                 targetSections: song.defaultSections,
                 bpm: song.originalBPM > 0 ? song.originalBPM : song.bpm,
                 timeSignatureNumerator: song.timeSignatureNumerator,
@@ -1629,9 +1674,6 @@ extension MultitrackAudioEngine {
             }
             if song.defaultDirectionalCues.isEmpty && !projDir.isEmpty {
                 song.defaultDirectionalCues = projDir
-            }
-            if song.defaultAutomationPoints.isEmpty && !projAuto.isEmpty {
-                song.defaultAutomationPoints = projAuto
             }
             if song.defaultSmpteCue == nil {
                 song.defaultSmpteCue = song.smpteCue
@@ -1647,7 +1689,9 @@ extension MultitrackAudioEngine {
             song.bpm = prevBPM
             applyTrackMixStates(nil, to: song, isActiveSong: idx == currentSongIndex, resetToDefaultIfNil: true)
         }
-        
+
+        let bindingsMirrored = ChartWorkflowAssistant.propagateSectionBindingsAcrossArrangements(in: &song)
+
         if idx == currentSongIndex {
             currentSong = song
             loopedSection = nil
@@ -1674,6 +1718,9 @@ extension MultitrackAudioEngine {
             if idx == currentSongIndex + 1 {
                 syncMixState()
             }
+        }
+        if bindingsMirrored || idx == currentSongIndex {
+            remoteServer.broadcastChartsSetlistUpdated()
         }
 
         let needsKeyOrTempoUpdate = (targetTranspose != song.transposeSemitones)
@@ -1799,6 +1846,9 @@ extension MultitrackAudioEngine {
     /// Restores the active arrangement back to the last point the user saved it (or back to pristine Default if Default is active).
     public func restoreArrangementFromSave(forSongIndex targetIndex: Int? = nil) {
         let idx = targetIndex ?? currentSongIndex
+        if idx == currentSongIndex && !currentSong.automationPoints.isEmpty {
+            restoreAutomatedParametersToBaseMix(updateAudioMatrix: false)
+        }
         var song: Song = (idx == currentSongIndex) ? currentSong : (
             (idx >= 0 && idx < currentSetlist.songs.count) ? currentSetlist.songs[idx] : currentSong
         )
@@ -1925,6 +1975,47 @@ extension MultitrackAudioEngine {
         }
     }
 
+    /// Renames a user-saved arrangement (rejecting empty, `"Default"`, or duplicate names on the same song).
+    @discardableResult
+    public func renameSavedArrangement(id: UUID, to newName: String, forSongIndex targetIndex: Int? = nil) -> Bool {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.lowercased() != "default" else { return false }
+
+        let idx = targetIndex ?? currentSongIndex
+        var song: Song = (idx == currentSongIndex) ? currentSong : (
+            (idx >= 0 && idx < currentSetlist.songs.count) ? currentSetlist.songs[idx] : currentSong
+        )
+
+        guard let arrIdx = song.savedArrangements.firstIndex(where: { $0.id == id }) else {
+            return false
+        }
+        let lowerNew = trimmed.lowercased()
+        if song.savedArrangements.contains(where: {
+            $0.id != id && $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == lowerNew
+        }) {
+            return false
+        }
+        if song.savedArrangements[arrIdx].name == trimmed {
+            return true
+        }
+
+        song.savedArrangements[arrIdx].name = trimmed
+        if idx == currentSongIndex {
+            currentSong.savedArrangements = song.savedArrangements
+        }
+        if idx >= 0 && idx < currentSetlist.songs.count {
+            currentSetlist.songs[idx].savedArrangements = song.savedArrangements
+            _ = try? LibraryBrowserManager.shared.saveSongChangesToExistingLibraries(
+                engine: self,
+                songIndex: idx,
+                preserveExistingLibraryArrangements: false
+            )
+        }
+        markSessionChanged()
+        objectWillChange.send()
+        return true
+    }
+
     // MARK: - Library -> Setlist Arrangement Sync
 
     @MainActor
@@ -1962,8 +2053,11 @@ extension MultitrackAudioEngine {
         let jsonURL = pkgURL.appendingPathComponent("song.json")
         guard FileManager.default.isReadableFile(atPath: jsonURL.path),
               let data = try? Data(contentsOf: jsonURL),
-              let meta = try? JSONDecoder().decode(SongPackageMetadata.self, from: data),
-              !meta.savedArrangements.isEmpty else {
+              let meta = try? JSONDecoder().decode(SongPackageMetadata.self, from: data) else {
+            return
+        }
+        let hasLibCharts = meta.chart != nil || !(meta.chartVariants ?? []).isEmpty
+        guard !meta.savedArrangements.isEmpty || (hasLibCharts && song.resolvedChartVariants.isEmpty && song.chart == nil) else {
             return
         }
 
@@ -1992,6 +2086,13 @@ extension MultitrackAudioEngine {
             if let existingIdx = song.savedArrangements.firstIndex(where: {
                 $0.id == libArr.id || (!normName.isEmpty && $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normName)
             }) {
+                let trimmedLibName = libArr.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                if song.savedArrangements[existingIdx].id == libArr.id,
+                   !trimmedLibName.isEmpty,
+                   song.savedArrangements[existingIdx].name != trimmedLibName {
+                    song.savedArrangements[existingIdx].name = trimmedLibName
+                    changed = true
+                }
                 if (song.savedArrangements[existingIdx].trackMixStates ?? []).isEmpty,
                    let mix = libArr.trackMixStates, !mix.isEmpty {
                     song.savedArrangements[existingIdx].trackMixStates = mix
@@ -2066,10 +2167,31 @@ extension MultitrackAudioEngine {
             }
         }
 
+        if song.resolvedChartVariants.isEmpty && song.chart == nil,
+           (meta.chart != nil || !(meta.chartVariants ?? []).isEmpty) {
+            let libVariants = PlaybackFileManager.shared.readChartVariantSidecars(meta: meta, from: pkgURL)
+            if !libVariants.isEmpty {
+                song.chartVariants = libVariants
+                song.normalizeChartVariants()
+                changed = true
+            } else if let libChart = meta.chart {
+                song.chart = libChart
+                song.chartPdfData = meta.chartPdfData
+                song.normalizeChartVariants()
+                changed = true
+            }
+        }
+
         if changed {
             currentSetlist.songs[idx].savedArrangements = song.savedArrangements
+            currentSetlist.songs[idx].chart = song.chart
+            currentSetlist.songs[idx].chartPdfData = song.chartPdfData
+            currentSetlist.songs[idx].chartVariants = song.chartVariants
             if idx == currentSongIndex {
                 currentSong.savedArrangements = song.savedArrangements
+                currentSong.chart = song.chart
+                currentSong.chartPdfData = song.chartPdfData
+                currentSong.chartVariants = song.chartVariants
             }
             objectWillChange.send()
         }
@@ -2172,12 +2294,13 @@ extension MultitrackAudioEngine {
         let totalDuration = max(masterDuration, Double(guideBuffer.frameLength) / guideBuffer.format.sampleRate)
         let activeBeatGrid = currentSong.effectiveBeatGrid(totalDuration: totalDuration)
         
+        let targetSongId = currentSong.id
         isAutoLabelingSections = true
         autoLabelProgress = 0.0
         autoLabelStatusText = "Analyzing Guide track..."
         objectWillChange.send()
         
-        Task.detached(priority: .userInitiated) { [guideBuffer, bpm, timeSigNum, timeSigDen, totalDuration, activeBeatGrid] in
+        Task.detached(priority: .userInitiated) { [weak self, targetSongId, guideBuffer, bpm, timeSigNum, timeSigDen, totalDuration, activeBeatGrid] in
             let detectedSections = await GuideSectionDetector.analyzeGuideAndBuildSections(
                 guideBuffer: guideBuffer,
                 bpm: bpm,
@@ -2186,16 +2309,22 @@ extension MultitrackAudioEngine {
                 totalSongDuration: totalDuration,
                 beatGrid: activeBeatGrid
             ) { prog, status in
-                Task { @MainActor in
+                Task { @MainActor [weak self] in
+                    guard let self, self.currentSong.id == targetSongId else { return }
                     self.autoLabelProgress = prog
                     self.autoLabelStatusText = status
                 }
             }
             
-            await MainActor.run {
+            await MainActor.run { [weak self] in
+                guard let self else { return }
                 self.isAutoLabelingSections = false
                 self.autoLabelProgress = 1.0
                 self.autoLabelStatusText = ""
+                guard self.currentSong.id == targetSongId else {
+                    self.objectWillChange.send()
+                    return
+                }
                 
                 if !detectedSections.isEmpty {
                     self.currentSong.sections = detectedSections
@@ -2271,10 +2400,11 @@ extension MultitrackAudioEngine {
         let masterDuration = tracks.map { $0.duration }.max() ?? currentSongDuration
         let totalDuration = max(masterDuration, Double(clickBuffer.frameLength) / clickBuffer.format.sampleRate)
         
+        let targetSongId = currentSong.id
         isAnalyzingClickTempo = true
         objectWillChange.send()
         
-        Task.detached(priority: .userInitiated) { [clickBuffer, timeSigNum, timeSigDen, totalDuration] in
+        Task.detached(priority: .userInitiated) { [weak self, targetSongId, clickBuffer, timeSigNum, timeSigDen, totalDuration] in
             let analysis = ClickTempoDetector.analyzeClickTrack(
                 clickBuffer: clickBuffer,
                 preferredTimeSignatureNumerator: timeSigNum,
@@ -2282,8 +2412,13 @@ extension MultitrackAudioEngine {
                 totalSongDuration: totalDuration
             )
             
-            await MainActor.run {
+            await MainActor.run { [weak self] in
+                guard let self else { return }
                 self.isAnalyzingClickTempo = false
+                guard self.currentSong.id == targetSongId else {
+                    self.objectWillChange.send()
+                    return
+                }
                 
                 guard let result = analysis, !result.beatGrid.isEmpty else {
                     self.objectWillChange.send()
@@ -2329,6 +2464,8 @@ extension MultitrackAudioEngine {
                 }
                 
                 self.updateArrangementWaveform()
+                self.regenerateGuideTrack()
+                self.regenerateClickTrack()
                 self.updateSMPTEState(persistDevicePreset: false)
                 self.syncMixState()
                 self.updateTransportPosition(to: self.playbackOffsetSeconds)

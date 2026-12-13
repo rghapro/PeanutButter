@@ -229,6 +229,7 @@ public struct PadPlayerView: View {
             Button(action: {
                 engine.padChannelSoloed.toggle()
                 engine.updateMatrix()
+                engine.markSessionChanged()
             }) {
                 ZStack {
                     Circle()
@@ -254,6 +255,7 @@ public struct PadPlayerView: View {
                 ),
                 isAutomationMode: engine.isAutomationHighlightActive,
                 onCommit: {
+                    engine.markSessionChanged()
                     if engine.isEditAutomationMode {
                         engine.recordAutomationPadPan(engine.padChannelPan)
                     }
@@ -325,6 +327,7 @@ public struct PadPlayerView: View {
                                 didCommandResetPadFader = true
                                 engine.padChannelVolume = 0.80
                                 engine.updateMatrix()
+                                engine.markSessionChanged()
                                 if engine.isEditAutomationMode {
                                     engine.recordAutomationPadVolume(engine.padChannelVolume)
                                 }
@@ -342,6 +345,7 @@ public struct PadPlayerView: View {
                                 didCommandResetPadFader = false
                                 return
                             }
+                            engine.markSessionChanged()
                             if engine.isEditAutomationMode {
                                 engine.recordAutomationPadVolume(engine.padChannelVolume)
                             }
@@ -353,6 +357,7 @@ public struct PadPlayerView: View {
                             if NSEvent.isCommandKeyDown {
                                 engine.padChannelVolume = 0.80
                                 engine.updateMatrix()
+                                engine.markSessionChanged()
                                 if engine.isEditAutomationMode {
                                     engine.recordAutomationPadVolume(engine.padChannelVolume)
                                 }
@@ -364,6 +369,7 @@ public struct PadPlayerView: View {
                         .onEnded {
                             engine.padChannelVolume = 0.80
                             engine.updateMatrix()
+                            engine.markSessionChanged()
                             if engine.isEditAutomationMode {
                                 engine.recordAutomationPadVolume(engine.padChannelVolume)
                             }
@@ -379,6 +385,7 @@ public struct PadPlayerView: View {
             Button(action: {
                 engine.padChannelMuted.toggle()
                 engine.updateMatrix()
+                engine.markSessionChanged()
                 if engine.isEditAutomationMode {
                     engine.recordAutomationPadMuted(engine.padChannelMuted)
                 }

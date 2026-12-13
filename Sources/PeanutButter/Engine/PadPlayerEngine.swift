@@ -194,19 +194,28 @@ public final class PadPlayerEngine: ObservableObject, @unchecked Sendable {
         return (l, r)
     }
     
-    private func applyMicroEdgeFades(to buffer: AVAudioPCMBuffer) {
-        guard let data = buffer.floatChannelData, buffer.frameLength > 1024 else { return }
-        let fadeLen = min(512, Int(buffer.frameLength / 4))
-        for ch in 0..<Int(buffer.format.channelCount) {
-            let ptr = data[ch]
+    private func bufferWithMicroEdgeFades(_ source: AVAudioPCMBuffer) -> AVAudioPCMBuffer {
+        guard let srcData = source.floatChannelData,
+              source.frameLength > 1024,
+              let cloned = AVAudioPCMBuffer(pcmFormat: source.format, frameCapacity: source.frameLength),
+              let dstData = cloned.floatChannelData else {
+            return source
+        }
+        cloned.frameLength = source.frameLength
+        let totalFrames = Int(source.frameLength)
+        let fadeLen = min(512, totalFrames / 4)
+        for ch in 0..<Int(source.format.channelCount) {
+            memcpy(dstData[ch], srcData[ch], totalFrames * MemoryLayout<Float>.size)
+            let ptr = dstData[ch]
             for f in 0..<fadeLen {
                 let ramp = Float(f) / Float(fadeLen)
                 let w = (1.0 - cos(ramp * Float.pi)) * 0.5
                 ptr[f] *= w
-                let endIdx = Int(buffer.frameLength) - 1 - f
+                let endIdx = totalFrames - 1 - f
                 ptr[endIdx] *= w
             }
         }
+        return cloned
     }
     
     public var isFadingOutState: Bool {
@@ -290,11 +299,11 @@ public final class PadPlayerEngine: ObservableObject, @unchecked Sendable {
 
         let fmt = processingFormat ?? AVAudioFormat(standardFormatWithSampleRate: 44100.0, channels: 2)!
         
-        guard let buffer = PadLibraryManager.shared.getPadBuffer(for: normKey, packId: resolvedPack, format: fmt) else {
+        guard let rawBuffer = PadLibraryManager.shared.getPadBuffer(for: normKey, packId: resolvedPack, format: fmt) else {
             print("PadPlayerEngine: Failed to load sample for key \(normKey)")
             return
         }
-        applyMicroEdgeFades(to: buffer)
+        let buffer = bufferWithMicroEdgeFades(rawBuffer)
         
         os_unfair_lock_lock(&lock)
         
@@ -396,10 +405,10 @@ public final class PadPlayerEngine: ObservableObject, @unchecked Sendable {
         os_unfair_lock_unlock(&lock)
         
         let fmt = processingFormat ?? AVAudioFormat(standardFormatWithSampleRate: 44100.0, channels: 2)!
-        guard let buffer = PadLibraryManager.shared.getPadBuffer(for: normKey, packId: resolvedPack, format: fmt) else {
+        guard let rawBuffer = PadLibraryManager.shared.getPadBuffer(for: normKey, packId: resolvedPack, format: fmt) else {
             return
         }
-        applyMicroEdgeFades(to: buffer)
+        let buffer = bufferWithMicroEdgeFades(rawBuffer)
         
         os_unfair_lock_lock(&lock)
         let displacedNext = nextBuffer
@@ -441,10 +450,10 @@ public final class PadPlayerEngine: ObservableObject, @unchecked Sendable {
         os_unfair_lock_unlock(&lock)
         
         let fmt = processingFormat ?? AVAudioFormat(standardFormatWithSampleRate: 44100.0, channels: 2)!
-        guard let buffer = PadLibraryManager.shared.getPadBuffer(for: curKey, packId: targetPack, format: fmt) else {
+        guard let rawBuffer = PadLibraryManager.shared.getPadBuffer(for: curKey, packId: targetPack, format: fmt) else {
             return
         }
-        applyMicroEdgeFades(to: buffer)
+        let buffer = bufferWithMicroEdgeFades(rawBuffer)
         
         os_unfair_lock_lock(&lock)
         let displacedNext = nextBuffer

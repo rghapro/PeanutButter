@@ -3,7 +3,7 @@ import AppKit
 import UniformTypeIdentifiers
 
 /// Slide-over Song Library Browser shown when tapping "+ Add a Song" (5.2).
-/// Scans `~/Music/PeanutButter/Songs/` for `.pbsong` packages, supports real-time search,
+/// Scans `~/Library/Application Support/PeanutButter/Songs/` for `.pbsong` packages, supports real-time search,
 /// displays BPM & Key, and allows one-tap insertion into the active setlist.
 public struct SongLibraryBrowserView: View {
     @ObservedObject var engine: MultitrackAudioEngine
@@ -270,7 +270,7 @@ public struct SongLibraryBrowserView: View {
                         Text(library.songs.isEmpty ? "No Songs in Library" : "No Matching Songs")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundColor(Color(white: 0.85))
-                        Text(sourceFilter == .cloud ? (library.cloudSongsDirectory?.path ?? "Cloud/Songs") : "~/Music/PeanutButter/Songs")
+                        Text(sourceFilter == .cloud ? (library.cloudSongsDirectory?.path ?? "Cloud/Songs") : "~/Library/Application Support/PeanutButter/Songs")
                             .font(.system(size: 10.5, design: .monospaced))
                             .foregroundColor(Color(white: 0.5))
                             .lineLimit(1)

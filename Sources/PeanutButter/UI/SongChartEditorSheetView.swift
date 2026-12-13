@@ -11,12 +11,11 @@ public struct SongChartEditorSheetView: View {
     let onDismiss: () -> Void
 
     private enum EditorTab: String, CaseIterable {
-        case editSource = "Edit Source"
-        case sectionMap = "Section Map"
+        case editAndMap = "Edit & Map"
         case livePreview = "Live Preview"
     }
 
-    @State private var selectedTab: EditorTab = .editSource
+    @State private var selectedTab: EditorTab = .editAndMap
     @State private var variants: [SongChartVariant] = []
     @State private var selectedVariantId: UUID? = nil
 
@@ -39,6 +38,9 @@ public struct SongChartEditorSheetView: View {
     @State private var autoSaveTask: Task<Void, Never>? = nil
     @State private var isDirty: Bool = false
     @State private var isHydrating: Bool = false
+    @State private var lastSavedTargetLabel: String = "Auto-saved"
+    @State private var applyBindingToAllMatchingNames: Bool = true
+    @State private var showTrackSidebar: Bool = true
 
     public init(engine: MultitrackAudioEngine, songId: UUID, onDismiss: @escaping () -> Void) {
         self.engine = engine
@@ -114,10 +116,8 @@ public struct SongChartEditorSheetView: View {
 
             Group {
                 switch selectedTab {
-                case .editSource:
+                case .editAndMap:
                     editSourceView
-                case .sectionMap:
-                    sectionMapView
                 case .livePreview:
                     livePreviewView
                 }
@@ -137,7 +137,7 @@ public struct SongChartEditorSheetView: View {
             syncFromTargetSong()
         }
         .onChange(of: selectedTab) { newTab in
-            if newTab != .editSource {
+            if newTab != .editAndMap {
                 flushPendingReparse()
             }
         }
@@ -160,7 +160,7 @@ public struct SongChartEditorSheetView: View {
                 Circle()
                     .fill(isDirty ? Color(red: 0.98, green: 0.72, blue: 0.22) : Color(red: 0.35, green: 0.85, blue: 0.55))
                     .frame(width: 7, height: 7)
-                Text(isDirty ? "Saving..." : "Auto-saved")
+                Text(isDirty ? "Saving..." : lastSavedTargetLabel)
                     .font(.system(size: 11, weight: .medium))
                     .foregroundColor(Color(white: 0.65))
             }
@@ -216,7 +216,15 @@ public struct SongChartEditorSheetView: View {
             HStack(spacing: 8) {
                 Menu("+ Add Chart / Part") {
                     Button("New ChordPro Chart") { addBlankChordProVariant() }
+                    Button("New from Track Sections") {
+                        addBlankChordProVariant()
+                        scaffoldFromTrackSections()
+                    }
                     Button("Import ChordPro / TXT...") { addChordProVariantFromFile() }
+                    Button("Extract ChordPro from PDF...") {
+                        addBlankChordProVariant()
+                        importPDFAsChordProDraft()
+                    }
                     Button("Import PDF...") { addPDFVariantFromFile() }
                     Button("Import MusicXML / MXL...") { addMusicXMLVariantFromFile() }
                 }
@@ -276,10 +284,30 @@ public struct SongChartEditorSheetView: View {
             if workingChart.sourceFormat == .musicXml {
                 Button("Replace MusicXML...") { attachMusicXML(createNewVariant: false) }
             } else {
-                Button("Import File...") { importFile() }
-                Button("Paste Clipboard") { pasteFromClipboard() }
-                Button("Attach PDF...") { attachPDF() }
-                Button("Import MusicXML...") { attachMusicXML(createNewVariant: false) }
+                Menu("Import...") {
+                    Button("Import ChordPro / TXT...") { importFile() }
+                    Button("Paste from Clipboard") { pasteFromClipboard() }
+                    Divider()
+                    Button("Extract ChordPro from PDF...") { importPDFAsChordProDraft() }
+                    Button("Attach Raw PDF...") { attachPDF() }
+                    Button("Import MusicXML...") { attachMusicXML(createNewVariant: false) }
+                }
+                .menuStyle(.borderedButton)
+                .controlSize(.small)
+                .fixedSize()
+
+                if workingChart.sourceFormat == .structured {
+                    Button("Scaffold from Tracks") { scaffoldFromTrackSections() }
+                        .controlSize(.small)
+                        .help("Generate a ChordPro template pre-labeled with this song's track sections")
+
+                    let unboundCount = unboundNonClickSectionCount
+                    if unboundCount > 0 {
+                        Button("Auto-Map (\(unboundCount))") { runSmartAutoMap() }
+                            .controlSize(.small)
+                            .help("Automatically match modifiers (Down/Big), A/B splits, and aliases (Turnaround/Interlude)")
+                    }
+                }
             }
 
             if !workingChart.sections.isEmpty || workingPdfData != nil || workingMusicXmlData != nil {
@@ -369,28 +397,50 @@ public struct SongChartEditorSheetView: View {
                     }
                 }
             } else {
-                Text("ChordPro or Plain-Text Chords-Over-Lyrics")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundColor(Color(white: 0.72))
-
-                TextEditor(text: $sourceText)
-                    .font(.system(size: 12.5, design: .monospaced))
-                    .scrollContentBackground(.hidden)
-                    .padding(8)
-                    .background(Color(red: 0.08, green: 0.09, blue: 0.11))
-                    .cornerRadius(8)
-                    .onChange(of: sourceText) { newValue in
-                        guard !isHydrating else { return }
-                        isDirty = true
-                        reparseTask?.cancel()
-                        reparseTask = Task { @MainActor in
-                            try? await Task.sleep(for: .milliseconds(250))
-                            guard !Task.isCancelled else { return }
-                            reparseTask = nil
-                            reparseSourceText(newValue)
-                            scheduleAutoSave()
+                HStack(alignment: .top, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("ChordPro or Plain-Text Chords-Over-Lyrics")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundColor(Color(white: 0.72))
+                            Spacer()
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.15)) {
+                                    showTrackSidebar.toggle()
+                                }
+                            } label: {
+                                Label(showTrackSidebar ? "Hide Track Sections" : "Track Sections", systemImage: "sidebar.right")
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                            .buttonStyle(.borderless)
+                            .foregroundColor(Color(white: 0.72))
                         }
+
+                        TextEditor(text: $sourceText)
+                            .font(.system(size: 12.5, design: .monospaced))
+                            .scrollContentBackground(.hidden)
+                            .padding(8)
+                            .background(Color(red: 0.08, green: 0.09, blue: 0.11))
+                            .cornerRadius(8)
+                            .onChange(of: sourceText) { newValue in
+                                guard !isHydrating else { return }
+                                isDirty = true
+                                reparseTask?.cancel()
+                                reparseTask = Task { @MainActor in
+                                    try? await Task.sleep(for: .milliseconds(250))
+                                    guard !Task.isCancelled else { return }
+                                    reparseTask = nil
+                                    reparseSourceText(newValue)
+                                    scheduleAutoSave()
+                                }
+                            }
                     }
+
+                    if showTrackSidebar {
+                        trackSectionsSidebar
+                            .frame(width: 330)
+                    }
+                }
             }
         }
         .padding(16)
@@ -440,19 +490,9 @@ public struct SongChartEditorSheetView: View {
                 }
             }
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Section Measure Mapping")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundColor(Color(white: 0.75))
-                Text("Use the Section Map tab above to assign Start and End measure numbers to each PeanutButter arrangement section (for example, Intro: 1 to 8, Verse 1: 9 to 16).")
-                    .font(.system(size: 11.5))
-                    .foregroundColor(Color(white: 0.62))
-            }
-            .padding(12)
-            .background(Color(white: 0.13))
-            .cornerRadius(8)
-
-            Spacer()
+            musicXMLSectionMapView
+                .background(Color(red: 0.08, green: 0.09, blue: 0.11))
+                .cornerRadius(8)
         }
     }
 
@@ -530,160 +570,266 @@ public struct SongChartEditorSheetView: View {
         }
     }
 
-    private var sectionMapView: some View {
-        if workingChart.sourceFormat == .musicXml {
-            return AnyView(musicXMLSectionMapView)
-        }
+    private var trackSectionsSidebar: some View {
         let resolved = SectionMapper.resolve(arrangementSections: arrangementRefs, chart: workingChart)
-        return AnyView(ScrollView {
-            VStack(spacing: 8) {
-                ForEach(resolved) { item in
-                    let existingBinding = workingChart.sectionBindings.first(where: { $0.arrangementSectionId == item.arrangementSection.id })
-                    let fullChartSection = item.chartSection.flatMap { cs in
-                        workingChart.sections.first(where: { $0.id == cs.id })
+        let nonClick = resolved.filter {
+            let abbr = SectionAbbreviation.abbreviate($0.arrangementSection.name)
+            return abbr != "Co" && abbr != "Cl"
+        }
+        let matchedCount = nonClick.filter { $0.chartSection != nil }.count
+        let unboundCount = nonClick.count - matchedCount
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text("Track Sections (\(matchedCount)/\(nonClick.count))")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(Color(white: 0.85))
+                Spacer()
+                if unboundCount > 0 {
+                    Button("Auto-Map") { runSmartAutoMap() }
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .controlSize(.mini)
+                }
+                if !workingChart.sectionBindings.isEmpty {
+                    Button("Reset") {
+                        workingChart.sectionBindings.removeAll()
+                        workingChart.refreshRevisionHash()
+                        commitChartToEngine()
+                        statusMessage = "Cleared manual section bindings"
                     }
-                    let nonEmptyLineCount = fullChartSection?.lines.filter { $0.kind != .empty }.count ?? 0
-
-                    HStack(spacing: 8) {
-                        Text(item.arrangementSection.name)
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundColor(.white)
-                            .frame(width: 165, alignment: .leading)
-                            .lineLimit(1)
-
-                        Text(item.matchReason.rawValue)
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundColor(item.chartSection == nil ? Color(white: 0.5) : Color(red: 0.28, green: 0.75, blue: 0.98))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color(white: 0.16))
-                            .cornerRadius(5)
-
-                        if item.isSliced, let sliceLabel = item.sliceLabel {
-                            Text(sliceLabel)
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundColor(Color(red: 0.98, green: 0.78, blue: 0.25))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(Color(red: 0.98, green: 0.78, blue: 0.25).opacity(0.15))
-                                .cornerRadius(5)
-                        }
-
-                        Spacer()
-
-                        if let fullCS = fullChartSection, nonEmptyLineCount > 1 {
-                            let hasLineOverride = existingBinding?.startLineIndex != nil || existingBinding?.endLineIndex != nil
-                            let effStart = max(0, min(nonEmptyLineCount - 1, existingBinding?.startLineIndex ?? 0))
-                            let effEnd = max(effStart, min(nonEmptyLineCount - 1, existingBinding?.endLineIndex ?? (nonEmptyLineCount - 1)))
-                            let linesLabel: String = {
-                                guard hasLineOverride else { return "Lines: Auto" }
-                                return effStart == effEnd ? "Line \(effStart + 1)" : "Lines \(effStart + 1)–\(effEnd + 1)"
-                            }()
-
-                            Menu {
-                                Button("Auto (Full / Trim)") {
-                                    updateBindingLineRange(
-                                        arrangementSection: item.arrangementSection,
-                                        chartSectionId: fullCS.id,
-                                        startLineIndex: nil,
-                                        endLineIndex: nil
-                                    )
-                                }
-
-                                Divider()
-
-                                let mid = nonEmptyLineCount / 2
-                                Button("First Half (1–\(mid))") {
-                                    updateBindingLineRange(
-                                        arrangementSection: item.arrangementSection,
-                                        chartSectionId: fullCS.id,
-                                        startLineIndex: 0,
-                                        endLineIndex: max(0, mid - 1)
-                                    )
-                                }
-                                Button("Second Half (\(mid + 1)–\(nonEmptyLineCount))") {
-                                    updateBindingLineRange(
-                                        arrangementSection: item.arrangementSection,
-                                        chartSectionId: fullCS.id,
-                                        startLineIndex: min(nonEmptyLineCount - 1, mid),
-                                        endLineIndex: nonEmptyLineCount - 1
-                                    )
-                                }
-
-                                Divider()
-
-                                Menu("Start Line (\(effStart + 1))") {
-                                    ForEach(0..<nonEmptyLineCount, id: \.self) { idx in
-                                        Button("Line \(idx + 1)") {
-                                            let clampedEnd = max(idx, effEnd)
-                                            updateBindingLineRange(
-                                                arrangementSection: item.arrangementSection,
-                                                chartSectionId: fullCS.id,
-                                                startLineIndex: idx,
-                                                endLineIndex: clampedEnd
-                                            )
-                                        }
-                                    }
-                                }
-
-                                Menu("End Line (\(effEnd + 1))") {
-                                    ForEach(0..<nonEmptyLineCount, id: \.self) { idx in
-                                        Button("Line \(idx + 1)") {
-                                            let clampedStart = min(effStart, idx)
-                                            updateBindingLineRange(
-                                                arrangementSection: item.arrangementSection,
-                                                chartSectionId: fullCS.id,
-                                                startLineIndex: clampedStart,
-                                                endLineIndex: idx
-                                            )
-                                        }
-                                    }
-                                }
-                            } label: {
-                                Text(linesLabel)
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundColor(hasLineOverride ? Color(red: 0.98, green: 0.78, blue: 0.25) : Color(white: 0.75))
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(Color(white: 0.20))
-                                    .cornerRadius(5)
-                            }
-                            .menuStyle(.borderlessButton)
-                            .fixedSize()
-                        }
-
-                        Picker("", selection: Binding<UUID?>(
-                            get: {
-                                workingChart.sectionBindings.first(where: { $0.arrangementSectionId == item.arrangementSection.id })?.chartSectionId
-                            },
-                            set: { newChartId in
-                                workingChart.sectionBindings.removeAll { $0.arrangementSectionId == item.arrangementSection.id }
-                                if let newChartId {
-                                    workingChart.sectionBindings.append(SectionBinding(
-                                        arrangementSectionId: item.arrangementSection.id,
-                                        arrangementSectionName: item.arrangementSection.name,
-                                        chartSectionId: newChartId
-                                    ))
-                                }
-                                workingChart.refreshRevisionHash()
-                                commitChartToEngine()
-                            }
-                        )) {
-                            Text("Auto (\(item.chartSection?.name ?? "None"))").tag(UUID?.none)
-                            ForEach(workingChart.sections) { cSec in
-                                Text(cSec.name).tag(Optional(cSec.id))
-                            }
-                        }
-                        .frame(width: 200)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Color(white: 0.14))
-                    .cornerRadius(8)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .controlSize(.mini)
+                    .foregroundColor(Color(red: 0.98, green: 0.45, blue: 0.48))
                 }
             }
-            .padding(16)
+
+            Toggle("Bind all matching names", isOn: $applyBindingToAllMatchingNames)
+                .toggleStyle(.checkbox)
+                .font(.system(size: 11))
+                .foregroundColor(Color(white: 0.75))
+
+            if nonClick.isEmpty {
+                Text("No track sections detected.")
+                    .font(.system(size: 11))
+                    .foregroundColor(Color(white: 0.5))
+                    .padding(.vertical, 12)
+                Spacer()
+            } else {
+                ScrollView {
+                    VStack(spacing: 6) {
+                        ForEach(nonClick) { item in
+                            trackSidebarSectionCard(for: item)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .background(Color(red: 0.08, green: 0.09, blue: 0.11))
+        .cornerRadius(8)
+    }
+
+    @ViewBuilder
+    private func trackSidebarSectionCard(for item: ResolvedChartSection) -> some View {
+        let isMatched = item.chartSection != nil
+        let binding = existingBinding(for: item.arrangementSection)
+        let fullChartSection = item.chartSection.flatMap { cs in
+            workingChart.sections.first(where: { $0.id == cs.id })
+        }
+        let nonEmptyLineCount = fullChartSection?.lines.filter { $0.kind != .empty }.count ?? 0
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(isMatched ? Color(red: 0.35, green: 0.85, blue: 0.55) : Color(red: 0.98, green: 0.72, blue: 0.22))
+                    .frame(width: 7, height: 7)
+
+                Text(item.arrangementSection.name)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+
+                Text(item.matchReason.rawValue)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundColor(isMatched ? Color(red: 0.28, green: 0.75, blue: 0.98) : Color(white: 0.5))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color(white: 0.18))
+                    .cornerRadius(4)
+
+                if item.isSliced, let sliceLabel = item.sliceLabel {
+                    Text(sliceLabel)
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundColor(Color(red: 0.98, green: 0.78, blue: 0.25))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Color(red: 0.98, green: 0.78, blue: 0.25).opacity(0.15))
+                        .cornerRadius(4)
+                }
+
+                Spacer()
+
+                if !isMatched {
+                    Button("+ Add") {
+                        insertMissingTrackSection(item.arrangementSection)
+                    }
+                    .font(.system(size: 10, weight: .semibold))
+                    .controlSize(.mini)
+                    .help("Insert {c: \(item.arrangementSection.name)} into the ChordPro chart")
+                }
+            }
+
+            HStack(spacing: 6) {
+                Picker("", selection: Binding<UUID?>(
+                    get: {
+                        binding?.chartSectionId
+                    },
+                    set: { newChartId in
+                        let count = ChartWorkflowAssistant.applyBinding(
+                            to: &workingChart,
+                            arrangementSections: arrangementRefs,
+                            targetSection: item.arrangementSection,
+                            chartSectionId: newChartId,
+                            applyToAllSameName: applyBindingToAllMatchingNames,
+                            allSongSections: allSectionsForTargetSong
+                        )
+                        commitChartToEngine()
+                        if applyBindingToAllMatchingNames && count > 1 {
+                            statusMessage = "Applied binding to \(count) '\(item.arrangementSection.name)' sections across arrangements"
+                        }
+                    }
+                )) {
+                    Text("Auto (\(item.chartSection?.name ?? "None"))").tag(UUID?.none)
+                    ForEach(workingChart.sections) { cSec in
+                        Text(cSec.name).tag(Optional(cSec.id))
+                    }
+                }
+                .labelsHidden()
+                .controlSize(.small)
+
+                if let fullCS = fullChartSection, nonEmptyLineCount > 1 {
+                    sectionMapLineMenu(
+                        arrangementSection: item.arrangementSection,
+                        fullChartSection: fullCS,
+                        existingBinding: binding,
+                        nonEmptyLineCount: nonEmptyLineCount
+                    )
+                }
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 7)
+        .background(Color(white: 0.14))
+        .cornerRadius(7)
+    }
+
+    private var allSectionsForTargetSong: [SongSection] {
+        targetSong.sections + targetSong.defaultSections + targetSong.savedArrangements.flatMap(\.sections)
+    }
+
+    private func normalizedSectionKey(_ s: String) -> String {
+        s.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "-", with: " ")
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+    }
+
+    private func existingBinding(for arrangementSection: ArrangementSectionRef) -> SectionBinding? {
+        if let byId = workingChart.sectionBindings.first(where: { $0.arrangementSectionId == arrangementSection.id }) {
+            return byId
+        }
+        let targetNorm = normalizedSectionKey(arrangementSection.name)
+        return workingChart.sectionBindings.first(where: {
+            $0.arrangementSectionId == nil && normalizedSectionKey($0.arrangementSectionName) == targetNorm
         })
+    }
+
+    @ViewBuilder
+    private func sectionMapLineMenu(
+        arrangementSection: ArrangementSectionRef,
+        fullChartSection: ChartSection,
+        existingBinding: SectionBinding?,
+        nonEmptyLineCount: Int
+    ) -> some View {
+        let hasLineOverride = existingBinding?.startLineIndex != nil || existingBinding?.endLineIndex != nil
+        let effStart = max(0, min(nonEmptyLineCount - 1, existingBinding?.startLineIndex ?? 0))
+        let effEnd = max(effStart, min(nonEmptyLineCount - 1, existingBinding?.endLineIndex ?? (nonEmptyLineCount - 1)))
+        let linesLabel: String = {
+            guard hasLineOverride else { return "Lines: Auto" }
+            return effStart == effEnd ? "Line \(effStart + 1)" : "Lines \(effStart + 1)–\(effEnd + 1)"
+        }()
+
+        Menu {
+            Button("Auto (Full / Trim)") {
+                updateBindingLineRange(
+                    arrangementSection: arrangementSection,
+                    chartSectionId: fullChartSection.id,
+                    startLineIndex: nil,
+                    endLineIndex: nil
+                )
+            }
+
+            Divider()
+
+            let mid = nonEmptyLineCount / 2
+            Button("First Half (1–\(mid))") {
+                updateBindingLineRange(
+                    arrangementSection: arrangementSection,
+                    chartSectionId: fullChartSection.id,
+                    startLineIndex: 0,
+                    endLineIndex: max(0, mid - 1)
+                )
+            }
+            Button("Second Half (\(mid + 1)–\(nonEmptyLineCount))") {
+                updateBindingLineRange(
+                    arrangementSection: arrangementSection,
+                    chartSectionId: fullChartSection.id,
+                    startLineIndex: min(nonEmptyLineCount - 1, mid),
+                    endLineIndex: nonEmptyLineCount - 1
+                )
+            }
+
+            Divider()
+
+            Menu("Start Line (\(effStart + 1))") {
+                ForEach(0..<nonEmptyLineCount, id: \.self) { idx in
+                    Button("Line \(idx + 1)") {
+                        let clampedEnd = max(idx, effEnd)
+                        updateBindingLineRange(
+                            arrangementSection: arrangementSection,
+                            chartSectionId: fullChartSection.id,
+                            startLineIndex: idx,
+                            endLineIndex: clampedEnd
+                        )
+                    }
+                }
+            }
+
+            Menu("End Line (\(effEnd + 1))") {
+                ForEach(0..<nonEmptyLineCount, id: \.self) { idx in
+                    Button("Line \(idx + 1)") {
+                        let clampedStart = min(effStart, idx)
+                        updateBindingLineRange(
+                            arrangementSection: arrangementSection,
+                            chartSectionId: fullChartSection.id,
+                            startLineIndex: clampedStart,
+                            endLineIndex: idx
+                        )
+                    }
+                }
+            }
+        } label: {
+            Text(linesLabel)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(hasLineOverride ? Color(red: 0.98, green: 0.78, blue: 0.25) : Color(white: 0.75))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Color(white: 0.20))
+                .cornerRadius(5)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
     }
 
     private func updateBindingLineRange(
@@ -692,7 +838,13 @@ public struct SongChartEditorSheetView: View {
         startLineIndex: Int?,
         endLineIndex: Int?
     ) {
+        let targetNorm = normalizedSectionKey(arrangementSection.name)
         if let idx = workingChart.sectionBindings.firstIndex(where: { $0.arrangementSectionId == arrangementSection.id }) {
+            workingChart.sectionBindings[idx].startLineIndex = startLineIndex
+            workingChart.sectionBindings[idx].endLineIndex = endLineIndex
+        } else if let idx = workingChart.sectionBindings.firstIndex(where: {
+            $0.arrangementSectionId == nil && normalizedSectionKey($0.arrangementSectionName) == targetNorm
+        }) {
             workingChart.sectionBindings[idx].startLineIndex = startLineIndex
             workingChart.sectionBindings[idx].endLineIndex = endLineIndex
         } else if startLineIndex != nil || endLineIndex != nil {
@@ -854,7 +1006,7 @@ public struct SongChartEditorSheetView: View {
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(.white)
                     if workingChart.musicXmlSectionAnchors.isEmpty {
-                        Text("No measure anchors assigned yet. Open the Section Map tab to map arrangement sections to measure numbers.")
+                        Text("No measure anchors assigned yet. Open the Edit & Map tab to map arrangement sections to measure numbers.")
                             .font(.system(size: 12))
                             .foregroundColor(Color(white: 0.6))
                     } else {
@@ -1218,9 +1370,15 @@ public struct SongChartEditorSheetView: View {
             return
         }
         let isChordPro = trimmed.contains("{") || trimmed.range(of: #"\[[A-G][#b♯♭]?[^\]]*\]"#, options: .regularExpression) != nil
+        let parseInput = isChordPro
+            ? ChartWorkflowAssistant.normalizePlainTextSectionHeaders(
+                in: text,
+                trackSectionNames: targetSong.sections.map(\.name)
+            )
+            : text
         var parsed = isChordPro
-            ? ChordProParser.parse(text, defaultTitle: targetSong.title, defaultKey: baseKeyText)
-            : PlainTextChartParser.parse(text, defaultTitle: targetSong.title, defaultKey: baseKeyText)
+            ? ChordProParser.parse(parseInput, defaultTitle: targetSong.title, defaultKey: baseKeyText)
+            : PlainTextChartParser.parse(parseInput, defaultTitle: targetSong.title, defaultKey: baseKeyText)
 
         var existingByKey: [String: [UUID]] = [:]
         for sec in workingChart.sections {
@@ -1248,7 +1406,13 @@ public struct SongChartEditorSheetView: View {
 
     private func importFile() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.plainText, .json]
+        var allowed: [UTType] = [.plainText, .json]
+        for ext in ["cho", "chopro", "chordpro", "crd", "pro", "txt", "jellychart"] {
+            if let t = UTType(filenameExtension: ext) {
+                allowed.append(t)
+            }
+        }
+        panel.allowedContentTypes = allowed
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
@@ -1267,8 +1431,11 @@ public struct SongChartEditorSheetView: View {
                 isHydrating = false
                 reparseSourceText(text)
             }
+            let autoMapped = applySmartAutoMapInternal()
             commitChartToEngine()
-            statusMessage = "Imported \(url.lastPathComponent)"
+            statusMessage = autoMapped > 0
+                ? "Imported \(url.lastPathComponent) (auto-mapped \(autoMapped) section\(autoMapped == 1 ? "" : "s"))"
+                : "Imported \(url.lastPathComponent)"
         } catch {
             statusMessage = "Import failed: \(error.localizedDescription)"
         }
@@ -1287,8 +1454,105 @@ public struct SongChartEditorSheetView: View {
         sourceText = text
         isHydrating = false
         reparseSourceText(text)
+        let autoMapped = applySmartAutoMapInternal()
         commitChartToEngine()
-        statusMessage = "Pasted chart from clipboard"
+        statusMessage = autoMapped > 0
+            ? "Pasted chart (auto-mapped \(autoMapped) section\(autoMapped == 1 ? "" : "s"))"
+            : "Pasted chart from clipboard"
+    }
+
+    private var unboundNonClickSectionCount: Int {
+        let resolved = SectionMapper.resolve(arrangementSections: arrangementRefs, chart: workingChart)
+        return resolved.filter { item in
+            guard item.chartSection == nil else { return false }
+            let abbr = SectionAbbreviation.abbreviate(item.arrangementSection.name)
+            return abbr != "Co" && abbr != "Cl"
+        }.count
+    }
+
+    @discardableResult
+    private func applySmartAutoMapInternal() -> Int {
+        let suggestions = ChartWorkflowAssistant.smartAutoBindings(
+            arrangementSections: arrangementRefs,
+            chart: workingChart
+        )
+        guard !suggestions.isEmpty else { return 0 }
+        workingChart.sectionBindings.append(contentsOf: suggestions)
+        workingChart.refreshRevisionHash()
+        return suggestions.count
+    }
+
+    private func runSmartAutoMap() {
+        flushPendingReparse()
+        let added = applySmartAutoMapInternal()
+        if added > 0 {
+            commitChartToEngine()
+            statusMessage = "Auto-mapped \(added) section\(added == 1 ? "" : "s")"
+        } else {
+            statusMessage = "No additional section matches found"
+        }
+    }
+
+    private func scaffoldFromTrackSections() {
+        reparseTask?.cancel()
+        reparseTask = nil
+        let scaffold = ChartWorkflowAssistant.scaffoldChordPro(for: targetSong)
+        workingChart.sourceFormat = .structured
+        workingPdfData = nil
+        workingMusicXmlData = nil
+        workingMusicXmlInfo = nil
+        isHydrating = true
+        sourceText = scaffold
+        isHydrating = false
+        reparseSourceText(scaffold)
+        commitChartToEngine()
+        statusMessage = "Scaffolded \(workingChart.sections.count) section\(workingChart.sections.count == 1 ? "" : "s") from track map"
+    }
+
+    private func insertMissingTrackSection(_ section: ArrangementSectionRef) {
+        flushPendingReparse()
+        let matchingSongSection = targetSong.sections.first(where: { $0.id == section.id })
+        let bars = matchingSongSection.flatMap { ChartWorkflowAssistant.estimatedBarCount(for: $0, song: targetSong) }
+        let updated = ChartWorkflowAssistant.appendMissingSection(
+            named: section.name,
+            barCount: bars,
+            to: sourceText
+        )
+        isHydrating = true
+        sourceText = updated
+        isHydrating = false
+        reparseSourceText(updated)
+        commitChartToEngine()
+        statusMessage = "Added {c: \(section.name)} to chart"
+    }
+
+    private func importPDFAsChordProDraft() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.pdf]
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let data = try Data(contentsOf: url)
+            guard let result = ChartWorkflowAssistant.extractChordProDraft(fromPDFData: data, song: targetSong) else {
+                statusMessage = "No selectable text found in PDF (scanned image). Use Attach Raw PDF or Scaffold from Tracks."
+                return
+            }
+            reparseTask?.cancel()
+            reparseTask = nil
+            workingChart.sourceFormat = .structured
+            workingPdfData = nil
+            workingMusicXmlData = nil
+            workingMusicXmlInfo = nil
+            isHydrating = true
+            sourceText = result.chordPro
+            isHydrating = false
+            reparseSourceText(result.chordPro)
+            let autoMapped = applySmartAutoMapInternal()
+            commitChartToEngine()
+            statusMessage = "Extracted ChordPro draft (\(result.detectedSectionCount) sections, \(autoMapped) auto-mapped) from \(url.lastPathComponent)"
+        } catch {
+            statusMessage = "PDF extraction failed: \(error.localizedDescription)"
+        }
     }
 
     private func attachPDF() {
@@ -1497,6 +1761,7 @@ public struct SongChartEditorSheetView: View {
                 engine.currentSetlist.songs[idx].chartPdfData = nil
             }
             engine.currentSetlist.songs[idx].normalizeChartVariants()
+            _ = ChartWorkflowAssistant.propagateSectionBindingsAcrossArrangements(in: &engine.currentSetlist.songs[idx])
         }
         if engine.currentSong.id == songId {
             engine.currentSong.chartVariants = nonEmptyVariants
@@ -1505,7 +1770,13 @@ public struct SongChartEditorSheetView: View {
                 engine.currentSong.chartPdfData = nil
             }
             engine.currentSong.normalizeChartVariants()
+            _ = ChartWorkflowAssistant.propagateSectionBindingsAcrossArrangements(in: &engine.currentSong)
         }
+        let updatedSong: Song = resolvedSongIndex.map { engine.currentSetlist.songs[$0] } ?? engine.currentSong
+        let savedLocations = LibraryBrowserManager.shared.persistSongChartsToExistingLibraries(song: updatedSong)
+        lastSavedTargetLabel = savedLocations.isEmpty
+            ? "Saved to Setlist"
+            : "Saved to \(savedLocations.joined(separator: " & "))"
         engine.markSessionChanged()
         engine.remoteServer.broadcastChartsSetlistUpdated()
         isDirty = false

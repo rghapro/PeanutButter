@@ -73,25 +73,39 @@ public enum SongFolderImporter {
             return SongFolderMetadata(title: nil, musicalKey: nil, bpm: nil)
         }
 
+        let isMetadataSegment: (String) -> Bool = { segment in
+            extractExplicitBPM(in: segment) != nil
+                || extractStandaloneBPM(in: segment) != nil
+                || normalizeMusicalKey(segment, requireUppercaseRoot: true) != nil
+        }
+
+        let spacedNormalized = trimmed.replacingOccurrences(
+            of: #"(?:\s+[-–—]\s+|\s*\|\s*)"#,
+            with: "\u{001F}",
+            options: .regularExpression
+        )
+        let spacedSegments = spacedNormalized.components(separatedBy: "\u{001F}")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
         let primaryDelimiters = CharacterSet(charactersIn: "-–—|")
         let rawSegments = trimmed.components(separatedBy: primaryDelimiters)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
 
         let segments: [String]
-        if rawSegments.count >= 2 {
+        if spacedSegments.count >= 2 {
+            segments = spacedSegments
+        } else if rawSegments.count >= 2, rawSegments.dropFirst().contains(where: isMetadataSegment) {
             segments = rawSegments
         } else {
             let underscoreParts = trimmed.split(separator: "_").map {
                 String($0).trimmingCharacters(in: .whitespacesAndNewlines)
             }.filter { !$0.isEmpty }
-            if underscoreParts.count >= 2,
-               underscoreParts.dropFirst().contains(where: {
-                   extractExplicitBPM(in: $0) != nil || extractStandaloneBPM(in: $0) != nil || normalizeMusicalKey($0, requireUppercaseRoot: true) != nil
-               }) {
+            if underscoreParts.count >= 2, underscoreParts.dropFirst().contains(where: isMetadataSegment) {
                 segments = underscoreParts
             } else {
-                segments = rawSegments.isEmpty ? [trimmed] : rawSegments
+                segments = [trimmed]
             }
         }
 

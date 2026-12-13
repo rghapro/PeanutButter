@@ -55,6 +55,8 @@ public final class PadLibraryManager: ObservableObject, @unchecked Sendable {
     
     private let customPadsDirectory: URL
     private let includeCloudPads: Bool
+    private let customPadCacheLock = NSLock()
+    private var customPadBufferCache: [String: AVAudioPCMBuffer] = [:]
     
     public static func opaqueCustomPackId(forFolderPath path: String) -> String {
         let canonical = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
@@ -137,6 +139,9 @@ public final class PadLibraryManager: ObservableObject, @unchecked Sendable {
     }
     
     public func reloadPacks() {
+        customPadCacheLock.lock()
+        customPadBufferCache.removeAll()
+        customPadCacheLock.unlock()
         var packs: [PadSoundPack] = Self.bundledPacks
         
         // Scan custom pads folder (Local Application Support + optional Cloud Pads)
@@ -343,6 +348,14 @@ public final class PadLibraryManager: ObservableObject, @unchecked Sendable {
         guard let folderPath = pack.folderPath else {
             return AudioSampleBank.shared.getPadSample(for: normKey, packId: "simple", format: format)
         }
+
+        let cacheKey = "\(pack.id)|\(normKey)|\(Int(format.sampleRate))|\(format.channelCount)"
+        customPadCacheLock.lock()
+        if let cached = customPadBufferCache[cacheKey] {
+            customPadCacheLock.unlock()
+            return cached
+        }
+        customPadCacheLock.unlock()
         
         let fm = FileManager.default
         let folderURL = URL(fileURLWithPath: folderPath)
@@ -359,7 +372,11 @@ public final class PadLibraryManager: ObservableObject, @unchecked Sendable {
             let tokens = fname.components(separatedBy: CharacterSet(charactersIn: " _-."))
             if tokens.contains(targetLower) || fname.hasPrefix("\(targetLower) ") || fname.hasPrefix("\(targetLower)_") || fname == targetLower {
                 if let buf = AudioSampleBank.shared.loadAndConvertBuffer(at: file, targetFormat: format) {
-                    return AudioSampleBank.normalizePadBufferRMS(buf)
+                    let normalized = AudioSampleBank.normalizePadBufferRMS(buf)
+                    customPadCacheLock.lock()
+                    customPadBufferCache[cacheKey] = normalized
+                    customPadCacheLock.unlock()
+                    return normalized
                 }
             }
         }

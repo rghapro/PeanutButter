@@ -642,10 +642,13 @@ public final class GuideSectionDetector: @unchecked Sendable {
     
     /// Extracts a mono 16kHz/44.1kHz float buffer slice suitable for SFSpeechAudioBufferRecognitionRequest
     private static func sliceMonoBuffer(
-        _ buffer: AVAudioPCMBuffer,
+        _ inputBuffer: AVAudioPCMBuffer,
         startFrame: AVAudioFramePosition,
         frameCount: AVAudioFrameCount
     ) -> AVAudioPCMBuffer? {
+        let buffer = CompactPCMBuffer.isCompactInt16(inputBuffer)
+            ? CompactPCMBuffer.expandToFloat32(inputBuffer)
+            : inputBuffer
         let totalFrames = Int64(buffer.frameLength)
         let clampedStart = max(0, min(totalFrames, startFrame))
         let available = max(0, totalFrames - clampedStart)

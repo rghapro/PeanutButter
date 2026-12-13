@@ -105,9 +105,20 @@ extension MultitrackAudioEngine {
         let preRollStartFrame = Int64(round(preTime * sr))
         let downbeatFrame = Int64(round(downbeatTime * sr))
         
+        restoreSongEndFadeVolumesIfNeeded()
+        if !currentSong.automationPoints.isEmpty {
+            applyAutomationAtTime(downbeatTime)
+        }
         updateMatrix(persistBusRouting: false)
         mixState.startPreRoll(preRollStartFrame: preRollStartFrame, targetDownbeatFrame: downbeatFrame)
         mixState.setPlaying(true)
+        
+        if !isMIDIMuted {
+            MIDICueEngine.shared.fireProPresenterSongStart(
+                playlist: currentSong.proPresenterPlaylist,
+                playlistItem: currentSong.proPresenterPlaylistItem
+            )
+        }
         
         scheduledStartOffset = preTime
         playbackOffsetSeconds = downbeatTime // Playhead stays at the section the user played!
@@ -349,6 +360,41 @@ extension MultitrackAudioEngine {
         let sortedSections = currentSong.sections.sorted { $0.startTime < $1.startTime }
         let earliestAllowedStart = sortedSections.last?.startTime ?? 0.0
         return min(currentDuration, max(earliestAllowedStart, desiredStart))
+    }
+
+    /// Resolves the MIDI Clock / Tap Tempo target BPM, switching early to `nextSong.bpm` as soon as
+    /// Song B's audio begins during an active Overlap or Crossfade transition.
+    nonisolated static func resolvedDualTransitionClockBPM(
+        currentSong: Song,
+        currentDuration: TimeInterval,
+        nextSong: Song?,
+        currentSec: TimeInterval,
+        baseBPM: Double,
+        isLoopActive: Bool,
+        hasStagedTransition: Bool
+    ) -> Double {
+        guard !isLoopActive,
+              hasStagedTransition,
+              let nextSong,
+              (currentSong.transitionType == .overlap || currentSong.transitionType == .crossfade) else {
+            return baseBPM
+        }
+        let nextBPM = nextSong.bpm > 20.0 ? nextSong.bpm : 120.0
+        let transitionSec: TimeInterval = {
+            if currentSong.transitionType == .overlap {
+                return Self.overlapTransitionStartTime(
+                    from: currentSong,
+                    currentDuration: currentDuration,
+                    to: nextSong
+                )
+            } else {
+                let beatsPerBar = Double(max(1, nextSong.timeSignatureNumerator))
+                let secPerBar = (60.0 / nextBPM) * (4.0 / Double(max(1, nextSong.timeSignatureDenominator))) * beatsPerBar
+                let fadeSec = min(currentDuration, max(0.5, secPerBar * 2.0))
+                return max(0.0, currentDuration - fadeSec)
+            }
+        }()
+        return currentSec >= transitionSec - 0.02 ? nextBPM : baseBPM
     }
 
     func buildNextSongRenderState(
@@ -1270,7 +1316,8 @@ extension MultitrackAudioEngine {
         // but the playhead stays anchored at the section the user played!
         let effectiveDisplaySec = (isPreRollActive && currentSec < preRollTargetSec) ? preRollTargetSec : currentSec
         
-        if !isPreRollActive && preRollTargetSectionId != nil {
+        let justFinishedPreRoll = (!isPreRollActive && preRollTargetSectionId != nil)
+        if justFinishedPreRoll {
             preRollTargetSectionId = nil
         }
         
@@ -1354,7 +1401,7 @@ extension MultitrackAudioEngine {
             let cues = currentSong.midiCues
             var matched: [MIDICue] = []
             if currentSec >= prevSec {
-                let includeStart = (prevSec == scheduledStartOffset)
+                let includeStart = (prevSec == scheduledStartOffset) || justFinishedPreRoll
                 for cue in cues {
                     let hit = includeStart
                         ? (cue.time >= prevSec - 0.002 && cue.time <= currentSec)
@@ -1390,9 +1437,19 @@ extension MultitrackAudioEngine {
             processAutomationPlayback(currentSec: currentSec, prevSec: prevSec)
         }
         
-        // Keep 24 PPQN MIDI Clock synced to active tempo (including dynamic tempo maps) and MIDI Mute state
+        // Keep 24 PPQN MIDI Clock synced to active tempo (including dynamic tempo maps & early Overlap/Crossfade handover) and MIDI Mute state
         if MIDICueEngine.shared.isMIDIClockEnabled {
-            let activeClockBPM = transportPosition.currentBPM > 20.0 ? transportPosition.currentBPM : currentSong.bpm
+            let baseBPM = transportPosition.currentBPM > 20.0 ? transportPosition.currentBPM : currentSong.bpm
+            let nextSong = (currentSongIndex + 1 < currentSetlist.songs.count) ? currentSetlist.songs[currentSongIndex + 1] : nil
+            let activeClockBPM = Self.resolvedDualTransitionClockBPM(
+                currentSong: currentSong,
+                currentDuration: currentSongDuration,
+                nextSong: nextSong,
+                currentSec: currentSec,
+                baseBPM: baseBPM,
+                isLoopActive: isLoopActive,
+                hasStagedTransition: hasStagedSeamless
+            )
             MIDICueEngine.shared.syncMIDIClockPlayback(
                 isPlayingAndUnmuted: !isMIDIMuted,
                 bpm: activeClockBPM,

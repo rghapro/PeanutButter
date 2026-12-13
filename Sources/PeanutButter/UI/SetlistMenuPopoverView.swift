@@ -778,10 +778,6 @@ public struct SetlistMenuPopoverView: View {
                                 .textFieldStyle(.plain)
                                 .foregroundColor(newSetlistServiceType.isEmpty ? Color(white: 0.5) : Color(red: 0.28, green: 0.68, blue: 0.98))
                                 .frame(maxWidth: 150)
-                            
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundColor(Color(white: 0.40))
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 11)
@@ -961,13 +957,21 @@ public struct SetlistMenuPopoverView: View {
                                             )
                                     }
                                     
+                                    let activeArrangementTitle: String = {
+                                        if let activeId = song.activeArrangementId,
+                                           let match = song.savedArrangements.first(where: { $0.id == activeId }) {
+                                            return match.name
+                                        }
+                                        return "Default Arrangement"
+                                    }()
+
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(song.title)
                                             .font(.system(size: 13, weight: .medium))
                                             .foregroundColor(.white)
                                             .lineLimit(1)
                                         
-                                        Text("Default Arrangement")
+                                        Text(activeArrangementTitle)
                                             .font(.system(size: 10))
                                             .foregroundColor(Color(white: 0.55))
                                             .lineLimit(1)
@@ -979,10 +983,6 @@ public struct SetlistMenuPopoverView: View {
                                     }
                                     
                                     Spacer()
-                                    
-                                    Image(systemName: "square.and.pencil")
-                                        .font(.system(size: 12))
-                                        .foregroundColor(Color(white: 0.35))
                                 }
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 8)
@@ -1022,14 +1022,25 @@ public struct SetlistMenuPopoverView: View {
             TextField("Setlist Name", text: $setlistRenameText)
             Button("Cancel", role: .cancel) { }
             Button("Rename") {
-                if !setlistRenameText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    engine.currentSetlist.name = setlistRenameText
+                let trimmed = setlistRenameText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    engine.currentSetlist.name = trimmed
+                    engine.markSessionChanged()
                 }
             }
         }
         .alert("Delete Setlist?", isPresented: $showingDeleteSetlistAlert) {
             Button("Cancel", role: .cancel) { }
             Button("Delete", role: .destructive) {
+                if let sessionURL = engine.currentSessionURL {
+                    let standardizedSession = sessionURL.standardizedFileURL.path
+                    if let matchingItem = library.setlists.first(where: { $0.url.standardizedFileURL.path == standardizedSession }) {
+                        try? library.deleteSetlist(matchingItem)
+                    } else if FileManager.default.fileExists(atPath: sessionURL.path) {
+                        try? FileManager.default.removeItem(at: sessionURL)
+                        library.refreshSetlists()
+                    }
+                }
                 engine.newSession(name: "New Setlist")
                 withAnimation(.easeInOut(duration: 0.18)) {
                     currentScreen = .main
@@ -1190,7 +1201,7 @@ public struct SetlistMenuPopoverView: View {
         }
     }
     
-    // MARK: - 4. Saved Setlists Browser (~/Music/PeanutButter/Setlists/)
+    // MARK: - 4. Saved Setlists Browser (~/Library/Application Support/PeanutButter/Setlists/)
 
     private var filteredLibrarySetlists: [SetlistLibraryItem] {
         let bySource: [SetlistLibraryItem]
@@ -1366,7 +1377,7 @@ public struct SetlistMenuPopoverView: View {
                         Text(library.setlists.isEmpty ? "No Saved Setlists Found" : "No Matching Setlists")
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundColor(Color(white: 0.8))
-                        Text(setlistSourceFilter == .cloud ? (library.cloudSetlistsDirectory?.path ?? "Cloud/Setlists") : "~/Music/PeanutButter/Setlists")
+                        Text(setlistSourceFilter == .cloud ? (library.cloudSetlistsDirectory?.path ?? "Cloud/Setlists") : "~/Library/Application Support/PeanutButter/Setlists")
                             .font(.system(size: 10.5, design: .monospaced))
                             .foregroundColor(Color(white: 0.5))
                             .lineLimit(1)

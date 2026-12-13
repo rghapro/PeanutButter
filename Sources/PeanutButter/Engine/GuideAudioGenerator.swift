@@ -1657,8 +1657,11 @@ public final class GuideAudioGenerator: @unchecked Sendable {
         soloedSubChannels: Set<GuideSubChannel>
     ) -> (buffer: AVAudioPCMBuffer, meterEvents: [GuideCueMeterEvent]) {
         guard !events.isEmpty else { return (baseBuffer, []) }
-        let format = baseBuffer.format
-        let totalFrames = baseBuffer.frameLength
+        let expandedBase = CompactPCMBuffer.isCompactInt16(baseBuffer)
+            ? CompactPCMBuffer.expandToFloat32(baseBuffer)
+            : baseBuffer
+        let format = expandedBase.format
+        let totalFrames = expandedBase.frameLength
         guard totalFrames > 0 else { return (baseBuffer, []) }
         let sampleRate = format.sampleRate
         let channelCount = Int(format.channelCount)
@@ -1671,7 +1674,7 @@ public final class GuideAudioGenerator: @unchecked Sendable {
 
         // Copy base buffer data without mutating the caller's buffer
         for ch in 0..<channelCount {
-            if let src = baseBuffer.floatChannelData?[ch], let dst = output.floatChannelData?[ch] {
+            if let src = expandedBase.floatChannelData?[ch], let dst = output.floatChannelData?[ch] {
                 memcpy(dst, src, Int(totalFrames) * MemoryLayout<Float>.size)
             }
         }
@@ -1760,6 +1763,11 @@ public final class GuideAudioGenerator: @unchecked Sendable {
         guard !working.isEmpty else { return "" }
 
         working = working.replacingOccurrences(of: "&", with: " and ")
+        working = working.replacingOccurrences(
+            of: #"(?i)\b(?:feat|ft)\.?(?=\s|\)|\]|$)"#,
+            with: "featuring",
+            options: .regularExpression
+        )
         let fallbackWorking = working.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
