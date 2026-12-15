@@ -1786,7 +1786,11 @@ extension MultitrackAudioEngine {
         }
         if idx >= 0 && idx < currentSetlist.songs.count {
             currentSetlist.songs[idx] = song
-            _ = try? LibraryBrowserManager.shared.saveSongChangesToExistingLibraries(engine: self, songIndex: idx)
+            LibraryBrowserManager.shared.persistSongArrangementsToExistingLibrariesAsync(
+                song: song,
+                sourceTrackNamesById: trackNamesById(for: song, isActiveSong: idx == currentSongIndex),
+                preserveExistingLibraryArrangements: true
+            )
         }
         markSessionChanged()
         if currentSessionURL != nil {
@@ -1834,7 +1838,11 @@ extension MultitrackAudioEngine {
         }
         if idx >= 0 && idx < currentSetlist.songs.count {
             currentSetlist.songs[idx] = song
-            _ = try? LibraryBrowserManager.shared.saveSongChangesToExistingLibraries(engine: self, songIndex: idx)
+            LibraryBrowserManager.shared.persistSongArrangementsToExistingLibrariesAsync(
+                song: song,
+                sourceTrackNamesById: trackNamesById(for: song, isActiveSong: idx == currentSongIndex),
+                preserveExistingLibraryArrangements: true
+            )
         }
         markSessionChanged()
         if currentSessionURL != nil {
@@ -1961,9 +1969,10 @@ extension MultitrackAudioEngine {
         }
         if idx >= 0 && idx < currentSetlist.songs.count {
             currentSetlist.songs[idx].savedArrangements = song.savedArrangements
-            _ = try? LibraryBrowserManager.shared.saveSongChangesToExistingLibraries(
-                engine: self,
-                songIndex: idx,
+            let updatedSong = currentSetlist.songs[idx]
+            LibraryBrowserManager.shared.persistSongArrangementsToExistingLibrariesAsync(
+                song: updatedSong,
+                sourceTrackNamesById: trackNamesById(for: updatedSong, isActiveSong: idx == currentSongIndex),
                 preserveExistingLibraryArrangements: false
             )
         }
@@ -2005,15 +2014,33 @@ extension MultitrackAudioEngine {
         }
         if idx >= 0 && idx < currentSetlist.songs.count {
             currentSetlist.songs[idx].savedArrangements = song.savedArrangements
-            _ = try? LibraryBrowserManager.shared.saveSongChangesToExistingLibraries(
-                engine: self,
-                songIndex: idx,
+            let updatedSong = currentSetlist.songs[idx]
+            LibraryBrowserManager.shared.persistSongArrangementsToExistingLibrariesAsync(
+                song: updatedSong,
+                sourceTrackNamesById: trackNamesById(for: updatedSong, isActiveSong: idx == currentSongIndex),
                 preserveExistingLibraryArrangements: false
             )
         }
         markSessionChanged()
         objectWillChange.send()
         return true
+    }
+
+    private func trackNamesById(for song: Song, isActiveSong: Bool) -> [UUID: String] {
+        let sourceTracks: [StemTrack]
+        if isActiveSong && !tracks.isEmpty {
+            sourceTracks = tracks
+        } else if let cached = songBuffersCache[song.id], !cached.isEmpty {
+            sourceTracks = cached.map(\.track)
+        } else if let backup = songTrackMetadataBackup[song.id], !backup.isEmpty {
+            sourceTracks = backup
+        } else {
+            sourceTracks = []
+        }
+        return Dictionary(
+            sourceTracks.map { ($0.id, $0.name) },
+            uniquingKeysWith: { first, _ in first }
+        )
     }
 
     // MARK: - Library -> Setlist Arrangement Sync

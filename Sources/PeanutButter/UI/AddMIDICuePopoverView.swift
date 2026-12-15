@@ -5,6 +5,8 @@ import SwiftUI
 /// the 3 Message types (Note, Control Change, Program Change), and their corresponding dynamic parameters.
 /// Allows both typing numerical values directly and selecting from a scrollable menu.
 public struct AddMIDICuePopoverView: View {
+    public static let popoverSize = NSSize(width: 268, height: 360)
+
     @ObservedObject var engine: MultitrackAudioEngine
     let atTime: TimeInterval
     let existingCue: MIDICue?
@@ -92,13 +94,13 @@ public struct AddMIDICuePopoverView: View {
             
             if activeSubpage == .none {
                 mainFormContent
+                Spacer(minLength: 0)
             } else {
                 subpagePickerContent
             }
         }
-        .frame(width: 268)
+        .frame(width: Self.popoverSize.width, height: Self.popoverSize.height, alignment: .top)
         .background(Color(red: 0.04, green: 0.04, blue: 0.05))
-        .cornerRadius(8)
     }
     
     // MARK: - Top Navigation Bar
@@ -308,7 +310,7 @@ public struct AddMIDICuePopoverView: View {
             }
             .padding(.horizontal, 14)
             .padding(.top, 10)
-            .padding(.bottom, existingCue == nil ? 28 : 14)
+            .padding(.bottom, 14)
             
             // 6. Delete / Test Actions when editing an existing MIDI cue
             if let existing = existingCue {
@@ -406,147 +408,159 @@ public struct AddMIDICuePopoverView: View {
                     .background(Color(white: 0.18))
             }
             
-            ScrollViewReader { proxy in
-                ScrollView {
-                    VStack(spacing: 0) {
-                        switch activeSubpage {
-                        case .none:
-                            EmptyView()
-                            
-                        case .midiBus:
-                            ForEach(MIDIBus.allCases) { bus in
-                                pickerOptionRow(
-                                    id: bus.rawValue,
-                                    title: bus.rawValue,
-                                    subtitle: "Ch \(MIDICueEngine.shared.busChannels[bus] ?? Int(bus.defaultChannel))",
-                                    isSelected: selectedBus == bus
-                                ) {
-                                    selectedBus = bus
-                                    withAnimation(.easeInOut(duration: 0.14)) {
-                                        activeSubpage = .none
-                                    }
-                                }
-                                rowDivider
+            if activeSubpage == .midiBus {
+                VStack(spacing: 0) {
+                    let buses = MIDIBus.allCases
+                    ForEach(Array(buses.enumerated()), id: \.element.id) { idx, bus in
+                        pickerOptionRow(
+                            id: bus.rawValue,
+                            title: bus.rawValue,
+                            subtitle: "Ch \(MIDICueEngine.shared.busChannels[bus] ?? Int(bus.defaultChannel))",
+                            isSelected: selectedBus == bus
+                        ) {
+                            selectedBus = bus
+                            withAnimation(.easeInOut(duration: 0.14)) {
+                                activeSubpage = .none
                             }
-                            
-                        case .messageType:
-                            ForEach(MIDIMessageType.allCases) { msg in
-                                pickerOptionRow(
-                                    id: msg.rawValue,
-                                    title: msg.rawValue,
-                                    subtitle: nil,
-                                    isSelected: selectedMessageType == msg
-                                ) {
-                                    if selectedMessageType != msg {
-                                        selectedMessageType = msg
-                                        if msg == .note && secondaryValue == 0 {
-                                            secondaryValue = 1
-                                            secondaryText = "1"
+                        }
+                    if idx < buses.count - 1 {
+                        rowDivider
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            } else if activeSubpage == .messageType {
+                VStack(spacing: 0) {
+                    let msgTypes = MIDIMessageType.allCases
+                    ForEach(Array(msgTypes.enumerated()), id: \.element.id) { idx, msg in
+                        pickerOptionRow(
+                            id: msg.rawValue,
+                            title: msg.rawValue,
+                            subtitle: nil,
+                            isSelected: selectedMessageType == msg
+                        ) {
+                            if selectedMessageType != msg {
+                                selectedMessageType = msg
+                                if msg == .note && secondaryValue == 0 {
+                                    secondaryValue = 1
+                                    secondaryText = "1"
+                                }
+                            }
+                            withAnimation(.easeInOut(duration: 0.14)) {
+                                activeSubpage = .none
+                            }
+                        }
+                        if idx < msgTypes.count - 1 {
+                            rowDivider
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(spacing: 0) {
+                            switch activeSubpage {
+                            case .none, .midiBus, .messageType:
+                                EmptyView()
+                                
+                            case .noteValue:
+                                ForEach(0...127, id: \.self) { note in
+                                    pickerOptionRow(
+                                        id: note,
+                                        title: MIDICue.noteName(for: note),
+                                        subtitle: "Note \(note)",
+                                        isSelected: primaryValue == note
+                                    ) {
+                                        primaryValue = note
+                                        primaryText = "\(note)"
+                                        withAnimation(.easeInOut(duration: 0.14)) {
+                                            activeSubpage = .none
                                         }
                                     }
-                                    withAnimation(.easeInOut(duration: 0.14)) {
-                                        activeSubpage = .none
-                                    }
+                                    rowDivider
                                 }
-                                rowDivider
-                            }
-                            
-                        case .noteValue:
-                            ForEach(0...127, id: \.self) { note in
-                                pickerOptionRow(
-                                    id: note,
-                                    title: MIDICue.noteName(for: note),
-                                    subtitle: "Note \(note)",
-                                    isSelected: primaryValue == note
-                                ) {
-                                    primaryValue = note
-                                    primaryText = "\(note)"
-                                    withAnimation(.easeInOut(duration: 0.14)) {
-                                        activeSubpage = .none
+                                
+                            case .noteVelocity:
+                                ForEach(1...127, id: \.self) { vel in
+                                    pickerOptionRow(
+                                        id: vel,
+                                        title: "\(vel)",
+                                        subtitle: nil,
+                                        isSelected: secondaryValue == vel
+                                    ) {
+                                        secondaryValue = vel
+                                        secondaryText = "\(vel)"
+                                        withAnimation(.easeInOut(duration: 0.14)) {
+                                            activeSubpage = .none
+                                        }
                                     }
+                                    rowDivider
                                 }
-                                rowDivider
-                            }
-                            
-                        case .noteVelocity:
-                            ForEach(1...127, id: \.self) { vel in
-                                pickerOptionRow(
-                                    id: vel,
-                                    title: "\(vel)",
-                                    subtitle: nil,
-                                    isSelected: secondaryValue == vel
-                                ) {
-                                    secondaryValue = vel
-                                    secondaryText = "\(vel)"
-                                    withAnimation(.easeInOut(duration: 0.14)) {
-                                        activeSubpage = .none
+                                
+                            case .ccNumber:
+                                ForEach(0...127, id: \.self) { cc in
+                                    pickerOptionRow(
+                                        id: cc,
+                                        title: "\(cc)",
+                                        subtitle: "CC \(cc)",
+                                        isSelected: primaryValue == cc
+                                    ) {
+                                        primaryValue = cc
+                                        primaryText = "\(cc)"
+                                        withAnimation(.easeInOut(duration: 0.14)) {
+                                            activeSubpage = .none
+                                        }
                                     }
+                                    rowDivider
                                 }
-                                rowDivider
-                            }
-                            
-                        case .ccNumber:
-                            ForEach(0...127, id: \.self) { cc in
-                                pickerOptionRow(
-                                    id: cc,
-                                    title: "\(cc)",
-                                    subtitle: "CC \(cc)",
-                                    isSelected: primaryValue == cc
-                                ) {
-                                    primaryValue = cc
-                                    primaryText = "\(cc)"
-                                    withAnimation(.easeInOut(duration: 0.14)) {
-                                        activeSubpage = .none
+                                
+                            case .ccValue:
+                                ForEach(0...127, id: \.self) { val in
+                                    pickerOptionRow(
+                                        id: val,
+                                        title: "\(val)",
+                                        subtitle: nil,
+                                        isSelected: secondaryValue == val
+                                    ) {
+                                        secondaryValue = val
+                                        secondaryText = "\(val)"
+                                        withAnimation(.easeInOut(duration: 0.14)) {
+                                            activeSubpage = .none
+                                        }
                                     }
+                                    rowDivider
                                 }
-                                rowDivider
-                            }
-                            
-                        case .ccValue:
-                            ForEach(0...127, id: \.self) { val in
-                                pickerOptionRow(
-                                    id: val,
-                                    title: "\(val)",
-                                    subtitle: nil,
-                                    isSelected: secondaryValue == val
-                                ) {
-                                    secondaryValue = val
-                                    secondaryText = "\(val)"
-                                    withAnimation(.easeInOut(duration: 0.14)) {
-                                        activeSubpage = .none
+                                
+                            case .pcValue:
+                                ForEach(0...127, id: \.self) { pc in
+                                    pickerOptionRow(
+                                        id: pc,
+                                        title: "\(pc)",
+                                        subtitle: "Program \(pc)",
+                                        isSelected: primaryValue == pc
+                                    ) {
+                                        primaryValue = pc
+                                        primaryText = "\(pc)"
+                                        withAnimation(.easeInOut(duration: 0.14)) {
+                                            activeSubpage = .none
+                                        }
                                     }
+                                    rowDivider
                                 }
-                                rowDivider
-                            }
-                            
-                        case .pcValue:
-                            ForEach(0...127, id: \.self) { pc in
-                                pickerOptionRow(
-                                    id: pc,
-                                    title: "\(pc)",
-                                    subtitle: "Program \(pc)",
-                                    isSelected: primaryValue == pc
-                                ) {
-                                    primaryValue = pc
-                                    primaryText = "\(pc)"
-                                    withAnimation(.easeInOut(duration: 0.14)) {
-                                        activeSubpage = .none
-                                    }
-                                }
-                                rowDivider
                             }
                         }
                     }
-                }
-                .frame(maxHeight: 260)
-                .onAppear {
-                    switch activeSubpage {
-                    case .noteValue, .ccNumber, .pcValue:
-                        proxy.scrollTo(primaryValue, anchor: .center)
-                    case .noteVelocity, .ccValue:
-                        proxy.scrollTo(max(1, secondaryValue), anchor: .center)
-                    default:
-                        break
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .onAppear {
+                        switch activeSubpage {
+                        case .noteValue, .ccNumber, .pcValue:
+                            proxy.scrollTo(primaryValue, anchor: .center)
+                        case .noteVelocity, .ccValue:
+                            proxy.scrollTo(max(1, secondaryValue), anchor: .center)
+                        default:
+                            break
+                        }
                     }
                 }
             }

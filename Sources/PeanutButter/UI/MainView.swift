@@ -29,8 +29,8 @@ public struct MainView: View {
     @State private var isCreatingNewSongInBuilder: Bool = false
     @State private var previousSongIndexBeforeNewSong: Int? = nil
     @State private var pendingFolderImportForBuilder: SongFolderScanResult? = nil
-    @State private var isBussesDrawerPresented: Bool = false
     @State private var isSettingsSheetPresented: Bool = false
+    @State private var selectedSettingsTab: SettingsSheetView.SettingsTab = .playback
     @State private var isFileImporterPresented: Bool = false
     @State private var statusMessage: String?
     @State private var statusMessageGeneration: Int = 0
@@ -63,7 +63,6 @@ public struct MainView: View {
         isSongLibraryBrowserPresented ||
         isOfflineBouncePresented ||
         isPlaybackImportWizardPresented ||
-        isBussesDrawerPresented ||
         isSettingsSheetPresented ||
         isFileImporterPresented ||
         activeTransitionSongIndex != nil ||
@@ -251,7 +250,8 @@ public struct MainView: View {
                         MasterMixerControlView(
                             engine: engine,
                             onOpenBussesSheet: {
-                                isBussesDrawerPresented = true
+                                selectedSettingsTab = .busesRoutingAndMIDI
+                                isSettingsSheetPresented = true
                             },
                             onTogglePadPlayer: {
                                 engine.togglePadPlayer()
@@ -524,16 +524,11 @@ public struct MainView: View {
                 initialImportFolder: pendingFolderImportForBuilder
             )
         }
-        .sheet(isPresented: $isBussesDrawerPresented) {
-            BussesDrawerView(engine: engine)
-        }
         .sheet(isPresented: $isSettingsSheetPresented) {
             SettingsSheetView(
                 engine: engine,
                 isPresented: $isSettingsSheetPresented,
-                onOpenBusses: {
-                    isBussesDrawerPresented = true
-                },
+                selectedTab: $selectedSettingsTab,
                 onStatus: { msg in
                     showStatus(msg)
                 }
@@ -541,6 +536,7 @@ public struct MainView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("PeanutButter.OpenSettings"))) { _ in
             isSettingsMenuOpen = false
+            selectedSettingsTab = .playback
             isSettingsSheetPresented = true
         }
         .sheet(isPresented: $isOfflineBouncePresented) {
@@ -1009,35 +1005,48 @@ public struct MainView: View {
                             }
                             engine.togglePlayPause()
                         }) {
-                            ZStack(alignment: .bottom) {
-                                Canvas { context, size in
-                                    let greenColor = Color(red: 0.25, green: 0.88, blue: 0.45)
-                                    let midY = engine.isAnnouncingSong ? (size.height / 2 - 5) : (size.height / 2)
-                                    let midX = size.width / 2
-                                    
-                                    if engine.playbackState == .playing {
-                                        let leftBar = CGRect(x: midX - 8.2, y: midY - 10.5, width: 4.6, height: 21)
-                                        let rightBar = CGRect(x: midX + 3.8, y: midY - 10.5, width: 4.6, height: 21)
-                                        context.stroke(Path(leftBar), with: .color(greenColor), lineWidth: 1.6)
-                                        context.stroke(Path(rightBar), with: .color(greenColor), lineWidth: 1.6)
-                                    } else {
-                                        var tri = Path()
-                                        tri.move(to: CGPoint(x: midX - 7.2, y: midY - 10.5))
-                                        tri.addLine(to: CGPoint(x: midX + 10.5, y: midY))
-                                        tri.addLine(to: CGPoint(x: midX - 7.2, y: midY + 10.5))
-                                        tri.closeSubpath()
-                                        context.stroke(tri, with: .color(greenColor), lineWidth: 1.6)
+                            let isCountingAutoLink = !engine.isAnnouncingSong && engine.pendingAutoLinkCountdownText != nil
+                            let autoLinkAccent = engine.pendingAutoLinkIsLastBar
+                                ? Color(red: 1.0, green: 0.718, blue: 0.302)
+                                : Color(red: 0.25, green: 0.88, blue: 0.45)
+
+                            ZStack(alignment: isCountingAutoLink ? .center : .bottom) {
+                                if isCountingAutoLink, let countdown = engine.pendingAutoLinkCountdownText {
+                                    Text(countdown)
+                                        .font(.system(size: countdown.contains(".") ? 33 : 36, weight: .bold, design: .rounded))
+                                        .monospacedDigit()
+                                        .foregroundColor(autoLinkAccent)
+                                } else {
+                                    Canvas { context, size in
+                                        let greenColor = Color(red: 0.25, green: 0.88, blue: 0.45)
+                                        let showBottomLabel = engine.isAnnouncingSong
+                                        let midY = showBottomLabel ? (size.height / 2 - 5) : (size.height / 2)
+                                        let midX = size.width / 2
+                                        
+                                        if engine.playbackState == .playing {
+                                            let leftBar = CGRect(x: midX - 8.2, y: midY - 10.5, width: 4.6, height: 21)
+                                            let rightBar = CGRect(x: midX + 3.8, y: midY - 10.5, width: 4.6, height: 21)
+                                            context.stroke(Path(leftBar), with: .color(greenColor), lineWidth: 1.6)
+                                            context.stroke(Path(rightBar), with: .color(greenColor), lineWidth: 1.6)
+                                        } else {
+                                            var tri = Path()
+                                            tri.move(to: CGPoint(x: midX - 7.2, y: midY - 10.5))
+                                            tri.addLine(to: CGPoint(x: midX + 10.5, y: midY))
+                                            tri.addLine(to: CGPoint(x: midX - 7.2, y: midY + 10.5))
+                                            tri.closeSubpath()
+                                            context.stroke(tri, with: .color(greenColor), lineWidth: 1.6)
+                                        }
                                     }
-                                }
-                                if engine.isAnnouncingSong {
-                                    HStack(spacing: 4) {
-                                        Image(systemName: "speaker.wave.2.fill")
-                                            .font(.system(size: 8.5, weight: .bold))
-                                        Text("ANNOUNCING")
-                                            .font(.system(size: 8.5, weight: .bold, design: .rounded))
+                                    if engine.isAnnouncingSong {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "speaker.wave.2.fill")
+                                                .font(.system(size: 8.5, weight: .bold))
+                                            Text("ANNOUNCING")
+                                                .font(.system(size: 8.5, weight: .bold, design: .rounded))
+                                        }
+                                        .foregroundColor(Color(red: 0.25, green: 0.75, blue: 1.0))
+                                        .padding(.bottom, 5)
                                     }
-                                    .foregroundColor(Color(red: 0.25, green: 0.75, blue: 1.0))
-                                    .padding(.bottom, 5)
                                 }
                             }
                             .frame(width: 194, height: 67)
@@ -1048,13 +1057,13 @@ public struct MainView: View {
                                     .stroke(
                                         engine.isAnnouncingSong
                                             ? Color(red: 0.25, green: 0.75, blue: 1.0).opacity(0.85)
-                                            : boxBorder,
-                                        lineWidth: engine.isAnnouncingSong ? 1.5 : 1
+                                            : (isCountingAutoLink ? autoLinkAccent.opacity(0.85) : boxBorder),
+                                        lineWidth: (engine.isAnnouncingSong || isCountingAutoLink) ? 1.5 : 1
                                     )
                             )
                         }
                         .buttonStyle(.plain)
-                        .help(engine.isAnnouncingSong ? "Skip Announcement & Play (Space)" : "Play / Pause (Space)")
+                        .help(engine.isAnnouncingSong ? "Skip Announcement & Play (Space)" : (engine.pendingAutoLinkCountdownText != nil ? "Start Next Song Now (Space)" : "Play / Pause (Space)"))
                         
                         // FADE Button - 130x67 box with concave fade-out curve icon (flips to ramp up when faded)
                         Button(action: {
@@ -1967,7 +1976,8 @@ public struct MainView: View {
                                 isPresented: $isSettingsMenuOpen,
                                 onOpenBusses: {
                                     isSettingsMenuOpen = false
-                                    isBussesDrawerPresented = true
+                                    selectedSettingsTab = .busesRoutingAndMIDI
+                                    isSettingsSheetPresented = true
                                 },
                                 onAddTracks: {
                                     isSettingsMenuOpen = false
@@ -1979,6 +1989,7 @@ public struct MainView: View {
                                 },
                                 onOpenSettings: {
                                     isSettingsMenuOpen = false
+                                    selectedSettingsTab = .playback
                                     isSettingsSheetPresented = true
                                 },
                                 onStatus: { msg in
@@ -2368,9 +2379,21 @@ public struct MainView: View {
                             Color.clear
                                 .frame(width: max(0, leadingSpacer), height: badgeSize)
                             
-                            let isContinuePad = song.continuePad && (isLastSong || song.transitionType == .cueNextSong || song.transitionType == .stayInSong || song.transitionType == .cueFirstSong)
-                            let isContinueClick = song.continueClick
+                            let isDelayedAutoLink = song.isDelayedAutoLink(isLastSongInSetlist: isLastSong)
+                            let isContinuePad = song.continuePad && (isLastSong || song.transitionType == .cueNextSong || song.transitionType == .stayInSong || song.transitionType == .cueFirstSong || isDelayedAutoLink)
+                            let isContinueClick = song.isContinueClickEffective(isLastSongInSetlist: isLastSong)
                             let isCueNextSection = song.isCueNextSongSectionEffective(isLastSongInSetlist: isLastSong)
+                            let autoLinkDelayBadgeText: String? = {
+                                guard isDelayedAutoLink else { return nil }
+                                if song.continueClick {
+                                    return "\(max(1, song.autoLinkDelayMeasures))b"
+                                }
+                                let secs = song.autoLinkDelaySeconds
+                                if abs(secs.rounded() - secs) < 0.01 {
+                                    return "\(Int(secs.rounded()))s"
+                                }
+                                return String(format: "%.1fs", secs)
+                            }()
                             let greenColor = Color(red: 0.25, green: 0.88, blue: 0.45)
                             let clickBlueColor = Color(red: 0.25, green: 0.75, blue: 0.95)
                             let cueAmberColor = Color(red: 0.98, green: 0.72, blue: 0.12)
@@ -2429,6 +2452,22 @@ public struct MainView: View {
                                     }
                                 }
                                 .frame(width: badgeSize, height: badgeSize)
+                                .overlay(alignment: .bottom) {
+                                    if let delayBadge = autoLinkDelayBadgeText {
+                                        Text(delayBadge)
+                                            .font(.system(size: 8.5, weight: .black, design: .monospaced))
+                                            .foregroundColor(isContinueClick ? clickBlueColor : greenColor)
+                                            .padding(.horizontal, 4)
+                                            .padding(.vertical, 1)
+                                            .background(Color(red: 0.10, green: 0.11, blue: 0.13))
+                                            .cornerRadius(4)
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 4)
+                                                    .stroke((isContinueClick ? clickBlueColor : greenColor).opacity(0.7), lineWidth: 0.8)
+                                            )
+                                            .offset(y: 9)
+                                    }
+                                }
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
@@ -3337,7 +3376,8 @@ public struct MainView: View {
                     isSongBuilderPresented = true
                     return nil
                 case "b":
-                    isBussesDrawerPresented = true
+                    selectedSettingsTab = .busesRoutingAndMIDI
+                    isSettingsSheetPresented = true
                     return nil
                 default:
                     break

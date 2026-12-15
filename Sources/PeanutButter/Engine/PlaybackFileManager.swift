@@ -190,6 +190,10 @@ public struct SongPackageMetadata: Codable, Sendable {
     public var transitionType: SongTransitionType = .cueNextSong
     public var continuePad: Bool = false
     public var continueClick: Bool = false
+    public var autoLinkDelaySeconds: TimeInterval = 0.0
+    public var autoLinkDelayMeasures: Int = 2
+    public var continuePadKeySource: TransitionTargetSource = .nextSong
+    public var autoLinkClickTempoSource: TransitionTargetSource = .currentSong
     public var cueNextSongSection: Bool = false
     public var announceSongEnabled: Bool = false
     public var endFadeOutEnabled: Bool = false
@@ -328,6 +332,10 @@ public struct SongPackageMetadata: Codable, Sendable {
         transitionType: SongTransitionType = .cueNextSong,
         continuePad: Bool = false,
         continueClick: Bool = false,
+        autoLinkDelaySeconds: TimeInterval = 0.0,
+        autoLinkDelayMeasures: Int = 2,
+        continuePadKeySource: TransitionTargetSource = .nextSong,
+        autoLinkClickTempoSource: TransitionTargetSource = .currentSong,
         cueNextSongSection: Bool = false,
         announceSongEnabled: Bool = false,
         endFadeOutEnabled: Bool = false,
@@ -402,6 +410,10 @@ public struct SongPackageMetadata: Codable, Sendable {
         self.transitionType = transitionType
         self.continuePad = continuePad
         self.continueClick = continueClick
+        self.autoLinkDelaySeconds = max(0.0, autoLinkDelaySeconds)
+        self.autoLinkDelayMeasures = max(1, autoLinkDelayMeasures)
+        self.continuePadKeySource = continuePadKeySource
+        self.autoLinkClickTempoSource = autoLinkClickTempoSource
         self.cueNextSongSection = cueNextSongSection
         self.announceSongEnabled = announceSongEnabled
         self.endFadeOutEnabled = endFadeOutEnabled
@@ -449,7 +461,7 @@ public struct SongPackageMetadata: Codable, Sendable {
         case musicalKey, transposeSemitones, preserveVocalFormants, sections, defaultSections, savedArrangements, activeArrangementId, tracks
         case beatGrid, timeSignatureChanges, tempoEvents, keyChanges, midiCues, directionalCues, automationPoints, smpteCue
         case defaultMidiCues, defaultDirectionalCues, defaultAutomationPoints, defaultSmpteCue
-        case proPresenterPlaylist, proPresenterPlaylistItem, transitionType, continuePad, continueClick, cueNextSongSection, announceSongEnabled, endFadeOutEnabled, fadeEndSectionEnabled, startPadWithSong, padPresetId, padIntroOutroOnly, artworkData, compositeWaveformPreviewData
+        case proPresenterPlaylist, proPresenterPlaylistItem, transitionType, continuePad, continueClick, autoLinkDelaySeconds, autoLinkDelayMeasures, continuePadKeySource, autoLinkClickTempoSource, cueNextSongSection, announceSongEnabled, endFadeOutEnabled, fadeEndSectionEnabled, startPadWithSong, padPresetId, padIntroOutroOnly, artworkData, compositeWaveformPreviewData
         case clickSource, guideSource, guideVoice, guideFallbackVoice, clickSound, usesDefaultClickSound, usesDefaultGuideVoice, usesDefaultGuideFallback
         case clickAccentEnabled, clickQuarterEnabled, clickEighthEnabled, clickSixteenthEnabled
         case clickAccentVolume, clickQuarterVolume, clickEighthVolume, clickSixteenthVolume
@@ -493,6 +505,10 @@ public struct SongPackageMetadata: Codable, Sendable {
         self.transitionType = try container.decodeIfPresent(SongTransitionType.self, forKey: .transitionType) ?? .cueNextSong
         self.continuePad = try container.decodeIfPresent(Bool.self, forKey: .continuePad) ?? false
         self.continueClick = try container.decodeIfPresent(Bool.self, forKey: .continueClick) ?? false
+        self.autoLinkDelaySeconds = max(0.0, try container.decodeIfPresent(TimeInterval.self, forKey: .autoLinkDelaySeconds) ?? 0.0)
+        self.autoLinkDelayMeasures = max(1, try container.decodeIfPresent(Int.self, forKey: .autoLinkDelayMeasures) ?? 2)
+        self.continuePadKeySource = try container.decodeIfPresent(TransitionTargetSource.self, forKey: .continuePadKeySource) ?? .nextSong
+        self.autoLinkClickTempoSource = try container.decodeIfPresent(TransitionTargetSource.self, forKey: .autoLinkClickTempoSource) ?? .currentSong
         self.cueNextSongSection = try container.decodeIfPresent(Bool.self, forKey: .cueNextSongSection) ?? false
         self.announceSongEnabled = try container.decodeIfPresent(Bool.self, forKey: .announceSongEnabled) ?? false
         self.endFadeOutEnabled = try container.decodeIfPresent(Bool.self, forKey: .endFadeOutEnabled) ?? false
@@ -3362,6 +3378,10 @@ public final class PlaybackFileManager: @unchecked Sendable {
                 transitionType: songEntry.transitionType,
                 continuePad: songEntry.continuePad,
                 continueClick: songEntry.continueClick,
+                autoLinkDelaySeconds: songEntry.autoLinkDelaySeconds,
+                autoLinkDelayMeasures: songEntry.autoLinkDelayMeasures,
+                continuePadKeySource: songEntry.continuePadKeySource,
+                autoLinkClickTempoSource: songEntry.autoLinkClickTempoSource,
                 cueNextSongSection: songEntry.cueNextSongSection,
                 announceSongEnabled: songEntry.announceSongEnabled,
                 endFadeOutEnabled: songEntry.endFadeOutEnabled,
@@ -4116,6 +4136,10 @@ public final class PlaybackFileManager: @unchecked Sendable {
             transitionType: songEntry.transitionType,
             continuePad: songEntry.continuePad,
             continueClick: songEntry.continueClick,
+            autoLinkDelaySeconds: songEntry.autoLinkDelaySeconds,
+            autoLinkDelayMeasures: songEntry.autoLinkDelayMeasures,
+            continuePadKeySource: songEntry.continuePadKeySource,
+            autoLinkClickTempoSource: songEntry.autoLinkClickTempoSource,
             cueNextSongSection: songEntry.cueNextSongSection,
             announceSongEnabled: songEntry.announceSongEnabled,
             endFadeOutEnabled: songEntry.endFadeOutEnabled,
@@ -4198,6 +4222,10 @@ public final class PlaybackFileManager: @unchecked Sendable {
             transitionType: song.transitionType,
             continuePad: song.continuePad,
             continueClick: song.continueClick,
+            autoLinkDelaySeconds: song.autoLinkDelaySeconds,
+            autoLinkDelayMeasures: song.autoLinkDelayMeasures,
+            continuePadKeySource: song.continuePadKeySource,
+            autoLinkClickTempoSource: song.autoLinkClickTempoSource,
             cueNextSongSection: song.cueNextSongSection,
             announceSongEnabled: song.announceSongEnabled,
             endFadeOutEnabled: song.endFadeOutEnabled,

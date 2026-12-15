@@ -414,7 +414,8 @@ extension MultitrackAudioEngine {
         let mode = currentSong.transitionType
         guard currentSongIndex >= 0,
               currentSongIndex + 1 < currentSetlist.songs.count,
-              (mode == .autoLink || mode == .overlap || mode == .crossfade) else {
+              (mode == .autoLink || mode == .overlap || mode == .crossfade),
+              !(mode == .autoLink && currentSong.isDelayedAutoLink(isLastSongInSetlist: false)) else {
             return (.cueNextSong, 0, 0, [], [], [], false, 0, 0.0)
         }
         
@@ -733,6 +734,7 @@ extension MultitrackAudioEngine {
     }
 
     public func play(skipSongAnnouncement: Bool = false) {
+        cancelPendingAutoLinkDelay()
         if isAnnouncingSong {
             skipSongAnnouncementAndPlay()
             return
@@ -1053,6 +1055,9 @@ extension MultitrackAudioEngine {
     }
     
     public func stop() {
+        if !isArmingAutoLinkDelay {
+            cancelPendingAutoLinkDelay()
+        }
         pendingPlayAfterHydration = false
         pendingPlaySectionAfterHydration = nil
         pendingResumeSeekTimeAfterRenormalization = nil
@@ -1246,6 +1251,7 @@ extension MultitrackAudioEngine {
     
     /// Instant 0ms lock-free sample-accurate seek across all 26+ tracks simultaneously (zero buffer slicing!)
     public func seek(to time: TimeInterval) {
+        cancelPendingAutoLinkDelay()
         cancelSongAnnouncement()
         browsedSectionStartTime = nil
         preRollTargetSectionId = nil
@@ -1494,7 +1500,7 @@ extension MultitrackAudioEngine {
         guard index >= 0 && index < currentSetlist.songs.count else { return }
         let songId = currentSetlist.songs[index].id
         let isLastSong = index >= currentSetlist.songs.count - 1
-        let incompatible = !isLastSong && (type == .autoLink || type == .overlap || type == .crossfade)
+        let incompatible = !isLastSong && (type == .overlap || type == .crossfade)
         let prevClickCutoff = currentSetlist.songs[index].isContinueClickEffective(isLastSongInSetlist: isLastSong)
         let prevType = currentSetlist.songs[index].transitionType
         let prevCueNext = currentSetlist.songs[index].isCueNextSongSectionEffective(isLastSongInSetlist: isLastSong)
@@ -1502,6 +1508,11 @@ extension MultitrackAudioEngine {
         if incompatible {
             currentSetlist.songs[index].continuePad = false
             currentSetlist.songs[index].continueClick = false
+        } else if !isLastSong && type == .autoLink {
+            currentSetlist.songs[index].cueNextSongSection = true && currentSetlist.songs[index].cueNextSongSection
+            if !currentSetlist.songs[index].continueClick && currentSetlist.songs[index].autoLinkDelaySeconds <= 0.001 {
+                currentSetlist.songs[index].continuePad = false
+            }
         } else {
             currentSetlist.songs[index].cueNextSongSection = false
         }
@@ -1520,6 +1531,10 @@ extension MultitrackAudioEngine {
             if incompatible {
                 currentSong.continuePad = false
                 currentSong.continueClick = false
+            } else if !isLastSong && type == .autoLink {
+                if !currentSong.continueClick && currentSong.autoLinkDelaySeconds <= 0.001 {
+                    currentSong.continuePad = false
+                }
             } else {
                 currentSong.cueNextSongSection = false
             }
@@ -1586,14 +1601,26 @@ extension MultitrackAudioEngine {
         guard index >= 0 && index < currentSetlist.songs.count else { return }
         let isLastSong = index >= currentSetlist.songs.count - 1
         let t = currentSetlist.songs[index].transitionType
-        let allowed = isLastSong || (t == .cueNextSong || t == .stayInSong || t == .cueFirstSong)
+        let allowed = isLastSong || (t == .cueNextSong || t == .stayInSong || t == .cueFirstSong || t == .autoLink)
         let resolved = allowed ? continueClick : false
         let songId = currentSetlist.songs[index].id
 
         currentSetlist.songs[index].continueClick = resolved
+        if resolved && t == .autoLink && !isLastSong {
+            currentSetlist.songs[index].autoLinkDelayMeasures = max(1, currentSetlist.songs[index].autoLinkDelayMeasures)
+        }
+        if !resolved && t == .autoLink && !isLastSong && currentSetlist.songs[index].autoLinkDelaySeconds <= 0.001 {
+            currentSetlist.songs[index].continuePad = false
+        }
         generatedClickBuffers.removeValue(forKey: songId)
         if index == currentSongIndex {
             currentSong.continueClick = resolved
+            if resolved && t == .autoLink && !isLastSong {
+                currentSong.autoLinkDelayMeasures = max(1, currentSong.autoLinkDelayMeasures)
+            }
+            if !resolved && t == .autoLink && !isLastSong && currentSong.autoLinkDelaySeconds <= 0.001 {
+                currentSong.continuePad = false
+            }
             if !currentSong.excludesClickAndGuide && currentSong.clickSource == .generated {
                 regenerateClickTrack()
             }
@@ -1604,6 +1631,109 @@ extension MultitrackAudioEngine {
         warmSongAnnouncementsForActiveWindow()
         markSessionChanged()
         objectWillChange.send()
+    }
+
+    public func updateSongAutoLinkDelaySeconds(at index: Int, seconds: TimeInterval) {
+        guard index >= 0 && index < currentSetlist.songs.count else { return }
+        let clamped = max(0.0, min(120.0, seconds))
+        currentSetlist.songs[index].autoLinkDelaySeconds = clamped
+        let isLastSong = index >= currentSetlist.songs.count - 1
+        if !isLastSong && currentSetlist.songs[index].transitionType == .autoLink && !currentSetlist.songs[index].continueClick && clamped <= 0.001 {
+            currentSetlist.songs[index].continuePad = false
+        }
+        if index == currentSongIndex {
+            currentSong.autoLinkDelaySeconds = clamped
+            if !isLastSong && currentSong.transitionType == .autoLink && !currentSong.continueClick && clamped <= 0.001 {
+                currentSong.continuePad = false
+            }
+            syncMixState()
+        }
+        markSessionChanged()
+        objectWillChange.send()
+    }
+
+    public func updateSongAutoLinkDelayMeasures(at index: Int, measures: Int) {
+        guard index >= 0 && index < currentSetlist.songs.count else { return }
+        let clamped = max(1, min(32, measures))
+        currentSetlist.songs[index].autoLinkDelayMeasures = clamped
+        if index == currentSongIndex {
+            currentSong.autoLinkDelayMeasures = clamped
+            syncMixState()
+        }
+        markSessionChanged()
+        objectWillChange.send()
+    }
+
+    public func updateSongContinuePadKeySource(at index: Int, source: TransitionTargetSource) {
+        guard index >= 0 && index < currentSetlist.songs.count else { return }
+        currentSetlist.songs[index].continuePadKeySource = source
+        if index == currentSongIndex {
+            currentSong.continuePadKeySource = source
+        }
+        markSessionChanged()
+        objectWillChange.send()
+    }
+
+    public func updateSongAutoLinkClickTempoSource(at index: Int, source: TransitionTargetSource) {
+        guard index >= 0 && index < currentSetlist.songs.count else { return }
+        currentSetlist.songs[index].autoLinkClickTempoSource = source
+        if index == currentSongIndex {
+            currentSong.autoLinkClickTempoSource = source
+            syncMixState()
+        }
+        markSessionChanged()
+        objectWillChange.send()
+    }
+
+    public func cancelPendingAutoLinkDelay() {
+        autoLinkDelayTimer?.invalidate()
+        autoLinkDelayTimer = nil
+        mixState.cancelPostSongClickAutoStart()
+        pendingAutoLinkTargetSongIndex = nil
+        pendingAutoLinkSwitchPadKeyOnStart = false
+        if pendingAutoLinkCountdownText != nil {
+            pendingAutoLinkCountdownText = nil
+        }
+        if pendingAutoLinkIsLastBar {
+            pendingAutoLinkIsLastBar = false
+        }
+    }
+
+    private func completeAutoLinkPostClickHandover(switchPadKey: Bool) {
+        cancelPendingAutoLinkDelay()
+        isPostSongClickActive = false
+        closeEditMode()
+        scheduledStartOffset = 0.0
+        playbackState = .playing
+        hasTriggeredEarlyTransition = false
+        hasTriggeredDualTransitionPad = false
+
+        if switchPadKey && isPadActive {
+            let candidateKey = !currentSong.currentTransposedKey.isEmpty && currentSong.currentTransposedKey != "—" ? currentSong.currentTransposedKey : (!currentSong.musicalKey.isEmpty && currentSong.musicalKey != "—" ? currentSong.musicalKey : "C")
+            let normalized = AudioSampleBank.normalizeKeyForPad(candidateKey)
+            if currentPadKey != normalized || padPlayer.activePackId != currentSong.padPresetId {
+                currentPadKey = normalized
+                padPlayer.transitionToKey(normalized, packId: currentSong.padPresetId)
+            }
+        } else if currentSong.startPadWithSong && (!isPadActive || !padPlayer.isPlaying) {
+            let openingAllowsPad = !currentSong.padIntroOutroOnly || (currentSong.sections.first?.isIntroOrOutro ?? true)
+            if openingAllowsPad {
+                startPadPlayer()
+            }
+        }
+
+        if !isMIDIMuted {
+            MIDICueEngine.shared.fireProPresenterSongStart(
+                playlist: currentSong.proPresenterPlaylist,
+                playlistItem: currentSong.proPresenterPlaylistItem
+            )
+            let activeBPM = currentSong.activeMarker(at: 0.0)?.instantaneousBPM ?? currentSong.bpm
+            MIDICueEngine.shared.startMIDIClock(bpm: activeBPM, isResume: false)
+        }
+
+        startAudioClockTransportTimer()
+        startMeteringTimer()
+        updatePlaybackActivityAssertion()
     }
     
     
@@ -2403,7 +2533,8 @@ extension MultitrackAudioEngine {
         nextSongCueFirstBeatTime: TimeInterval?
     ) -> (startTime: TimeInterval, deadline: TimeInterval)? {
         let mode = currentSong.transitionType
-        guard mode == .autoLink || mode == .overlap || mode == .crossfade else { return nil }
+        guard (mode == .autoLink || mode == .overlap || mode == .crossfade),
+              !(mode == .autoLink && currentSong.isDelayedAutoLink(isLastSongInSetlist: false)) else { return nil }
         guard nextSong.announceSongEnabled,
               !nextSong.excludesClickAndGuide,
               !nextSong.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -2635,7 +2766,8 @@ extension MultitrackAudioEngine {
         guard !currentSetlist.songs.isEmpty,
               currentSongIndex >= 0,
               currentSongIndex + 1 < currentSetlist.songs.count,
-              (mode == .autoLink || mode == .overlap || mode == .crossfade) else {
+              (mode == .autoLink || mode == .overlap || mode == .crossfade),
+              !(mode == .autoLink && currentSong.isDelayedAutoLink(isLastSongInSetlist: false)) else {
             mixState.configureTransitionAnnouncement(enabled: false, buffer: nil, startFrame: 0, trackId: nil, gainL: 0, gainR: 0, outL: 2, outR: 3)
             return
         }
@@ -2719,6 +2851,14 @@ extension MultitrackAudioEngine {
         if currentSong.transitionType == .stayInSong {
             targetSong = currentSong
             mode = .stayInSongEnd
+        } else if currentSong.transitionType == .autoLink && !isLast {
+            if currentSong.autoLinkClickTempoSource == .currentSong {
+                targetSong = currentSong
+                mode = .stayInSongEnd
+            } else {
+                targetSong = (currentSongIndex + 1 < currentSetlist.songs.count) ? currentSetlist.songs[currentSongIndex + 1] : nil
+                mode = .cuedSongStart
+            }
         } else if isLast || currentSong.transitionType == .cueFirstSong {
             targetSong = currentSetlist.songs.first
             mode = .cuedSongStart
@@ -2770,21 +2910,22 @@ extension MultitrackAudioEngine {
         }
     }
 
-    func activateOrRefreshPostSongClick(mode: PostSongClickOriginMode, preserveRunningPhase: Bool) {
-        guard !currentSong.excludesClickAndGuide else {
+    func activateOrRefreshPostSongClick(mode: PostSongClickOriginMode, preserveRunningPhase: Bool, sourceSongOverride: Song? = nil) {
+        let sourceSong = sourceSongOverride ?? currentSong
+        guard !sourceSong.excludesClickAndGuide else {
             stopPostSongClick()
             return
         }
 
         let masterDuration: TimeInterval = {
-            if !currentSong.sections.isEmpty {
-                return currentSong.sections.map { $0.endTime }.max() ?? currentSongDuration
+            if !sourceSong.sections.isEmpty {
+                return sourceSong.sections.map { $0.endTime }.max() ?? currentSongDuration
             }
             return currentSongDuration > 0 ? currentSongDuration : (tracks.map { $0.duration }.max() ?? 0.0)
         }()
 
-        let resolved = resolvePostSongClickParams(for: currentSong, mode: mode, duration: masterDuration)
-        guard let buf = buildCachedPostSongClickBuffer(for: currentSong, bpm: resolved.bpm, num: resolved.num, den: resolved.den, isStagedCache: false),
+        let resolved = resolvePostSongClickParams(for: sourceSong, mode: mode, duration: masterDuration)
+        guard let buf = buildCachedPostSongClickBuffer(for: sourceSong, bpm: resolved.bpm, num: resolved.num, den: resolved.den, isStagedCache: false),
               buf.frameLength > 0 else {
             stopPostSongClick()
             return
@@ -2799,7 +2940,7 @@ extension MultitrackAudioEngine {
             }
         }
 
-        let routing = resolveClickTrackGainAndChannels(for: currentSong)
+        let routing = resolveClickTrackGainAndChannels(for: sourceSong)
         let totalFrames = max(1, Int64(buf.frameLength))
         let computedInitFrame = max(0, Int64((resolved.initialPhaseRatio * Double(totalFrames)).rounded())) % totalFrames
         let alreadyRunningOnRT = mixState.currentPostSongClickStatus().isActive
@@ -2833,14 +2974,16 @@ extension MultitrackAudioEngine {
             updatePlaybackActivityAssertion()
         }
         let isLastSong = currentSongIndex >= currentSetlist.songs.count - 1
-        let transition = currentSong.transitionType
-        let continuePad = currentSong.continuePad
-        let shouldContinueClick = currentSong.isContinueClickEffective(isLastSongInSetlist: isLastSong)
+        let outgoingSong = currentSong
+        let transition = outgoingSong.transitionType
+        let continuePad = outgoingSong.continuePad
+        let shouldContinueClick = outgoingSong.isContinueClickEffective(isLastSongInSetlist: isLastSong)
         isTransitioningIntoPostSongClick = shouldContinueClick
         
-        let updatePadForKeyOfNewSong: () -> Void = { [weak self] in
+        let updatePadForKeyOfNewSong: (_ holdCurrentKey: Bool) -> Void = { [weak self] holdCurrentKey in
             guard let self = self else { return }
             if continuePad && self.isPadActive {
+                guard !holdCurrentKey else { return }
                 let candidateKey = !self.currentSong.currentTransposedKey.isEmpty && self.currentSong.currentTransposedKey != "—" ? self.currentSong.currentTransposedKey : (!self.currentSong.musicalKey.isEmpty && self.currentSong.musicalKey != "—" ? self.currentSong.musicalKey : "C")
                 let normalized = AudioSampleBank.normalizeKeyForPad(candidateKey)
                 if self.currentPadKey != normalized || self.padPlayer.activePackId != self.currentSong.padPresetId {
@@ -2866,7 +3009,7 @@ extension MultitrackAudioEngine {
             } else {
                 // "Cue First Song" will go back to the beginning of the set once the current song is finished
                 selectSongInSetlist(at: 0)
-                updatePadForKeyOfNewSong()
+                updatePadForKeyOfNewSong(false)
                 stop()
                 if shouldContinueClick && !currentSong.excludesClickAndGuide {
                     activateOrRefreshPostSongClick(mode: .cuedSongStart, preserveRunningPhase: true)
@@ -2890,7 +3033,7 @@ extension MultitrackAudioEngine {
             }
         case .cueNextSong:
             selectSongInSetlist(at: currentSongIndex + 1)
-            updatePadForKeyOfNewSong()
+            updatePadForKeyOfNewSong(false)
             stop()
             if shouldContinueClick && !currentSong.excludesClickAndGuide {
                 activateOrRefreshPostSongClick(mode: .cuedSongStart, preserveRunningPhase: true)
@@ -2899,8 +3042,146 @@ extension MultitrackAudioEngine {
             }
         case .autoLink, .overlap, .crossfade:
             if currentSongIndex + 1 < currentSetlist.songs.count {
-                selectSongInSetlist(at: currentSongIndex + 1)
-                play(skipSongAnnouncement: true)
+                if transition == .autoLink && outgoingSong.isDelayedAutoLink(isLastSongInSetlist: false) {
+                    let nextIndex = currentSongIndex + 1
+                    isArmingAutoLinkDelay = true
+                    defer { isArmingAutoLinkDelay = false }
+
+                    selectSongInSetlist(at: nextIndex)
+                    let holdCurrentPadKey = continuePad && (outgoingSong.continuePadKeySource == .currentSong)
+                    updatePadForKeyOfNewSong(holdCurrentPadKey)
+                    stop()
+
+                    let tempoSong = (outgoingSong.autoLinkClickTempoSource == .currentSong) ? outgoingSong : currentSong
+                    let totalDelay: TimeInterval
+                    let clickMode = outgoingSong.continueClick
+                    let barBeats = max(1, tempoSong.timeSignatureNumerator)
+                    let secPerBeat = (60.0 / max(20.0, tempoSong.bpm)) * (4.0 / Double(max(1, tempoSong.timeSignatureDenominator)))
+
+                    if clickMode {
+                        let measures = max(1, outgoingSong.autoLinkDelayMeasures)
+                        totalDelay = Double(measures) * Double(barBeats) * secPerBeat
+                        if !tempoSong.excludesClickAndGuide {
+                            let postMode: PostSongClickOriginMode = (outgoingSong.autoLinkClickTempoSource == .currentSong) ? .stayInSongEnd : .cuedSongStart
+                            activateOrRefreshPostSongClick(mode: postMode, preserveRunningPhase: true, sourceSongOverride: tempoSong)
+                        } else {
+                            stopPostSongClick()
+                        }
+                    } else {
+                        totalDelay = max(0.0, outgoingSong.autoLinkDelaySeconds)
+                        stopPostSongClick()
+                    }
+
+                    if totalDelay <= 0.01 {
+                        play(skipSongAnnouncement: true)
+                        return
+                    }
+
+                    pendingAutoLinkTargetSongIndex = nextIndex
+                    pendingAutoLinkSwitchPadKeyOnStart = holdCurrentPadKey
+                    let measures = max(1, outgoingSong.autoLinkDelayMeasures)
+
+                    if clickMode && !tempoSong.excludesClickAndGuide {
+                        syncMixState()
+                        updateMatrix(persistBusRouting: false)
+                        let postStatus = mixState.currentPostSongClickStatus()
+                        if postStatus.isActive && postStatus.totalFrames > 0 {
+                            let barFrames = postStatus.totalFrames
+                            let totalFrames = Int64(measures) * barFrames
+                            let remainingFrames = max(1, totalFrames - postStatus.currentFrame)
+                            mixState.armPostSongClickAutoStart(
+                                remainingFrames: remainingFrames,
+                                totalFrames: totalFrames,
+                                barFrames: barFrames
+                            )
+
+                            let updateClickCountdownFromAudioThread: () -> Bool = { [weak self] in
+                                guard let self = self else { return true }
+                                let autoStatus = self.mixState.postSongClickAutoStartStatus()
+                                if autoStatus.didAutoStart {
+                                    let shouldSwitchPad = self.pendingAutoLinkSwitchPadKeyOnStart
+                                    self.completeAutoLinkPostClickHandover(switchPadKey: shouldSwitchPad)
+                                    return true
+                                }
+                                if !autoStatus.isArmed {
+                                    self.cancelPendingAutoLinkDelay()
+                                    return true
+                                }
+                                let beatIndex = min(
+                                    measures * barBeats - 1,
+                                    max(0, Int((autoStatus.elapsedFrames * Int64(barBeats)) / max(1, autoStatus.barFrames)))
+                                )
+                                let barNum = (beatIndex / barBeats) + 1
+                                let beatNum = (beatIndex % barBeats) + 1
+                                self.pendingAutoLinkCountdownText = "\(barNum).\(beatNum)"
+                                self.pendingAutoLinkIsLastBar = (barNum == measures)
+                                return false
+                            }
+
+                            _ = updateClickCountdownFromAudioThread()
+                            autoLinkDelayTimer?.invalidate()
+                            autoLinkDelayTimer = Timer.scheduledTimer(withTimeInterval: 0.02, repeats: true) { [weak self] timer in
+                                Task { @MainActor [weak self] in
+                                    guard self != nil else {
+                                        timer.invalidate()
+                                        return
+                                    }
+                                    if updateClickCountdownFromAudioThread() {
+                                        timer.invalidate()
+                                    }
+                                }
+                            }
+                            return
+                        }
+                    }
+
+                    let startTime = Date()
+                    let updateCountdownLabel: (TimeInterval) -> Void = { [weak self] elapsed in
+                        guard let self = self else { return }
+                        if clickMode {
+                            let beatIndex = min(measures * barBeats - 1, max(0, Int(floor(elapsed / secPerBeat))))
+                            let barNum = (beatIndex / barBeats) + 1
+                            let beatNum = (beatIndex % barBeats) + 1
+                            self.pendingAutoLinkCountdownText = "\(barNum).\(beatNum)"
+                            self.pendingAutoLinkIsLastBar = (barNum == measures)
+                        } else {
+                            let rem = max(0.0, totalDelay - elapsed)
+                            let whole = max(1, Int(ceil(rem)))
+                            self.pendingAutoLinkCountdownText = "\(whole)"
+                            self.pendingAutoLinkIsLastBar = false
+                        }
+                    }
+
+                    updateCountdownLabel(0.0)
+                    autoLinkDelayTimer?.invalidate()
+                    autoLinkDelayTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] timer in
+                        Task { @MainActor [weak self] in
+                            guard let self = self else {
+                                timer.invalidate()
+                                return
+                            }
+                            let elapsed = Date().timeIntervalSince(startTime)
+                            if elapsed >= totalDelay {
+                                let shouldSwitchPad = self.pendingAutoLinkSwitchPadKeyOnStart
+                                self.cancelPendingAutoLinkDelay()
+                                if shouldSwitchPad && self.isPadActive {
+                                    let candidateKey = !self.currentSong.currentTransposedKey.isEmpty && self.currentSong.currentTransposedKey != "—" ? self.currentSong.currentTransposedKey : (!self.currentSong.musicalKey.isEmpty && self.currentSong.musicalKey != "—" ? self.currentSong.musicalKey : "C")
+                                    let normalized = AudioSampleBank.normalizeKeyForPad(candidateKey)
+                                    if self.currentPadKey != normalized || self.padPlayer.activePackId != self.currentSong.padPresetId {
+                                        self.currentPadKey = normalized
+                                        self.padPlayer.transitionToKey(normalized, packId: self.currentSong.padPresetId)
+                                    }
+                                }
+                                self.play()
+                            } else {
+                                updateCountdownLabel(elapsed)
+                            }
+                        }
+                    }
+                } else {
+                    selectSongInSetlist(at: currentSongIndex + 1)
+                    play(skipSongAnnouncement: true)
+                }
             } else {
                 if !continuePad && (isPadActive || padPlayer.isPlaying) {
                     stopPadPlayer()
@@ -2910,7 +3191,7 @@ extension MultitrackAudioEngine {
             }
         case .cueFirstSong:
             selectSongInSetlist(at: 0)
-            updatePadForKeyOfNewSong()
+            updatePadForKeyOfNewSong(false)
             stop()
             if shouldContinueClick && !currentSong.excludesClickAndGuide {
                 activateOrRefreshPostSongClick(mode: .cuedSongStart, preserveRunningPhase: true)

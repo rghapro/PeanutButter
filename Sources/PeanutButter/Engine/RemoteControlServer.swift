@@ -151,6 +151,8 @@ public final class RemoteControlServer: ObservableObject {
     private static let httpHeaderTimeoutSeconds: TimeInterval = 5.0
 
     @Published public private(set) var isRunning: Bool = false
+    @Published public var isRemoteFeatureEnabled: Bool = true
+    @Published public var isChartsSyncEnabled: Bool = true
     @Published public private(set) var port: UInt16 = 8085
     @Published public private(set) var connectedClientCount: Int = 0
     @Published public private(set) var connectedChartsClientCount: Int = 0
@@ -944,6 +946,26 @@ public final class RemoteControlServer: ObservableObject {
         localURLString = ""
     }
 
+    public func disconnectRemoteClients() {
+        let remoteEntries = webSocketClients.filter { $0.value.role == .remote }
+        guard !remoteEntries.isEmpty else { return }
+        for (id, client) in remoteEntries {
+            client.close()
+            webSocketClients.removeValue(forKey: id)
+        }
+        updateClientCounts()
+    }
+
+    public func disconnectChartsClients() {
+        let chartsEntries = webSocketClients.filter { $0.value.role == .charts }
+        guard !chartsEntries.isEmpty else { return }
+        for (id, client) in chartsEntries {
+            client.close()
+            webSocketClients.removeValue(forKey: id)
+        }
+        updateClientCounts()
+    }
+
     private func startBroadcastTimer() {
         broadcastTimer?.invalidate()
         meterTimer?.invalidate()
@@ -1085,6 +1107,24 @@ public final class RemoteControlServer: ObservableObject {
            let secKey = headers["sec-websocket-key"] {
             let rawOrigin = headers["origin"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let isNativeClient = rawOrigin.isEmpty
+            if !isNativeClient && !isRemoteFeatureEnabled {
+                sendHTTPResponse(
+                    status: "403 Forbidden",
+                    contentType: "text/plain; charset=utf-8",
+                    body: Data("PeanutButter Remote is disabled".utf8),
+                    on: connection
+                )
+                return
+            }
+            if isNativeClient && !isRemoteFeatureEnabled && !isChartsSyncEnabled {
+                sendHTTPResponse(
+                    status: "403 Forbidden",
+                    contentType: "text/plain; charset=utf-8",
+                    body: Data("Remote and Jelly Charts Sync are disabled".utf8),
+                    on: connection
+                )
+                return
+            }
             if !isNativeClient {
                 guard Self.isAllowedWebSocketOrigin(rawOrigin, hostHeader: headers["host"], serverPort: port) else {
                     sendHTTPResponse(
@@ -1115,6 +1155,15 @@ public final class RemoteControlServer: ObservableObject {
         }
 
         if path == "/api/state" {
+            guard isRemoteFeatureEnabled else {
+                sendHTTPResponse(
+                    status: "403 Forbidden",
+                    contentType: "application/json",
+                    body: Data("{\"error\":\"PeanutButter Remote is disabled\"}".utf8),
+                    on: connection
+                )
+                return
+            }
             if requiresAuthCheck {
                 let ip = Self.remoteIPKey(for: connection)
                 if isIPRateLimited(ip) {
@@ -1178,6 +1227,16 @@ public final class RemoteControlServer: ObservableObject {
                     on: connection
                 )
             }
+            return
+        }
+
+        guard isRemoteFeatureEnabled else {
+            sendHTTPResponse(
+                status: "403 Forbidden",
+                contentType: "text/plain; charset=utf-8",
+                body: Data("PeanutButter Remote is disabled on this host.".utf8),
+                on: connection
+            )
             return
         }
 
@@ -1568,6 +1627,11 @@ public final class RemoteControlServer: ObservableObject {
 
         // Read-only guarantee: charts clients cannot trigger transport, mixer, or pad mutations.
         if client.role == .charts {
+            return
+        }
+
+        guard isRemoteFeatureEnabled else {
+            client.close()
             return
         }
 
@@ -2010,6 +2074,15 @@ public final class RemoteControlServer: ObservableObject {
         headers: [String: String],
         on connection: NWConnection
     ) async {
+        guard isChartsSyncEnabled else {
+            sendHTTPResponse(
+                status: "403 Forbidden",
+                contentType: "application/json",
+                body: Data("{\"error\":\"Jelly Charts Sync is disabled\"}".utf8),
+                on: connection
+            )
+            return
+        }
         if isChartsPasscodeRequired {
             let ip = Self.remoteIPKey(for: connection)
             if isIPRateLimited(ip) {
@@ -2224,6 +2297,13 @@ public final class RemoteControlServer: ObservableObject {
     private func handleChartsHello(_ hello: ChartClientHello, from client: WebSocketClient) async {
         client.role = .charts
         client.deviceName = hello.deviceName
+
+        guard isChartsSyncEnabled else {
+            client.isAuthenticated = false
+            client.sendText(encodeChartsEventText(.authFailed(locked: false)) ?? "{\"type\":\"authFailed\",\"locked\":false}")
+            client.close()
+            return
+        }
 
         if !isChartsPasscodeRequired {
             client.isAuthenticated = true

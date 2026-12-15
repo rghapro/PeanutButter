@@ -2991,9 +2991,11 @@ struct MIDICuePopoverPresenter: NSViewRepresentable {
                 self?.onClose?()
             }
             
+            let finalSize = AddMIDICuePopoverView.popoverSize
             let hostingController = NSHostingController(rootView: contentView)
-            let fittingSize = hostingController.sizeThatFits(in: NSSize(width: 320, height: 650))
-            let finalSize = NSSize(width: max(fittingSize.width, 270), height: max(fittingSize.height, 140))
+            hostingController.sizingOptions = []
+            hostingController.view.wantsLayer = true
+            hostingController.view.layer?.backgroundColor = NSColor(red: 0.04, green: 0.04, blue: 0.05, alpha: 1.0).cgColor
             hostingController.preferredContentSize = finalSize
             p.contentSize = finalSize
             p.contentViewController = hostingController
@@ -3432,6 +3434,7 @@ struct TimelineCuesLaneLayerView: View, Equatable {
         let upperRowY = laneTop + 6.5
         let lowerRowY = laneTop + 16.5
         let isAnyCueInteractiveMode = isEditAutomationMode || isEditDirectionalCuesMode || isEditMIDICuesMode || isEditSMPTEMode
+        let secPerBeat = (60.0 / max(20.0, engine.currentSong.bpm)) * (4.0 / Double(max(1, engine.currentSong.timeSignatureDenominator)))
         
         if !isAnyCueInteractiveMode {
             // Horizontally tiled Canvas pass during normal playback/viewing and section editing
@@ -3453,10 +3456,21 @@ struct TimelineCuesLaneLayerView: View, Equatable {
                             let isTrimmedOut = engine.isAutomationPointTrimmedOut(point)
                             if isTrimmedOut && !isEditingArrangement { continue }
                             let rawX = CGFloat(engine.displayTime(forAutomationPoint: point)) * pixelsPerSecond
-                            guard rawX >= tileStartX - margin && rawX <= tileEndX + margin else { continue }
+                            let lineWidth = point.transitionBeats > 0 ? CGFloat(Double(point.transitionBeats) * secPerBeat) * pixelsPerSecond : 0
+                            let rawEndX = rawX + lineWidth
+                            guard rawEndX >= tileStartX - margin && rawX <= tileEndX + margin else { continue }
                             let cueX = rawX - tileStartX
-                            let rect = CGRect(x: cueX - 3.5, y: upperRowY - 3.5, width: 7.0, height: 7.0)
-                            context.fill(Path(ellipseIn: rect), with: .color(autoColor.opacity(isTrimmedOut ? 0.32 : 1.0)))
+                            if lineWidth > 0 {
+                                let lineRect = CGRect(x: cueX, y: upperRowY - 1.25, width: lineWidth, height: 2.5)
+                                context.fill(
+                                    Path(roundedRect: lineRect, cornerRadius: 1.25),
+                                    with: .color(autoColor.opacity(isTrimmedOut ? 0.32 : 0.92))
+                                )
+                            }
+                            if rawX >= tileStartX - margin && rawX <= tileEndX + margin {
+                                let rect = CGRect(x: cueX - 3.5, y: upperRowY - 3.5, width: 7.0, height: 7.0)
+                                context.fill(Path(ellipseIn: rect), with: .color(autoColor.opacity(isTrimmedOut ? 0.32 : 1.0)))
+                            }
                         }
                         
                         for cue in directionalCues {
@@ -3516,6 +3530,14 @@ struct TimelineCuesLaneLayerView: View, Equatable {
                     let baseTime = engine.displayTime(forAutomationPoint: point)
                     let dispTime = (draggingCueId == point.id ? draggingCuePreviewTime : nil) ?? baseTime
                     let cueX = CGFloat(dispTime) * pixelsPerSecond
+                    let lineWidth = point.transitionBeats > 0 ? CGFloat(Double(point.transitionBeats) * secPerBeat) * pixelsPerSecond : 0
+                    if lineWidth > 0 {
+                        Capsule()
+                            .fill(Color(red: 0.25, green: 0.88, blue: 0.45).opacity(isTrimmedOut ? 0.32 : 0.92))
+                            .frame(width: lineWidth, height: 2.5)
+                            .position(x: cueX + lineWidth * 0.5, y: upperRowY)
+                            .allowsHitTesting(false)
+                    }
                     Circle()
                         .fill(Color(red: 0.25, green: 0.88, blue: 0.45))
                         .frame(width: 7, height: 7)

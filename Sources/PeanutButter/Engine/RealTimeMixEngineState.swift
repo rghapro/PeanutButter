@@ -225,6 +225,11 @@ public final class RealTimeMixEngineState: @unchecked Sendable {
     private var activePostClickGainR: Float = 0.0
     private var activePostClickOutChL: Int = 2
     private var activePostClickOutChR: Int = 3
+    private var postSongClickAutoStartArmed: Bool = false
+    private var postSongClickAutoStartRemainingFrames: Int64 = 0
+    private var postSongClickAutoStartTotalFrames: Int64 = 0
+    private var postSongClickAutoStartBarFrames: Int64 = 0
+    private var didAutoStartFromPostSongClick: Bool = false
 
     // Lock-free Pre-Song Manual Announcement State (plays while isPlaying == false before Bar 1)
     private var preSongAnnouncementActive: Bool = false
@@ -553,6 +558,9 @@ public final class RealTimeMixEngineState: @unchecked Sendable {
         var retiredToRelease: [RetiredGeneration] = []
         os_unfair_lock_lock(&lock)
         postSongClickActive = false
+        postSongClickAutoStartArmed = false
+        postSongClickAutoStartRemainingFrames = 0
+        didAutoStartFromPostSongClick = false
         if let old = activePostClickBufferRef, old !== stagedPostClickBufferRef {
             pendingRetirement.append(RetiredGeneration(epoch: renderEpoch, buffers: [old], releaseOldStorage: []))
         }
@@ -574,6 +582,37 @@ public final class RealTimeMixEngineState: @unchecked Sendable {
     public func currentPostSongClickStatus() -> (isActive: Bool, currentFrame: Int64, totalFrames: Int64) {
         os_unfair_lock_lock(&lock)
         let res = (postSongClickActive && activePostClickLengthFrames > 0, activePostClickFrame, activePostClickLengthFrames)
+        os_unfair_lock_unlock(&lock)
+        return res
+    }
+
+    public func armPostSongClickAutoStart(remainingFrames: Int64, totalFrames: Int64, barFrames: Int64) {
+        os_unfair_lock_lock(&lock)
+        let canArm = remainingFrames > 0 && postSongClickActive && activePostClickLengthFrames > 0
+        postSongClickAutoStartArmed = canArm
+        postSongClickAutoStartRemainingFrames = max(0, remainingFrames)
+        postSongClickAutoStartTotalFrames = max(1, totalFrames)
+        postSongClickAutoStartBarFrames = max(1, barFrames)
+        didAutoStartFromPostSongClick = false
+        os_unfair_lock_unlock(&lock)
+    }
+
+    public func cancelPostSongClickAutoStart() {
+        os_unfair_lock_lock(&lock)
+        postSongClickAutoStartArmed = false
+        postSongClickAutoStartRemainingFrames = 0
+        didAutoStartFromPostSongClick = false
+        os_unfair_lock_unlock(&lock)
+    }
+
+    public func postSongClickAutoStartStatus() -> (isArmed: Bool, elapsedFrames: Int64, totalFrames: Int64, barFrames: Int64, didAutoStart: Bool) {
+        os_unfair_lock_lock(&lock)
+        let elapsed = max(0, postSongClickAutoStartTotalFrames - postSongClickAutoStartRemainingFrames)
+        let didStart = didAutoStartFromPostSongClick
+        if didStart {
+            didAutoStartFromPostSongClick = false
+        }
+        let res = (postSongClickAutoStartArmed, elapsed, postSongClickAutoStartTotalFrames, postSongClickAutoStartBarFrames, didStart)
         os_unfair_lock_unlock(&lock)
         return res
     }
@@ -1100,6 +1139,9 @@ public final class RealTimeMixEngineState: @unchecked Sendable {
             self.didReachEndOfSong = false
             self.didTransitionToNextSong = false
             self.postSongClickActive = false
+            self.postSongClickAutoStartArmed = false
+            self.postSongClickAutoStartRemainingFrames = 0
+            self.didAutoStartFromPostSongClick = false
             self.postSongClickGeneration &+= 1
             self.preSongAnnouncementActive = false
             self.didFinishPreSongAnnouncement = false
@@ -1122,6 +1164,9 @@ public final class RealTimeMixEngineState: @unchecked Sendable {
         if resumePlaying {
             self.isPlaying = true
             self.postSongClickActive = false
+            self.postSongClickAutoStartArmed = false
+            self.postSongClickAutoStartRemainingFrames = 0
+            self.didAutoStartFromPostSongClick = false
             self.postSongClickGeneration &+= 1
             self.preSongAnnouncementActive = false
             self.didFinishPreSongAnnouncement = false
@@ -1257,7 +1302,7 @@ public final class RealTimeMixEngineState: @unchecked Sendable {
 
             // Snapshot minimal flags first for zero-allocation, zero-retain idle fast-exit (< 1 us)
             os_unfair_lock_lock(&lock)
-            let playing = isPlaying
+            var playing = isPlaying
             let localIsRedundancy = isRedundancyEnabled
             let localPostClickActive = postSongClickActive && activePostClickLengthFrames > 0
             let localPreAnnounceActive = preSongAnnouncementActive && preSongAnnouncementTotalFrames > 0
@@ -1351,6 +1396,8 @@ public final class RealTimeMixEngineState: @unchecked Sendable {
             let localActivePostClickGainR = activePostClickGainR
             let localActivePostClickOutL = activePostClickOutChL
             let localActivePostClickOutR = activePostClickOutChR
+            let localAutoLinkStartArmed = postSongClickAutoStartArmed
+            let localAutoLinkRemainingFrames = postSongClickAutoStartRemainingFrames
             let localStagedPostClickEnabled = stagedPostClickEnabled && stagedPostClickLengthFrames > 0
             let localStagedPostClickGen = stagedPostClickGeneration
             let localStagedPostClickLeft = stagedPostClickLeftPtr
@@ -1588,9 +1635,87 @@ public final class RealTimeMixEngineState: @unchecked Sendable {
                     }
                 }
 
+                @inline(__always)
+                func mixWrappedPostSongClick(
+                    leftPtr: UnsafePointer<Float>,
+                    rightPtr: UnsafePointer<Float>,
+                    lenFrames: Int64,
+                    startPhaseFrame: Int64,
+                    startOutOffset: Int,
+                    totalFramesToRender: Int,
+                    gainL: Float,
+                    gainR: Float,
+                    outL: Int,
+                    outR: Int
+                ) -> Int64 {
+                    guard lenFrames > 0, totalFramesToRender > 0 else { return startPhaseFrame }
+                    var curPhase = ((startPhaseFrame % lenFrames) + lenFrames) % lenFrames
+                    guard gainL > 0.0001 || gainR > 0.0001 else {
+                        return (curPhase + Int64(totalFramesToRender)) % lenFrames
+                    }
+                    let dummyId = UUID(uuid: (0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0))
+                    var rem = totalFramesToRender
+                    var curOut = startOutOffset
+                    while rem > 0 {
+                        let chunk = min(rem, Int(lenFrames - curPhase))
+                        let entry = RenderTrackEntry(
+                            trackId: dummyId,
+                            peakIndex: -1,
+                            leftPtr: leftPtr,
+                            rightPtr: rightPtr,
+                            frameLength: lenFrames,
+                            gainL: gainL,
+                            gainR: gainR,
+                            isClickOrGuide: true,
+                            isTimelineAligned: true,
+                            outChannelL: outL,
+                            outChannelR: outR
+                        )
+                        mixStereoEntry(
+                            entry,
+                            readFrame: curPhase,
+                            stepFrames: chunk,
+                            outOffset: curOut,
+                            preMasterGL: gainL,
+                            preMasterGR: gainR,
+                            gainL: gainL,
+                            gainR: gainR,
+                            markMusic: false
+                        )
+                        curOut += chunk
+                        curPhase = (curPhase + Int64(chunk)) % lenFrames
+                        rem -= chunk
+                    }
+                    return curPhase
+                }
+
+                var playStartOutOffset = 0
+                var didAutoStartFromPostClickInBlock = false
+                if !playing && localPostClickActive && localActivePostClickLen > 0 && localAutoLinkStartArmed && localAutoLinkRemainingFrames <= Int64(frameCount) {
+                    let splitOffset = max(0, min(frameCount, Int(localAutoLinkRemainingFrames)))
+                    if splitOffset > 0 {
+                        _ = mixWrappedPostSongClick(
+                            leftPtr: localActivePostClickLeft,
+                            rightPtr: localActivePostClickRight,
+                            lenFrames: localActivePostClickLen,
+                            startPhaseFrame: localActivePostClickFrame,
+                            startOutOffset: 0,
+                            totalFramesToRender: splitOffset,
+                            gainL: localActivePostClickGainL,
+                            gainR: localActivePostClickGainR,
+                            outL: localActivePostClickOutL,
+                            outR: localActivePostClickOutR
+                        )
+                    }
+                    playStartOutOffset = splitOffset
+                    playhead = 0
+                    playing = true
+                    didAutoStartFromPostClickInBlock = true
+                }
+
                 if playing && totalFrames > 0 {
-                    var framesRemaining = frameCount
-                    var outOffset = 0
+                    var framesRemaining = frameCount - playStartOutOffset
+                    var outOffset = playStartOutOffset
 
                     while framesRemaining > 0 {
                         // 0. Sample-accurate spontaneous section jump check (0.000ms jitter)
@@ -2002,62 +2127,9 @@ public final class RealTimeMixEngineState: @unchecked Sendable {
                 }
 
                 // 8.2. Post-Song Continuous Click Rendering (when stopped, or seamless mid-buffer handover at hitEndOfSong)
-                @inline(__always)
-                func mixWrappedPostSongClick(
-                    leftPtr: UnsafePointer<Float>,
-                    rightPtr: UnsafePointer<Float>,
-                    lenFrames: Int64,
-                    startPhaseFrame: Int64,
-                    startOutOffset: Int,
-                    totalFramesToRender: Int,
-                    gainL: Float,
-                    gainR: Float,
-                    outL: Int,
-                    outR: Int
-                ) -> Int64 {
-                    guard lenFrames > 0, totalFramesToRender > 0 else { return startPhaseFrame }
-                    var curPhase = ((startPhaseFrame % lenFrames) + lenFrames) % lenFrames
-                    guard gainL > 0.0001 || gainR > 0.0001 else {
-                        return (curPhase + Int64(totalFramesToRender)) % lenFrames
-                    }
-                    let dummyId = UUID(uuid: (0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0))
-                    var rem = totalFramesToRender
-                    var curOut = startOutOffset
-                    while rem > 0 {
-                        let chunk = min(rem, Int(lenFrames - curPhase))
-                        let entry = RenderTrackEntry(
-                            trackId: dummyId,
-                            peakIndex: -1,
-                            leftPtr: leftPtr,
-                            rightPtr: rightPtr,
-                            frameLength: lenFrames,
-                            gainL: gainL,
-                            gainR: gainR,
-                            isClickOrGuide: true,
-                            isTimelineAligned: true,
-                            outChannelL: outL,
-                            outChannelR: outR
-                        )
-                        mixStereoEntry(
-                            entry,
-                            readFrame: curPhase,
-                            stepFrames: chunk,
-                            outOffset: curOut,
-                            preMasterGL: gainL,
-                            preMasterGR: gainR,
-                            gainL: gainL,
-                            gainR: gainR,
-                            markMusic: false
-                        )
-                        curOut += chunk
-                        curPhase = (curPhase + Int64(chunk)) % lenFrames
-                        rem -= chunk
-                    }
-                    return curPhase
-                }
-
                 var updatedPostClickFrame: Int64? = nil
                 var promotedPostClickFrame: Int64? = nil
+                var updatedAutoLinkRemaining: Int64? = nil
                 if !playing && localPostClickActive && localActivePostClickLen > 0 {
                     updatedPostClickFrame = mixWrappedPostSongClick(
                         leftPtr: localActivePostClickLeft,
@@ -2071,6 +2143,9 @@ public final class RealTimeMixEngineState: @unchecked Sendable {
                         outL: localActivePostClickOutL,
                         outR: localActivePostClickOutR
                     )
+                    if localAutoLinkStartArmed {
+                        updatedAutoLinkRemaining = max(0, localAutoLinkRemainingFrames - Int64(frameCount))
+                    }
                 } else if playing && hitEndOfSong && localStagedPostClickEnabled && localStagedPostClickLen > 0 {
                     let remFrames = max(0, frameCount - postSongClickStartOutOffset)
                     promotedPostClickFrame = mixWrappedPostSongClick(
@@ -2304,7 +2379,21 @@ public final class RealTimeMixEngineState: @unchecked Sendable {
                         if pR > accumTrackPeaksR[pIdx] { accumTrackPeaksR[pIdx] = pR }
                     }
                 }
-                if playing && totalFrames > 0 {
+                if didAutoStartFromPostClickInBlock {
+                    if localActivePostClickGen == postSongClickGeneration &&
+                       postSongClickAutoStartArmed &&
+                       !isPlaying &&
+                       seekGeneration == localSeekGen {
+                        isPlaying = true
+                        currentTimelineFrame = playhead
+                        didReachEndOfSong = false
+                        postSongClickActive = false
+                        postSongClickAutoStartArmed = false
+                        postSongClickAutoStartRemainingFrames = 0
+                        didAutoStartFromPostSongClick = true
+                        postSongClickGeneration &+= 1
+                    }
+                } else if playing && totalFrames > 0 {
                     if seekGeneration == localSeekGen {
                         currentTimelineFrame = playhead
                         if self.preRollActive && playhead >= self.preRollTargetDownbeatFrame {
@@ -2390,6 +2479,11 @@ public final class RealTimeMixEngineState: @unchecked Sendable {
                        localActivePostClickGen == postSongClickGeneration,
                        postSongClickActive {
                         activePostClickFrame = nextPostFrame
+                    }
+                    if let nextRem = updatedAutoLinkRemaining,
+                       localActivePostClickGen == postSongClickGeneration,
+                       postSongClickAutoStartArmed {
+                        postSongClickAutoStartRemainingFrames = nextRem
                     }
                     if let nextPreFrame = nextPreAnnounceFrame,
                        localPreAnnounceGen == preSongAnnouncementGeneration,

@@ -195,4 +195,55 @@ struct JellyChartsSyncTests {
         #expect(server.liveChartsEffectiveKey(for: song, arrangementTime: 4.0, engine: engine) == "D")
         #expect(server.liveChartsEffectiveKey(for: song, arrangementTime: 18.0, engine: engine) == "E")
     }
+
+    @Test("Remote and Jelly Charts Sync toggles control server lifecycle independently")
+    @MainActor
+    func independentRemoteAndJellyChartsSyncToggles() async throws {
+        let engine = MultitrackAudioEngine()
+        let prevRemote = UserDefaults.standard.object(forKey: "Playback_RemoteControlEnabled")
+        let prevJelly = UserDefaults.standard.object(forKey: "Playback_JellyChartsSyncEnabled")
+        defer {
+            engine.setRemoteControlEnabled(false)
+            engine.setJellyChartsSyncEnabled(false)
+            if let prevRemote {
+                UserDefaults.standard.set(prevRemote, forKey: "Playback_RemoteControlEnabled")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "Playback_RemoteControlEnabled")
+            }
+            if let prevJelly {
+                UserDefaults.standard.set(prevJelly, forKey: "Playback_JellyChartsSyncEnabled")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "Playback_JellyChartsSyncEnabled")
+            }
+        }
+
+        engine.setRemoteControlEnabled(false)
+        engine.setJellyChartsSyncEnabled(false)
+        #expect(!engine.remoteServer.isRunning)
+        #expect(!engine.remoteServer.isRemoteFeatureEnabled)
+        #expect(!engine.remoteServer.isChartsSyncEnabled)
+
+        engine.setJellyChartsSyncEnabled(true)
+        for _ in 0..<50 where !engine.remoteServer.isRunning {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        #expect(engine.remoteServer.isRunning)
+        #expect(!engine.remoteServer.isRemoteFeatureEnabled)
+        #expect(engine.remoteServer.isChartsSyncEnabled)
+
+        engine.setRemoteControlEnabled(true)
+        #expect(engine.remoteServer.isRunning)
+        #expect(engine.remoteServer.isRemoteFeatureEnabled)
+        #expect(engine.remoteServer.isChartsSyncEnabled)
+
+        engine.setJellyChartsSyncEnabled(false)
+        #expect(engine.remoteServer.isRunning)
+        #expect(engine.remoteServer.isRemoteFeatureEnabled)
+        #expect(!engine.remoteServer.isChartsSyncEnabled)
+
+        engine.setRemoteControlEnabled(false)
+        #expect(!engine.remoteServer.isRunning)
+        #expect(!engine.remoteServer.isRemoteFeatureEnabled)
+        #expect(!engine.remoteServer.isChartsSyncEnabled)
+    }
 }

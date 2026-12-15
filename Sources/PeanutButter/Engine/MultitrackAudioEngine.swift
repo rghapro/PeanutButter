@@ -260,15 +260,38 @@ public final class MultitrackAudioEngine: ObservableObject {
     @Published public var smpteFrameRate: SMPTEFrameRate = .fps30
     @Published public var smpteOutputChannel: String = "Out 2"
 
-    // MARK: - PeanutButter Remote (5.1 Local Network Control)
+    // MARK: - PeanutButter Remote & Jelly Charts Sync (5.1 Local Network Control)
     @Published public var isRemoteControlEnabled: Bool = false
+    @Published public var isJellyChartsSyncEnabled: Bool = false
     public let remoteServer = RemoteControlServer()
 
     public func setRemoteControlEnabled(_ enabled: Bool) {
         isRemoteControlEnabled = enabled
         UserDefaults.standard.set(enabled, forKey: "Playback_RemoteControlEnabled")
-        if enabled {
-            remoteServer.start()
+        syncRemoteServerLifecycle()
+    }
+
+    public func setJellyChartsSyncEnabled(_ enabled: Bool) {
+        isJellyChartsSyncEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: "Playback_JellyChartsSyncEnabled")
+        syncRemoteServerLifecycle()
+    }
+
+    private func syncRemoteServerLifecycle() {
+        remoteServer.isRemoteFeatureEnabled = isRemoteControlEnabled
+        remoteServer.isChartsSyncEnabled = isJellyChartsSyncEnabled
+
+        if !isRemoteControlEnabled {
+            remoteServer.disconnectRemoteClients()
+        }
+        if !isJellyChartsSyncEnabled {
+            remoteServer.disconnectChartsClients()
+        }
+
+        if isRemoteControlEnabled || isJellyChartsSyncEnabled {
+            if !remoteServer.isRunning {
+                remoteServer.start()
+            }
         } else {
             remoteServer.stop()
         }
@@ -888,6 +911,12 @@ public final class MultitrackAudioEngine: ObservableObject {
     var hasTriggeredEarlyTransition: Bool = false
     var hasTriggeredDualTransitionPad: Bool = false
     @Published public var pendingTransitionNextSongIndex: Int? = nil
+    @Published public var pendingAutoLinkCountdownText: String? = nil
+    @Published public var pendingAutoLinkIsLastBar: Bool = false
+    var autoLinkDelayTimer: Timer?
+    var pendingAutoLinkTargetSongIndex: Int? = nil
+    var pendingAutoLinkSwitchPadKeyOnStart: Bool = false
+    var isArmingAutoLinkDelay: Bool = false
     var pendingTransitionStartOffset: TimeInterval = 0.0
     var scheduledStartOffset: TimeInterval = 0.0
     public internal(set) var playbackOffsetSeconds: TimeInterval = 0.0
@@ -1182,9 +1211,16 @@ public final class MultitrackAudioEngine: ObservableObject {
             }
         KeyboardMappingManager.shared.engine = self
         remoteServer.attach(to: self)
-        if UserDefaults.standard.bool(forKey: "Playback_RemoteControlEnabled") {
-            self.setRemoteControlEnabled(true)
+        let savedRemote = UserDefaults.standard.bool(forKey: "Playback_RemoteControlEnabled")
+        let savedJelly: Bool
+        if UserDefaults.standard.object(forKey: "Playback_JellyChartsSyncEnabled") != nil {
+            savedJelly = UserDefaults.standard.bool(forKey: "Playback_JellyChartsSyncEnabled")
+        } else {
+            savedJelly = savedRemote
         }
+        self.isRemoteControlEnabled = savedRemote
+        self.isJellyChartsSyncEnabled = savedJelly
+        self.syncRemoteServerLifecycle()
         
         loadStageSignalPreset(for: deviceManager.selectedDevice, allowLegacyGlobalFallback: true)
         
@@ -1231,6 +1267,7 @@ public final class MultitrackAudioEngine: ObservableObject {
         masterVolumeCommitWorkItem?.cancel()
         clickLiveDragRegenWorkItem?.cancel()
         crossfadeTimer?.invalidate()
+        autoLinkDelayTimer?.invalidate()
         padPlayer.detach()
         audioEngine.stop()
     }

@@ -1,5 +1,5 @@
 {
-  "originHash" : "75cd197068a8897847d1043f2060d5137c37f1efc342623ca79d37267f0b3a32",
+  "originHash" : "ef26e3f648c1fbf730b4ae84d82608326559010cc94aeeee381e7a6d2cf575b9",
   "pins" : [
     {
       "identity" : "jellychartkit",
@@ -7,7 +7,7 @@
       "location" : "https://github.com/rghapro/JellyChartKit.git",
       "state" : {
         "branch" : "main",
-        "revision" : "13e56ce59803cf31017824f8a97595135ee55e30"
+        "revision" : "fffa87d8f2b7a6209d8f2c3479a12be9122a3037"
       }
     }
   ],

@@ -52,7 +52,7 @@ public struct MasterMixerControlView: View {
                         .cornerRadius(4)
                     }
                     .buttonStyle(.plain)
-                    .help("Clear all soloed tracks and busses")
+                    .help("Clear all soloed tracks and buses")
                 }
 
                 // Tracks / Mixer Mode Button
@@ -83,9 +83,9 @@ public struct MasterMixerControlView: View {
                         .background(Color(white: 0.15))
                         .cornerRadius(4)
                 }
-                .help("Busses Mode (Click to toggle bus faders, right click/menu for routing)")
+                .help("Buses Mode (Click to toggle bus faders, right click/menu for routing)")
                 .contextMenu {
-                    Button("Configure Busses & Physical Outputs...") {
+                    Button("Configure Buses & Physical Outputs...") {
                         onOpenBussesSheet()
                     }
                 }

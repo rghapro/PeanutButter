@@ -159,7 +159,7 @@ struct ContinueClickAndRemoteTests {
         #expect(loadedSession.setlist.songs[0].continueClick)
         #expect(!loadedSession.setlist.songs[1].continueClick)
 
-        // 3. Switching to autoLink, overlap, or crossfade resets continueClick to false
+        // 3. Switching to overlap or crossfade resets continueClick to false, while autoLink preserves it
         let engine = MultitrackAudioEngine()
         engine.cancelAllSessionBackgroundTasks()
         defer { engine.clearAllTracks() }
@@ -167,7 +167,13 @@ struct ContinueClickAndRemoteTests {
         engine.currentSongIndex = 0
         engine.loadSong(baseSong)
 
-        for incompatible in [SongTransitionType.autoLink, .overlap, .crossfade] {
+        engine.updateSongTransition(at: 0, type: .cueNextSong)
+        engine.updateSongContinueClick(at: 0, continueClick: true)
+        engine.updateSongTransition(at: 0, type: .autoLink)
+        #expect(engine.currentSetlist.songs[0].continueClick)
+        #expect(engine.currentSong.continueClick)
+
+        for incompatible in [SongTransitionType.overlap, .crossfade] {
             engine.updateSongTransition(at: 0, type: .cueNextSong)
             engine.updateSongContinueClick(at: 0, continueClick: true)
             #expect(engine.currentSetlist.songs[0].continueClick)
@@ -459,5 +465,235 @@ struct ContinueClickAndRemoteTests {
         #expect(noteOns[0].note == 17 && noteOns[0].velocity == 2)
         #expect(noteOns[1].note == 18 && noteOns[1].velocity == 5)
         #expect(noteOns[2].note == 19 && noteOns[2].velocity == 1)
+    }
+
+    @Test
+    @MainActor
+    func delayedAutoLinkModelRoundTripAndEngineSetters() throws {
+        var song1 = Song(
+            title: "Song 1",
+            artist: "Band",
+            bpm: 128,
+            musicalKey: "D",
+            sections: [],
+            transitionType: .autoLink,
+            continuePad: true,
+            continueClick: true,
+            autoLinkDelaySeconds: 3.5,
+            autoLinkDelayMeasures: 4,
+            continuePadKeySource: .currentSong,
+            autoLinkClickTempoSource: .nextSong
+        )
+        #expect(song1.isDelayedAutoLink(isLastSongInSetlist: false))
+        #expect(!song1.isDelayedAutoLink(isLastSongInSetlist: true))
+        #expect(song1.isContinueClickEffective(isLastSongInSetlist: false))
+
+        let data = try JSONEncoder().encode(song1)
+        let decoded = try JSONDecoder().decode(Song.self, from: data)
+        #expect(decoded.autoLinkDelaySeconds == 3.5)
+        #expect(decoded.autoLinkDelayMeasures == 4)
+        #expect(decoded.continuePadKeySource == .currentSong)
+        #expect(decoded.autoLinkClickTempoSource == .nextSong)
+
+        let engine = MultitrackAudioEngine()
+        let song2 = Song(title: "Song 2", artist: "Band", bpm: 76, musicalKey: "G", sections: [])
+        engine.currentSetlist = Setlist(name: "Test", songs: [song1, song2])
+
+        engine.updateSongContinueClick(at: 0, continueClick: false)
+        engine.updateSongAutoLinkDelaySeconds(at: 0, seconds: 2.5)
+        #expect(engine.currentSetlist.songs[0].isDelayedAutoLink(isLastSongInSetlist: false))
+        #expect(engine.currentSetlist.songs[0].continuePad)
+
+        // Setting delay to 0s with Continue Click OFF makes it an immediate AutoLink and clears Continue Pad
+        engine.updateSongAutoLinkDelaySeconds(at: 0, seconds: 0.0)
+        #expect(!engine.currentSetlist.songs[0].isDelayedAutoLink(isLastSongInSetlist: false))
+        #expect(!engine.currentSetlist.songs[0].continuePad)
+
+        // Countdown cancellation clears state cleanly
+        engine.pendingAutoLinkCountdownText = "2.5s"
+        engine.cancelPendingAutoLinkDelay()
+        #expect(engine.pendingAutoLinkCountdownText == nil)
+
+        song1.transitionType = .overlap
+        #expect(!song1.isContinueClickEffective(isLastSongInSetlist: false))
+    }
+
+    @Test
+    @MainActor
+    func delayedAutoLinkSkipsRealtimeSeamlessStagingAndPreSongAnnouncement() throws {
+        let engine = MultitrackAudioEngine()
+        engine.cancelAllSessionBackgroundTasks()
+        defer { engine.clearAllTracks() }
+
+        let format = engine.getCanonicalProcessingFormat()
+        let frameCount = AVAudioFrameCount(max(1, Int(format.sampleRate * 2.0)))
+        let buf = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount))
+        buf.frameLength = frameCount
+
+        let s1Track = StemTrack(name: "Keys", role: .stem)
+        let s2Track = StemTrack(name: "Keys", role: .stem)
+
+        let song1 = Song(
+            title: "Song 1",
+            artist: "Band",
+            bpm: 120,
+            musicalKey: "D",
+            sections: [SongSection(name: "Outro", startTime: 0.0, duration: 2.0)],
+            transitionType: .autoLink,
+            continuePad: false,
+            continueClick: false,
+            autoLinkDelaySeconds: 0.0,
+            autoLinkDelayMeasures: 2,
+            cueNextSongSection: true
+        )
+        let song2 = Song(
+            title: "Song 2",
+            artist: "Band",
+            bpm: 76,
+            musicalKey: "G",
+            sections: [SongSection(name: "Intro", startTime: 0.0, duration: 2.0)],
+            announceSongEnabled: true
+        )
+
+        engine.songBuffersCache[song1.id] = [(s1Track, buf)]
+        engine.songBuffersCache[song2.id] = [(s2Track, buf)]
+        engine.currentSetlist = Setlist(name: "Staging Test", songs: [song1, song2])
+        engine.selectSongInSetlist(at: 0)
+        engine.syncMixState()
+
+        // 1. Immediate AutoLink (0s, Continue Click OFF) stages Song 2 for seamless real-time promotion
+        #expect(!engine.currentSong.isDelayedAutoLink(isLastSongInSetlist: false))
+        #expect(engine.currentSong.isCueNextSongSectionEffective(isLastSongInSetlist: false))
+        #expect(engine.mixState.hasStagedSeamlessTransition)
+        #expect(MultitrackAudioEngine.transitionAnnouncementTiming(
+            from: engine.currentSong,
+            currentDuration: 2.0,
+            to: song2,
+            announcementDuration: 0.5,
+            nextSongCueFirstBeatTime: nil
+        ) != nil)
+
+        // 2. Delayed AutoLink (3s delay) must NOT stage Song 2 for immediate real-time promotion
+        engine.updateSongAutoLinkDelaySeconds(at: 0, seconds: 3.0)
+        #expect(engine.currentSong.isDelayedAutoLink(isLastSongInSetlist: false))
+        #expect(!engine.currentSong.isCueNextSongSectionEffective(isLastSongInSetlist: false))
+        #expect(!engine.mixState.hasStagedSeamlessTransition)
+        #expect(MultitrackAudioEngine.transitionAnnouncementTiming(
+            from: engine.currentSong,
+            currentDuration: 2.0,
+            to: song2,
+            announcementDuration: 0.5,
+            nextSongCueFirstBeatTime: nil
+        ) == nil)
+
+        // 3. Delayed AutoLink via Continue Click ON (measures delay) also must NOT stage Song 2
+        engine.updateSongAutoLinkDelaySeconds(at: 0, seconds: 0.0)
+        engine.updateSongContinueClick(at: 0, continueClick: true)
+        #expect(engine.currentSong.isDelayedAutoLink(isLastSongInSetlist: false))
+        #expect(!engine.mixState.hasStagedSeamlessTransition)
+    }
+
+    @Test
+    func postSongClickAutoStartTransitionsSampleAccuratelyOnDownbeat() throws {
+        let mixState = RealTimeMixEngineState()
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000.0, channels: 2))
+
+        // Song 2 buffer: 2000 frames of constant 0.5 on ch 0/1
+        let song2Frames = 2000
+        let song2Buf = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(song2Frames)))
+        song2Buf.frameLength = AVAudioFrameCount(song2Frames)
+        let s2Ch = try #require(song2Buf.floatChannelData)
+        for i in 0..<song2Frames {
+            s2Ch[0][i] = 0.5
+            s2Ch[1][i] = 0.5
+        }
+
+        // 1-bar post-song click buffer: 1000 frames with downbeat impulse (0.9) only at frame 0
+        let barFrames = 1000
+        let clickBuf = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(barFrames)))
+        clickBuf.frameLength = AVAudioFrameCount(barFrames)
+        let clkCh = try #require(clickBuf.floatChannelData)
+        for i in 0..<barFrames {
+            let v: Float = (i == 0) ? 0.9 : 0.0
+            clkCh[0][i] = v
+            clkCh[1][i] = v
+        }
+
+        let trackId = UUID()
+        let slice = RenderTimelineSlice(timelineStartFrame: 0, timelineEndFrame: Int64(song2Frames), sourceStartFrame: 0)
+        mixState.configure(
+            sampleRate: 48_000.0,
+            totalDuration: Double(song2Frames) / 48_000.0,
+            slices: [slice],
+            tracks: [
+                RenderTrackEntry(
+                    trackId: trackId,
+                    leftPtr: UnsafePointer(s2Ch[0]),
+                    rightPtr: UnsafePointer(s2Ch[1]),
+                    frameLength: Int64(song2Frames),
+                    gainL: 1.0,
+                    gainR: 1.0,
+                    isClickOrGuide: false,
+                    isTimelineAligned: false,
+                    outChannelL: 0,
+                    outChannelR: 1
+                )
+            ],
+            retainedBuffers: [song2Buf],
+            loopActive: false,
+            loopIsSingle: false,
+            loopStart: 0.0,
+            loopEnd: 0.0,
+            masterGain: 1.0,
+            singleLoopRemaining: 0
+        )
+        mixState.setPlaying(false)
+        mixState.setPlayhead(seconds: 0.0)
+        mixState.activateOrUpdatePostSongClick(
+            buffer: clickBuf,
+            initialPhaseFrame: 0,
+            preserveNormalizedPhase: false,
+            trackId: nil,
+            gainL: 1.0,
+            gainR: 1.0,
+            outL: 0,
+            outR: 1
+        )
+        mixState.armPostSongClickAutoStart(
+            remainingFrames: Int64(barFrames),
+            totalFrames: Int64(barFrames),
+            barFrames: Int64(barFrames)
+        )
+
+        let blockSize = 512
+        let outBuf = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(blockSize)))
+        outBuf.frameLength = AVAudioFrameCount(blockSize)
+        var isSilence: ObjCBool = false
+
+        // Block 1 (512 frames): only post-song click plays; Song 2 has not started yet
+        let st1 = mixState.render(isSilence: &isSilence, frameCount: blockSize, audioBufferList: outBuf.mutableAudioBufferList)
+        #expect(st1 == noErr)
+        let outCh1 = try #require(outBuf.floatChannelData)
+        #expect(abs(outCh1[0][0] - 0.9) < 0.001)
+        #expect(abs(outCh1[0][100]) < 0.001)
+        let status1 = mixState.postSongClickAutoStartStatus()
+        #expect(status1.isArmed)
+        #expect(!status1.didAutoStart)
+        #expect(status1.elapsedFrames == 512)
+
+        // Block 2 (512 frames): crosses frame 1000 at splitOffset = 488 -> exact sample handoff to Song 2!
+        let st2 = mixState.render(isSilence: &isSilence, frameCount: blockSize, audioBufferList: outBuf.mutableAudioBufferList)
+        #expect(st2 == noErr)
+        let outCh2 = try #require(outBuf.floatChannelData)
+        // Before splitOffset (0..<488): silent tail of post-song click (no extra downbeat click)
+        #expect(abs(outCh2[0][487]) < 0.001)
+        // At and after splitOffset (488..<512): Song 2's 0.5 audio starts on exact sample 488
+        #expect(abs(outCh2[0][488] - 0.5) < 0.001)
+        #expect(abs(outCh2[0][511] - 0.5) < 0.001)
+
+        let status2 = mixState.postSongClickAutoStartStatus()
+        #expect(!status2.isArmed)
+        #expect(status2.didAutoStart)
+        #expect(!mixState.currentPostSongClickStatus().isActive)
     }
 }

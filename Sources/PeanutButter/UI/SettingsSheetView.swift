@@ -6,8 +6,9 @@ public struct SettingsSheetView: View {
     public enum SettingsTab: String, CaseIterable, Identifiable {
         case playback = "Playback"
         case clickAndGuide = "Click & Guide"
-        case audioAndSync = "Audio & Sync"
-        case remoteAndJelly = "Remote & Jelly"
+        case busesRoutingAndMIDI = "Buses, Routing & MIDI"
+        case redundancyAndSMPTE = "Redundancy & SMPTE"
+        case remoteAndJelly = "Remote & Sync"
         case cloudAndUpdates = "Cloud & Updates"
 
         public var id: String { rawValue }
@@ -16,7 +17,8 @@ public struct SettingsSheetView: View {
             switch self {
             case .playback: return "play.circle"
             case .clickAndGuide: return "metronome.fill"
-            case .audioAndSync: return "slider.vertical.3"
+            case .busesRoutingAndMIDI: return "slider.vertical.3"
+            case .redundancyAndSMPTE: return "waveform.path.ecg"
             case .remoteAndJelly: return "antenna.radiowaves.left.and.right"
             case .cloudAndUpdates: return "icloud"
             }
@@ -31,26 +33,29 @@ public struct SettingsSheetView: View {
     @ObservedObject private var updateManager = AppUpdateManager.shared
 
     @Binding var isPresented: Bool
-    let onOpenBusses: () -> Void
+    @Binding var selectedTab: SettingsTab
     let onStatus: (String) -> Void
 
-    @State private var selectedTab: SettingsTab = .playback
     @State private var isCustomPreRoll: Bool = false
     @State private var customPreRollText: String = ""
     @State private var installedVoices: [InstalledVoiceInfo] = GuideAudioGenerator.shared.cachedInstalledVoiceList().filter { !$0.isNovelty }
     @FocusState private var isRemotePasswordFocused: Bool
     @FocusState private var isChartsPasscodeFocused: Bool
+    @State private var showRemoteSavedCheck: Bool = false
+    @State private var showSyncSavedCheck: Bool = false
+    @State private var showRemoteCopiedCheck: Bool = false
+    @State private var showSyncCopiedCheck: Bool = false
 
     public init(
         engine: MultitrackAudioEngine,
         isPresented: Binding<Bool>,
-        onOpenBusses: @escaping () -> Void,
+        selectedTab: Binding<SettingsTab>,
         onStatus: @escaping (String) -> Void
     ) {
         self.engine = engine
         self._remoteServer = ObservedObject(wrappedValue: engine.remoteServer)
         self._isPresented = isPresented
-        self.onOpenBusses = onOpenBusses
+        self._selectedTab = selectedTab
         self.onStatus = onStatus
     }
 
@@ -91,7 +96,8 @@ public struct SettingsSheetView: View {
                                     .font(.system(size: 12.5))
                                     .frame(width: 18)
                                 Text(tab.rawValue)
-                                    .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .lineLimit(1)
                                 Spacer()
                             }
                             .foregroundColor(isSelected ? .black : Color(white: 0.85))
@@ -106,33 +112,44 @@ public struct SettingsSheetView: View {
                     Spacer()
                 }
                 .padding(10)
-                .frame(width: 175)
+                .frame(minWidth: 220, idealWidth: 220, maxWidth: 220)
+                .layoutPriority(1)
                 .background(Color(red: 0.09, green: 0.10, blue: 0.12))
 
                 Divider().background(Color(white: 0.18))
 
-                ScrollView(.vertical, showsIndicators: true) {
-                    VStack(alignment: .leading, spacing: 14) {
-                        switch selectedTab {
-                        case .playback:
-                            playbackTab
-                        case .clickAndGuide:
-                            clickAndGuideTab
-                        case .audioAndSync:
-                            audioAndSyncTab
-                        case .remoteAndJelly:
-                            remoteAndJellyTab
-                        case .cloudAndUpdates:
-                            cloudAndUpdatesTab
+                if selectedTab == .busesRoutingAndMIDI {
+                    BussesDrawerView(engine: engine, embeddedInSettings: true)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color(red: 0.12, green: 0.13, blue: 0.15))
+                } else {
+                    ScrollView(.vertical, showsIndicators: true) {
+                        VStack(alignment: .leading, spacing: 14) {
+                            switch selectedTab {
+                            case .playback:
+                                playbackTab
+                            case .clickAndGuide:
+                                clickAndGuideTab
+                            case .busesRoutingAndMIDI:
+                                EmptyView()
+                            case .redundancyAndSMPTE:
+                                redundancyAndSMPTETab
+                            case .remoteAndJelly:
+                                remoteAndJellyTab
+                            case .cloudAndUpdates:
+                                cloudAndUpdatesTab
+                            }
                         }
+                        .padding(18)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .padding(18)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(red: 0.12, green: 0.13, blue: 0.15))
                 }
-                .background(Color(red: 0.12, green: 0.13, blue: 0.15))
             }
         }
-        .frame(width: 660, height: 500)
+        .frame(minWidth: 960, idealWidth: 960, maxWidth: 960, minHeight: 660, idealHeight: 660, maxHeight: 660)
+        .fixedSize()
         .background(Color(red: 0.12, green: 0.13, blue: 0.15))
         .onAppear {
             isCustomPreRoll = ![1, 2, 4, 8].contains(engine.sectionPreRollLengthBars)
@@ -176,7 +193,6 @@ public struct SettingsSheetView: View {
                         set: { val in
                             engine.isSongSectionPreRollEnabled = val
                             engine.updatePreRollSettings()
-                            onStatus(val ? "Song Section Pre-Roll: Enabled" : "Song Section Pre-Roll: Disabled")
                         }
                     ))
                     .labelsHidden()
@@ -200,7 +216,6 @@ public struct SettingsSheetView: View {
                                 engine.sectionPreRollLengthBars = val
                                 engine.updatePreRollSettings()
                                 customPreRollText = "\(val)"
-                                onStatus("Pre-Roll Length: \(val) \(val == 1 ? "Measure" : "Measures")")
                             }
                         }
                     )) {
@@ -264,7 +279,6 @@ public struct SettingsSheetView: View {
                         get: { engine.isGlobalStartPadWithSongEnabled },
                         set: { val in
                             engine.setGlobalStartPadWithSong(val)
-                            onStatus(val ? "Start Pad With Song: Enabled" : "Start Pad With Song: Disabled")
                         }
                     ))
                     .labelsHidden()
@@ -283,7 +297,6 @@ public struct SettingsSheetView: View {
                         set: { val in
                             padLibrary.activePackId = val
                             UserDefaults.standard.set(val, forKey: "Playback_DefaultAmbientPadId")
-                            onStatus("Default Pad: \(padLibrary.activePack.name)")
                         }
                     )) {
                         ForEach(padLibrary.availablePacks) { pack in
@@ -315,7 +328,6 @@ public struct SettingsSheetView: View {
                         get: { engine.isFadersDefault100Enabled },
                         set: { val in
                             engine.setFadersDefault100(val)
-                            onStatus(val ? "Mixer Channel Faders: 100%" : "Mixer Channel Faders: Unity (0 dB)")
                         }
                     ))
                     .labelsHidden()
@@ -341,7 +353,6 @@ public struct SettingsSheetView: View {
                         get: { engine.defaultClickSourcePreference },
                         set: { src in
                             engine.setDefaultClickSourcePreference(src)
-                            onStatus("Default Click Source: \(src.rawValue)")
                         }
                     )) {
                         Text("Uploaded").tag(ClickSource.uploaded)
@@ -361,7 +372,6 @@ public struct SettingsSheetView: View {
                         get: { customSamples.defaultClickSound },
                         set: { sound in
                             engine.setDefaultClickSound(sound, syncDefaultSongs: true)
-                            onStatus("Default Click: \(sound.displayName)")
                         }
                     )) {
                         if AudioSampleBank.shared.hasSampledClicks || (customSamples.defaultClickSound.isSampled && !customSamples.defaultClickSound.isCustom) {
@@ -413,7 +423,6 @@ public struct SettingsSheetView: View {
                         get: { engine.defaultGuideSourcePreference },
                         set: { src in
                             engine.setDefaultGuideSourcePreference(src)
-                            onStatus("Default Guide Source: \(src.rawValue)")
                         }
                     )) {
                         Text("Uploaded").tag(GuideSource.uploaded)
@@ -434,7 +443,6 @@ public struct SettingsSheetView: View {
                         set: { tag in
                             let chosen = GuideVoice(rawValue: tag)
                             engine.setDefaultGuideVoice(chosen, syncDefaultSongs: true)
-                            onStatus("Default Guide: \(engine.guideAudioGenerator.displayName(for: chosen))")
                         }
                     )) {
                         if !customSamples.includedGuidePacks.isEmpty {
@@ -478,7 +486,6 @@ public struct SettingsSheetView: View {
                         get: { engine.isGlobalIncludeGuideSectionNumbersEnabled },
                         set: { val in
                             engine.setGlobalIncludeGuideSectionNumbers(val)
-                            onStatus(val ? "Guide: Section numbers included (e.g. \"Verse 2\")" : "Guide: Section numbers omitted (e.g. \"Verse\")")
                         }
                     ))
                     .labelsHidden()
@@ -519,11 +526,9 @@ public struct SettingsSheetView: View {
                                 if enabled {
                                     let chosen = resolvedPreferredCloneVoice()
                                     engine.setDefaultGuideFallbackVoice(chosen, syncDefaultSongs: true)
-                                    onStatus("AI Voice Clone enabled for default songs (\(engine.defaultFallbackSyncedSongCount) of \(totalSongs))")
                                 } else {
                                     let sys = customSamples.defaultSystemFallbackVoice
                                     engine.setDefaultGuideFallbackVoice(sys, syncDefaultSongs: true)
-                                    onStatus("Default Fallback: \(engine.guideAudioGenerator.displayName(for: sys))")
                                 }
                             }
                         ))
@@ -542,7 +547,6 @@ public struct SettingsSheetView: View {
                                 set: { tag in
                                     let chosen = GuideVoice(rawValue: tag)
                                     engine.setDefaultGuideFallbackVoice(chosen, syncDefaultSongs: true)
-                                    onStatus("Default Clone Source: \(engine.guideAudioGenerator.displayName(for: chosen))")
                                 }
                             )) {
                                 Text("Match Guide Voice").tag(GuideVoice.cloneActive.rawValue)
@@ -572,7 +576,6 @@ public struct SettingsSheetView: View {
                             set: { tag in
                                 let chosen = GuideVoice(rawValue: tag)
                                 engine.setDefaultSystemFallbackVoice(chosen)
-                                onStatus("\(isDefaultClone ? "System Backup" : "Default Fallback"): \(engine.guideAudioGenerator.displayName(for: chosen))")
                             }
                         )) {
                             if !installedVoices.isEmpty {
@@ -626,7 +629,6 @@ public struct SettingsSheetView: View {
                             set: { tag in
                                 let chosen = GuideVoice(rawValue: tag)
                                 engine.setDefaultSystemFallbackVoice(chosen)
-                                onStatus("Default Fallback: \(engine.guideAudioGenerator.displayName(for: chosen))")
                             }
                         )) {
                             if !installedVoices.isEmpty {
@@ -646,41 +648,18 @@ public struct SettingsSheetView: View {
         }
     }
 
-    // MARK: - 3. Audio & Sync
+    // MARK: - 4. Redundancy & SMPTE
 
-    private var audioAndSyncTab: some View {
+    private var redundancyAndSMPTETab: some View {
         let canUseRedundancy = engine.canEnableRedundancy
         let redundancyChannels = engine.availableMonoChannelsForRedundancy()
         let canUseSMPTE = engine.canEnableSMPTE
         let smpteChannels = engine.availableMonoChannelsForSMPTE()
 
         return VStack(alignment: .leading, spacing: 12) {
-            sectionTitle("Audio Quality, Redundancy & SMPTE")
+            sectionTitle("Redundancy, SMPTE & Audio Quality")
 
             settingsCard {
-                HStack {
-                    Image(systemName: "slider.vertical.3")
-                        .font(.system(size: 12))
-                        .foregroundColor(.cyan)
-                        .frame(width: 20)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Buses, Routing, & MIDI")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundColor(.white)
-                        Text("Configure hardware outputs, audio interface, and MIDI mappings")
-                            .font(.system(size: 11))
-                            .foregroundColor(Color(white: 0.58))
-                    }
-                    Spacer()
-                    Button("Open...") {
-                        isPresented = false
-                        onOpenBusses()
-                    }
-                    .controlSize(.small)
-                }
-
-                Divider().background(Color(white: 0.20))
-
                 HStack {
                     Image(systemName: "memorychip")
                         .font(.system(size: 12))
@@ -699,7 +678,6 @@ public struct SettingsSheetView: View {
                         get: { engine.audioBufferMemoryMode },
                         set: { val in
                             engine.setAudioBufferMemoryMode(val)
-                            onStatus("Stems Quality: \(val.displayName)")
                         }
                     )) {
                         ForEach(AudioBufferMemoryMode.menuOrder, id: \.self) { mode in
@@ -728,8 +706,6 @@ public struct SettingsSheetView: View {
                             let ok = engine.setRedundancyEnabled(val)
                             if val && !ok {
                                 onStatus("All interface outputs are already assigned")
-                            } else {
-                                onStatus(val ? "Redundancy 1kHz Tone: Enabled (\(engine.redundancyOutputChannel))" : "Redundancy Tone: Disabled")
                             }
                         }
                     ))
@@ -755,7 +731,6 @@ public struct SettingsSheetView: View {
                         set: { val in
                             engine.redundancyOutputChannel = val
                             engine.updateRedundancyState()
-                            onStatus("Redundancy Output: \(val)")
                         }
                     )) {
                         ForEach(channels, id: \.self) { ch in
@@ -786,8 +761,6 @@ public struct SettingsSheetView: View {
                             let ok = engine.setSMPTEEnabled(val)
                             if val && !ok {
                                 onStatus("All interface outputs are already assigned")
-                            } else {
-                                onStatus(val ? "SMPTE Output: Enabled (\(engine.smpteOutputChannel))" : "SMPTE Output: Disabled")
                             }
                         }
                     ))
@@ -812,7 +785,6 @@ public struct SettingsSheetView: View {
                         set: { val in
                             engine.smpteFrameRate = val
                             engine.updateSMPTEState()
-                            onStatus("SMPTE Frame Rate: \(val.rawValue)")
                         }
                     )) {
                         ForEach(SMPTEFrameRate.allCases) { rate in
@@ -837,7 +809,6 @@ public struct SettingsSheetView: View {
                         set: { val in
                             engine.smpteOutputChannel = val
                             engine.updateSMPTEState()
-                            onStatus("SMPTE Output: \(val)")
                         }
                     )) {
                         ForEach(channels, id: \.self) { ch in
@@ -854,11 +825,11 @@ public struct SettingsSheetView: View {
         }
     }
 
-    // MARK: - 4. Remote & Jelly
+    // MARK: - 4. Remote & Sync
 
     private var remoteAndJellyTab: some View {
         VStack(alignment: .leading, spacing: 12) {
-            sectionTitle("PeanutButter Remote & Jelly Charts")
+            sectionTitle("Remote & Jelly Charts Sync")
 
             settingsCard {
                 HStack {
@@ -874,7 +845,6 @@ public struct SettingsSheetView: View {
                         get: { engine.isRemoteControlEnabled },
                         set: { val in
                             engine.setRemoteControlEnabled(val)
-                            onStatus(val ? "Remote Server Enabled" : "Remote Server Stopped")
                         }
                     ))
                     .labelsHidden()
@@ -897,75 +867,63 @@ public struct SettingsSheetView: View {
                                 .truncationMode(.middle)
                             Spacer()
                             if !remoteServer.localURLString.isEmpty {
-                                Button("Copy") {
+                                Button(action: {
                                     NSPasteboard.general.clearContents()
                                     NSPasteboard.general.setString(remoteServer.localURLString, forType: .string)
-                                    onStatus("Copied Remote URL")
+                                    flashRemoteCopiedCheck()
+                                }) {
+                                    Group {
+                                        if showRemoteCopiedCheck {
+                                            Image(systemName: "checkmark")
+                                                .font(.system(size: 11, weight: .bold))
+                                                .foregroundColor(Color(red: 0.25, green: 0.90, blue: 0.45))
+                                        } else {
+                                            Text("Copy")
+                                        }
+                                    }
+                                    .frame(width: 40)
                                 }
                                 .controlSize(.small)
                             }
                         }
-                        Text("\(remoteServer.connectedClientCount) Remote • \(remoteServer.connectedChartsClientCount) Jelly Charts • Bonjour _peanutbutter._tcp")
+                        Text("\(remoteServer.connectedClientCount) \(remoteServer.connectedClientCount == 1 ? "Device" : "Devices") Connected")
                             .font(.system(size: 11))
                             .foregroundColor(Color(white: 0.60))
                     }
 
                     Divider().background(Color(white: 0.20))
 
-                    Toggle("Require Charts Passcode (Jelly)", isOn: $remoteServer.isChartsPasscodeRequired)
-                        .toggleStyle(.checkbox)
-                        .font(.system(size: 12))
-                        .foregroundColor(Color(white: 0.88))
-
-                    if remoteServer.isChartsPasscodeRequired {
-                        HStack(spacing: 8) {
-                            SecureField(
-                                remoteServer.hasConfiguredChartsPasscode && remoteServer.chartsPasscode.isEmpty
-                                    ? "Passcode saved (type new to change)..."
-                                    : "Band / Charts Passcode...",
-                                text: $remoteServer.chartsPasscode
-                            )
-                            .textFieldStyle(.roundedBorder)
+                    HStack(spacing: 8) {
+                        Toggle("Require Remote Password", isOn: $remoteServer.isPasswordRequired)
+                            .toggleStyle(.checkbox)
                             .font(.system(size: 12))
-                            .focused($isChartsPasscodeFocused)
-                            .onSubmit {
-                                remoteServer.commitPendingChartsPasscode()
-                            }
-                            .onChange(of: isChartsPasscodeFocused) { focused in
-                                if !focused {
-                                    remoteServer.commitPendingChartsPasscode()
-                                }
-                            }
+                            .foregroundColor(Color(white: 0.88))
 
-                            if remoteServer.hasConfiguredChartsPasscode {
-                                Button("Clear") {
-                                    isChartsPasscodeFocused = false
-                                    remoteServer.clearChartsPasscode()
-                                    onStatus("Cleared Charts Passcode")
-                                }
-                                .controlSize(.small)
-                            }
-                        }
-                    }
+                        Spacer()
 
-                    Toggle("Require Remote Password", isOn: $remoteServer.isPasswordRequired)
-                        .toggleStyle(.checkbox)
-                        .font(.system(size: 12))
-                        .foregroundColor(Color(white: 0.88))
-
-                    if remoteServer.isPasswordRequired {
-                        HStack(spacing: 8) {
+                        if remoteServer.isPasswordRequired {
                             SecureField(
                                 remoteServer.hasConfiguredPassword && remoteServer.remotePassword.isEmpty
-                                    ? "Password saved (type new to change)..."
+                                    ? "••••••••"
                                     : "Remote Password...",
                                 text: $remoteServer.remotePassword
                             )
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 12))
+                            .frame(width: 220)
+                            .overlay(alignment: .trailing) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 12.5))
+                                    .foregroundColor(Color(red: 0.25, green: 0.90, blue: 0.45))
+                                    .padding(.trailing, 6)
+                                    .opacity(showRemoteSavedCheck ? 1 : 0)
+                                    .allowsHitTesting(false)
+                            }
                             .focused($isRemotePasswordFocused)
                             .onSubmit {
+                                let hadText = !remoteServer.remotePassword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                 remoteServer.commitPendingPassword()
+                                if hadText { flashRemoteSavedCheck() }
                             }
                             .onChange(of: isRemotePasswordFocused) { focused in
                                 if !focused {
@@ -973,22 +931,145 @@ public struct SettingsSheetView: View {
                                 }
                             }
 
-                            if remoteServer.hasConfiguredPassword {
-                                Button("Clear") {
-                                    isRemotePasswordFocused = false
-                                    remoteServer.clearPassword()
-                                    onStatus("Cleared Remote Password")
+                            Button("Save") {
+                                isRemotePasswordFocused = false
+                                remoteServer.commitPendingPassword()
+                                flashRemoteSavedCheck()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(remoteServer.remotePassword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                            Button("Clear") {
+                                isRemotePasswordFocused = false
+                                remoteServer.clearPassword()
+                            }
+                            .controlSize(.small)
+                            .disabled(!remoteServer.hasConfiguredPassword)
+                        }
+                    }
+                    .frame(height: 26)
+                }
+            }
+
+            settingsCard {
+                HStack {
+                    Image(systemName: "music.note.list")
+                        .font(.system(size: 12))
+                        .foregroundColor(engine.isJellyChartsSyncEnabled ? Color.cyan : Color(white: 0.70))
+                        .frame(width: 20)
+                    Text("Jelly Charts Sync")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(.white)
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { engine.isJellyChartsSyncEnabled },
+                        set: { val in
+                            engine.setJellyChartsSyncEnabled(val)
+                        }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(SwitchToggleStyle(tint: Color.cyan))
+                }
+
+                if engine.isJellyChartsSyncEnabled {
+                    Divider().background(Color(white: 0.20))
+
+                    if let err = remoteServer.lastError, !err.isEmpty {
+                        Text("Error: \(err)")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(Color(red: 0.98, green: 0.35, blue: 0.38))
+                    } else {
+                        HStack(spacing: 8) {
+                            Text(remoteServer.localURLString.isEmpty ? "Starting server..." : remoteServer.localURLString)
+                                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                .foregroundColor(Color(red: 0.28, green: 0.75, blue: 0.98))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer()
+                            if !remoteServer.localURLString.isEmpty {
+                                Button(action: {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(remoteServer.localURLString, forType: .string)
+                                    flashSyncCopiedCheck()
+                                }) {
+                                    Group {
+                                        if showSyncCopiedCheck {
+                                            Image(systemName: "checkmark")
+                                                .font(.system(size: 11, weight: .bold))
+                                                .foregroundColor(Color(red: 0.25, green: 0.90, blue: 0.45))
+                                        } else {
+                                            Text("Copy")
+                                        }
+                                    }
+                                    .frame(width: 40)
                                 }
                                 .controlSize(.small)
                             }
                         }
+                        Text("\(remoteServer.connectedChartsClientCount) \(remoteServer.connectedChartsClientCount == 1 ? "Device" : "Devices") Connected")
+                            .font(.system(size: 11))
+                            .foregroundColor(Color(white: 0.60))
+                    }
 
-                        if !remoteServer.hasConfiguredPassword {
-                            Text("Enter a password to allow remote connections")
-                                .font(.system(size: 10.5, weight: .medium))
-                                .foregroundColor(Color(red: 0.98, green: 0.72, blue: 0.30))
+                    Divider().background(Color(white: 0.20))
+
+                    HStack(spacing: 8) {
+                        Toggle("Require Sync Password", isOn: $remoteServer.isChartsPasscodeRequired)
+                            .toggleStyle(.checkbox)
+                            .font(.system(size: 12))
+                            .foregroundColor(Color(white: 0.88))
+
+                        Spacer()
+
+                        if remoteServer.isChartsPasscodeRequired {
+                            SecureField(
+                                remoteServer.hasConfiguredChartsPasscode && remoteServer.chartsPasscode.isEmpty
+                                    ? "••••••••"
+                                    : "Sync Password...",
+                                text: $remoteServer.chartsPasscode
+                            )
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12))
+                            .frame(width: 220)
+                            .overlay(alignment: .trailing) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 12.5))
+                                    .foregroundColor(Color(red: 0.25, green: 0.90, blue: 0.45))
+                                    .padding(.trailing, 6)
+                                    .opacity(showSyncSavedCheck ? 1 : 0)
+                                    .allowsHitTesting(false)
+                            }
+                            .focused($isChartsPasscodeFocused)
+                            .onSubmit {
+                                let hadText = !remoteServer.chartsPasscode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                remoteServer.commitPendingChartsPasscode()
+                                if hadText { flashSyncSavedCheck() }
+                            }
+                            .onChange(of: isChartsPasscodeFocused) { focused in
+                                if !focused {
+                                    remoteServer.commitPendingChartsPasscode()
+                                }
+                            }
+
+                            Button("Save") {
+                                isChartsPasscodeFocused = false
+                                remoteServer.commitPendingChartsPasscode()
+                                flashSyncSavedCheck()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(remoteServer.chartsPasscode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                            Button("Clear") {
+                                isChartsPasscodeFocused = false
+                                remoteServer.clearChartsPasscode()
+                            }
+                            .controlSize(.small)
+                            .disabled(!remoteServer.hasConfiguredChartsPasscode)
                         }
                     }
+                    .frame(height: 26)
                 }
             }
         }
@@ -1213,5 +1294,33 @@ public struct SettingsSheetView: View {
     private func resolvedDefaultSystemFallbackTag() -> String {
         let sysVoice = customSamples.defaultSystemFallbackVoice
         return engine.guideAudioGenerator.cachedSystemVoiceIdentifier(for: sysVoice, in: installedVoices) ?? GuideVoice.zoe.rawValue
+    }
+
+    private func flashRemoteSavedCheck() {
+        showRemoteSavedCheck = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+            withAnimation(.easeOut(duration: 0.35)) { showRemoteSavedCheck = false }
+        }
+    }
+
+    private func flashSyncSavedCheck() {
+        showSyncSavedCheck = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+            withAnimation(.easeOut(duration: 0.35)) { showSyncSavedCheck = false }
+        }
+    }
+
+    private func flashRemoteCopiedCheck() {
+        showRemoteCopiedCheck = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            withAnimation(.easeOut(duration: 0.25)) { showRemoteCopiedCheck = false }
+        }
+    }
+
+    private func flashSyncCopiedCheck() {
+        showSyncCopiedCheck = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            withAnimation(.easeOut(duration: 0.25)) { showSyncCopiedCheck = false }
+        }
     }
 }

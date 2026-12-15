@@ -248,4 +248,74 @@ struct AuditFixesRegressionTests {
         #expect(normTts.lowercased().contains("featuring"))
         #expect(!normTts.lowercased().contains("fort"))
     }
+
+    @MainActor
+    @Test func persistSongArrangementsToExistingLibrariesAsyncUpdatesJsonWithoutTouchingStems() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory
+            .appendingPathComponent("AuditAsyncArrangementSave-\(UUID().uuidString)", isDirectory: true)
+        let localSongsDir = tempRoot.appendingPathComponent("LocalSongs", isDirectory: true)
+        let pkgURL = localSongsDir.appendingPathComponent("Async Arrangement Song.pbsong", isDirectory: true)
+        let stemsDir = pkgURL.appendingPathComponent("stems", isDirectory: true)
+        try fm.createDirectory(at: stemsDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let dummyStemURL = stemsDir.appendingPathComponent("drums.m4a")
+        let sentinelStemData = Data("sentinel-stem-bytes".utf8)
+        try sentinelStemData.write(to: dummyStemURL)
+        let stemModBefore = try fm.attributesOfItem(atPath: dummyStemURL.path)[.modificationDate] as? Date
+
+        let sec1 = SongSection(name: "Intro", startTime: 0.0, duration: 8.0, startMeasure: 1, measureCount: 4)
+        let existingDiskArr = SavedArrangement(name: "Existing Library Arr", sections: [sec1])
+        let meta = SongPackageMetadata(
+            id: UUID(),
+            title: "Async Arrangement Song",
+            artist: "Test",
+            bpm: 120.0,
+            originalBPM: 120.0,
+            timeSignatureNumerator: 4,
+            timeSignatureDenominator: 4,
+            musicalKey: "G",
+            sections: [sec1],
+            defaultSections: [sec1],
+            savedArrangements: [existingDiskArr],
+            tracks: []
+        )
+        let encodedMeta = try JSONEncoder().encode(meta)
+        try encodedMeta.write(to: pkgURL.appendingPathComponent("song.json"))
+
+        var song = Song(id: meta.id, title: meta.title, artist: meta.artist, bpm: 120.0, musicalKey: "G")
+        song.defaultSections = [sec1]
+        let newArr = SavedArrangement(name: "Camp 2026", sections: [sec1])
+        song.savedArrangements = [newArr]
+
+        // 1. preserveExistingLibraryArrangements: true keeps existingDiskArr alongside newArr
+        LibraryBrowserManager.shared.persistSongArrangementsToExistingLibrariesAsync(
+            song: song,
+            preserveExistingLibraryArrangements: true,
+            localSongsDirOverride: localSongsDir
+        )
+        LibraryBrowserManager.shared.flushMetadataWritesForTesting()
+
+        let afterPreserveData = try Data(contentsOf: pkgURL.appendingPathComponent("song.json"))
+        let afterPreserveMeta = try JSONDecoder().decode(SongPackageMetadata.self, from: afterPreserveData)
+        let namesAfterPreserve = Set(afterPreserveMeta.savedArrangements.map(\.name))
+        #expect(namesAfterPreserve == Set(["Camp 2026", "Existing Library Arr"]))
+        #expect(try Data(contentsOf: dummyStemURL) == sentinelStemData)
+        let stemModAfter = try fm.attributesOfItem(atPath: dummyStemURL.path)[.modificationDate] as? Date
+        #expect(stemModBefore == stemModAfter)
+
+        // 2. preserveExistingLibraryArrangements: false removes deleted arrangements from disk
+        LibraryBrowserManager.shared.persistSongArrangementsToExistingLibrariesAsync(
+            song: song,
+            preserveExistingLibraryArrangements: false,
+            localSongsDirOverride: localSongsDir
+        )
+        LibraryBrowserManager.shared.flushMetadataWritesForTesting()
+
+        let afterDeleteData = try Data(contentsOf: pkgURL.appendingPathComponent("song.json"))
+        let afterDeleteMeta = try JSONDecoder().decode(SongPackageMetadata.self, from: afterDeleteData)
+        #expect(afterDeleteMeta.savedArrangements.map(\.name) == ["Camp 2026"])
+        #expect(try Data(contentsOf: dummyStemURL) == sentinelStemData)
+    }
 }

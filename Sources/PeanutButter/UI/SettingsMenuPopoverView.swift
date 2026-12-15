@@ -4,6 +4,7 @@ import AppKit
 /// Compact Quick Settings popover for per-song actions and opening the full Settings sheet.
 public struct SettingsMenuPopoverView: View {
     @ObservedObject var engine: MultitrackAudioEngine
+    @ObservedObject private var remoteServer: RemoteControlServer
     @ObservedObject private var updateManager = AppUpdateManager.shared
     @Binding var isPresented: Bool
     let onOpenBusses: () -> Void
@@ -13,17 +14,23 @@ public struct SettingsMenuPopoverView: View {
     let onStatus: (String) -> Void
 
     @State private var isZoomExpanded: Bool = false
+    @State private var showRemoteCopiedCheck: Bool = false
+    @State private var showRemoteSavedCheck: Bool = false
+    @State private var showSyncSavedCheck: Bool = false
+    @FocusState private var isRemotePasswordFocused: Bool
+    @FocusState private var isChartsPasscodeFocused: Bool
 
     public init(
         engine: MultitrackAudioEngine,
         isPresented: Binding<Bool>,
         onOpenBusses: @escaping () -> Void,
-        onAddTracks: @escaping () -> Void,
+        onAddTracks: @escaping () -> Void = {},
         onOpenOfflineBounce: @escaping () -> Void = {},
         onOpenSettings: @escaping () -> Void = {},
         onStatus: @escaping (String) -> Void
     ) {
         self.engine = engine
+        self._remoteServer = ObservedObject(wrappedValue: engine.remoteServer)
         self._isPresented = isPresented
         self.onOpenBusses = onOpenBusses
         self.onAddTracks = onAddTracks
@@ -57,9 +64,7 @@ public struct SettingsMenuPopoverView: View {
                 // 1. Compact Inline Waveform Zoom
                 HStack(spacing: 6) {
                     Button(action: {
-                        withAnimation(.easeInOut(duration: 0.15)) {
-                            isZoomExpanded.toggle()
-                        }
+                        isZoomExpanded.toggle()
                     }) {
                         HStack(spacing: 6) {
                             Image(systemName: "plus.magnifyingglass")
@@ -82,7 +87,6 @@ public struct SettingsMenuPopoverView: View {
                     HStack(spacing: 4) {
                         Button(action: {
                             engine.waveformZoomScale = max(0.4, engine.waveformZoomScale - 0.25)
-                            onStatus("Zoom: \(Int(engine.waveformZoomScale * 100))%")
                         }) {
                             Text("-")
                                 .font(.system(size: 12, weight: .bold, design: .monospaced))
@@ -100,7 +104,6 @@ public struct SettingsMenuPopoverView: View {
 
                         Button(action: {
                             engine.waveformZoomScale = min(4.0, engine.waveformZoomScale + 0.25)
-                            onStatus("Zoom: \(Int(engine.waveformZoomScale * 100))%")
                         }) {
                             Text("+")
                                 .font(.system(size: 12, weight: .bold, design: .monospaced))
@@ -110,6 +113,21 @@ public struct SettingsMenuPopoverView: View {
                                 .cornerRadius(4)
                         }
                         .buttonStyle(.plain)
+
+                        let isDefaultZoom = abs(engine.waveformZoomScale - 1.0) < 0.01
+                        Button(action: {
+                            engine.waveformZoomScale = 1.0
+                        }) {
+                            Image(systemName: "arrow.counterclockwise")
+                                .font(.system(size: 10.5, weight: .bold))
+                                .foregroundColor(isDefaultZoom ? Color(white: 0.35) : .cyan)
+                                .frame(width: 22, height: 22)
+                                .background(Color(white: 0.18))
+                                .cornerRadius(4)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isDefaultZoom)
+                        .help("Reset waveform zoom to 100%")
                     }
                 }
                 .padding(.horizontal, 12)
@@ -125,7 +143,6 @@ public struct SettingsMenuPopoverView: View {
                             let isCur = abs(engine.waveformZoomScale - item.1) < 0.05
                             Button(action: {
                                 engine.waveformZoomScale = item.1
-                                onStatus("Zoom: \(item.0)")
                             }) {
                                 Text(item.0)
                                     .font(.system(size: 10, weight: isCur ? .bold : .medium))
@@ -149,37 +166,231 @@ public struct SettingsMenuPopoverView: View {
                     .background(Color(white: 0.18))
                     .padding(.vertical, 4)
 
-                // 2. Current Song Actions
-                menuRow(icon: "plus.circle", title: "Add Tracks to Song...") {
-                    isPresented = false
-                    onAddTracks()
-                }
-
-                menuRow(icon: "arrow.up.arrow.down", title: "Auto-Sort Stems (MultiTracks Order)") {
-                    isPresented = false
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        engine.autoSortTracks()
-                        onStatus("Auto-sorted stems")
+                // 2. PeanutButter Remote & Jelly Charts Sync
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "wifi")
+                            .font(.system(size: 12))
+                            .foregroundColor(engine.isRemoteControlEnabled ? Color(red: 0.25, green: 0.90, blue: 0.45) : Color(white: 0.70))
+                            .frame(width: 20)
+                        Text("PeanutButter Remote")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundColor(.white)
+                        Spacer()
+                        Toggle("", isOn: Binding(
+                            get: { engine.isRemoteControlEnabled },
+                            set: { val in
+                                engine.setRemoteControlEnabled(val)
+                            }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(SwitchToggleStyle(tint: Color(red: 0.25, green: 0.90, blue: 0.45)))
+                        .controlSize(.mini)
                     }
-                }
 
-                menuRow(icon: "waveform.badge.magnifyingglass", title: engine.isAutoLabelingSections ? "Listening to Guide Track..." : "Auto-Label Song Sections (From Guide)") {
-                    isPresented = false
-                    if !engine.isAutoLabelingSections {
-                        engine.autoLabelSectionsFromGuide { _, message in
-                            Task { @MainActor in
-                                onStatus(message)
+                    if engine.isRemoteControlEnabled {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if let err = remoteServer.lastError, !err.isEmpty {
+                                Text("Error: \(err)")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundColor(Color(red: 0.98, green: 0.35, blue: 0.38))
+                            } else {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(remoteServer.localURLString.isEmpty ? "Starting server..." : remoteServer.localURLString)
+                                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                            .foregroundColor(Color(red: 0.28, green: 0.75, blue: 0.98))
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        Spacer()
+                                        if !remoteServer.localURLString.isEmpty {
+                                            Button(action: {
+                                                NSPasteboard.general.clearContents()
+                                                NSPasteboard.general.setString(remoteServer.localURLString, forType: .string)
+                                                flashRemoteCopiedCheck()
+                                            }) {
+                                                Group {
+                                                    if showRemoteCopiedCheck {
+                                                        Image(systemName: "checkmark")
+                                                            .font(.system(size: 9.5, weight: .bold))
+                                                            .foregroundColor(Color(red: 0.25, green: 0.90, blue: 0.45))
+                                                    } else {
+                                                        Text("Copy")
+                                                            .font(.system(size: 9.5, weight: .bold))
+                                                            .foregroundColor(.cyan)
+                                                    }
+                                                }
+                                                .frame(width: 42, height: 18)
+                                                .background(Color.cyan.opacity(0.16))
+                                                .cornerRadius(3)
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+
+                                    Text("\(remoteServer.connectedClientCount) connected")
+                                        .font(.system(size: 10.5))
+                                        .foregroundColor(Color(white: 0.58))
+                                }
+                            }
+
+                            Toggle("Require Remote Password", isOn: $remoteServer.isPasswordRequired)
+                                .toggleStyle(.checkbox)
+                                .font(.system(size: 11.5))
+                                .foregroundColor(Color(white: 0.88))
+
+                            if remoteServer.isPasswordRequired {
+                                HStack(spacing: 6) {
+                                    SecureField(
+                                        remoteServer.hasConfiguredPassword && remoteServer.remotePassword.isEmpty
+                                            ? "••••••••"
+                                            : "Remote Password...",
+                                        text: $remoteServer.remotePassword
+                                    )
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 11))
+                                    .overlay(alignment: .trailing) {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.system(size: 11.5))
+                                            .foregroundColor(Color(red: 0.25, green: 0.90, blue: 0.45))
+                                            .padding(.trailing, 5)
+                                            .opacity(showRemoteSavedCheck ? 1 : 0)
+                                            .allowsHitTesting(false)
+                                    }
+                                    .focused($isRemotePasswordFocused)
+                                    .onSubmit {
+                                        let hadText = !remoteServer.remotePassword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                        remoteServer.commitPendingPassword()
+                                        if hadText { flashRemoteSavedCheck() }
+                                    }
+                                    .onChange(of: isRemotePasswordFocused) { focused in
+                                        if !focused {
+                                            remoteServer.commitPendingPassword()
+                                        }
+                                    }
+
+                                    Button("Save") {
+                                        isRemotePasswordFocused = false
+                                        remoteServer.commitPendingPassword()
+                                        flashRemoteSavedCheck()
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                    .disabled(remoteServer.remotePassword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                                    Button("Clear") {
+                                        isRemotePasswordFocused = false
+                                        remoteServer.clearPassword()
+                                    }
+                                    .controlSize(.small)
+                                    .disabled(!remoteServer.hasConfiguredPassword)
+                                }
                             }
                         }
+                        .padding(.leading, 26)
                     }
                 }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "music.note.list")
+                            .font(.system(size: 12))
+                            .foregroundColor(engine.isJellyChartsSyncEnabled ? Color.cyan : Color(white: 0.70))
+                            .frame(width: 20)
+                        Text("Jelly Charts Sync")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundColor(.white)
+                        Spacer()
+                        Toggle("", isOn: Binding(
+                            get: { engine.isJellyChartsSyncEnabled },
+                            set: { val in
+                                engine.setJellyChartsSyncEnabled(val)
+                            }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(SwitchToggleStyle(tint: Color.cyan))
+                        .controlSize(.mini)
+                    }
+
+                    if engine.isJellyChartsSyncEnabled {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if let err = remoteServer.lastError, !err.isEmpty {
+                                Text("Error: \(err)")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundColor(Color(red: 0.98, green: 0.35, blue: 0.38))
+                            } else {
+                                Text("\(remoteServer.connectedChartsClientCount) connected")
+                                    .font(.system(size: 10.5))
+                                    .foregroundColor(Color(white: 0.58))
+                            }
+
+                            Toggle("Require Sync Password", isOn: $remoteServer.isChartsPasscodeRequired)
+                                .toggleStyle(.checkbox)
+                                .font(.system(size: 11.5))
+                                .foregroundColor(Color(white: 0.88))
+
+                            if remoteServer.isChartsPasscodeRequired {
+                                HStack(spacing: 6) {
+                                    SecureField(
+                                        remoteServer.hasConfiguredChartsPasscode && remoteServer.chartsPasscode.isEmpty
+                                            ? "••••••••"
+                                            : "Sync Password...",
+                                        text: $remoteServer.chartsPasscode
+                                    )
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 11))
+                                    .overlay(alignment: .trailing) {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.system(size: 11.5))
+                                            .foregroundColor(Color(red: 0.25, green: 0.90, blue: 0.45))
+                                            .padding(.trailing, 5)
+                                            .opacity(showSyncSavedCheck ? 1 : 0)
+                                            .allowsHitTesting(false)
+                                    }
+                                    .focused($isChartsPasscodeFocused)
+                                    .onSubmit {
+                                        let hadText = !remoteServer.chartsPasscode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                        remoteServer.commitPendingChartsPasscode()
+                                        if hadText { flashSyncSavedCheck() }
+                                    }
+                                    .onChange(of: isChartsPasscodeFocused) { focused in
+                                        if !focused {
+                                            remoteServer.commitPendingChartsPasscode()
+                                        }
+                                    }
+
+                                    Button("Save") {
+                                        isChartsPasscodeFocused = false
+                                        remoteServer.commitPendingChartsPasscode()
+                                        flashSyncSavedCheck()
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                    .disabled(remoteServer.chartsPasscode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                                    Button("Clear") {
+                                        isChartsPasscodeFocused = false
+                                        remoteServer.clearChartsPasscode()
+                                    }
+                                    .controlSize(.small)
+                                    .disabled(!remoteServer.hasConfiguredChartsPasscode)
+                                }
+                            }
+                        }
+                        .padding(.leading, 26)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
 
                 Divider()
                     .background(Color(white: 0.18))
                     .padding(.vertical, 4)
 
                 // 3. Routing & Settings
-                menuRow(icon: "slider.vertical.3", title: "Configure Buses, Routing, & MIDI...") {
+                menuRow(icon: "slider.vertical.3", title: "Configure Buses, Routing & MIDI...") {
                     isPresented = false
                     onOpenBusses()
                 }
@@ -253,37 +464,13 @@ public struct SettingsMenuPopoverView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-
-                Divider()
-                    .background(Color(white: 0.18))
-                    .padding(.vertical, 4)
-
-                // 5. Clear Stems (Destructive)
-                Button(action: {
-                    isPresented = false
-                    engine.clearAllTracks()
-                    onStatus("Cleared tracks")
-                }) {
-                    HStack {
-                        Image(systemName: "trash")
-                            .font(.system(size: 12))
-                            .foregroundColor(Color(red: 0.98, green: 0.28, blue: 0.32))
-                            .frame(width: 20)
-                        Text("Clear Current Stems")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundColor(Color(red: 0.98, green: 0.28, blue: 0.32))
-                        Spacer()
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
             }
             .padding(.vertical, 4)
         }
-        .frame(width: 285)
+        .frame(width: 315, alignment: .top)
+        .fixedSize(horizontal: true, vertical: true)
         .background(Color(red: 0.12, green: 0.13, blue: 0.15))
+        .presentationBackground(Color(red: 0.12, green: 0.13, blue: 0.15))
     }
 
     private func menuRow(icon: String, title: String, action: @escaping () -> Void) -> some View {
@@ -303,5 +490,26 @@ public struct SettingsMenuPopoverView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+
+    private func flashRemoteCopiedCheck() {
+        showRemoteCopiedCheck = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            withAnimation(.easeOut(duration: 0.25)) { showRemoteCopiedCheck = false }
+        }
+    }
+
+    private func flashRemoteSavedCheck() {
+        showRemoteSavedCheck = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+            withAnimation(.easeOut(duration: 0.35)) { showRemoteSavedCheck = false }
+        }
+    }
+
+    private func flashSyncSavedCheck() {
+        showSyncSavedCheck = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+            withAnimation(.easeOut(duration: 0.35)) { showSyncSavedCheck = false }
+        }
     }
 }

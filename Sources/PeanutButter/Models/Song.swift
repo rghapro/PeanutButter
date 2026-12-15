@@ -381,6 +381,11 @@ public struct MIDICue: Identifiable, Hashable, Sendable, Codable {
 }
 
 /// Types of transitions between songs
+public enum TransitionTargetSource: String, Codable, CaseIterable, Sendable, Hashable {
+    case currentSong = "Current Song"
+    case nextSong = "Next Song"
+}
+
 public enum SongTransitionType: String, CaseIterable, Identifiable, Sendable, Codable {
     case cueNextSong = "Cue Next Song"
     case stayInSong = "Stay In Song"
@@ -647,6 +652,14 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
     public var continuePad: Bool = false
     /// Whether click and MIDI clock should continue running after this song ends
     public var continueClick: Bool = false
+    /// Delay in seconds before AutoLink starts the next song when Continue Click is OFF (0 = immediate)
+    public var autoLinkDelaySeconds: TimeInterval = 0.0
+    /// Delay in measures before AutoLink starts the next song when Continue Click is ON
+    public var autoLinkDelayMeasures: Int = 2
+    /// Whether Continue Pad holds Song 1's key during a pause or switches to Song 2's key immediately
+    public var continuePadKeySource: TransitionTargetSource = .nextSong
+    /// Whether Continue Click during an AutoLink delay uses Song 1's tempo or Song 2's tempo
+    public var autoLinkClickTempoSource: TransitionTargetSource = .currentSong
     /// Whether the guide track should count in the opening section of the following song across an automatic transition
     public var cueNextSongSection: Bool = false
     /// Whether the guide voice should speak the song title and key when starting playback
@@ -1910,6 +1923,10 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         transitionType: SongTransitionType = .cueNextSong,
         continuePad: Bool = false,
         continueClick: Bool = false,
+        autoLinkDelaySeconds: TimeInterval = 0.0,
+        autoLinkDelayMeasures: Int = 2,
+        continuePadKeySource: TransitionTargetSource = .nextSong,
+        autoLinkClickTempoSource: TransitionTargetSource = .currentSong,
         cueNextSongSection: Bool = false,
         announceSongEnabled: Bool = false,
         endFadeOutEnabled: Bool = false,
@@ -1982,6 +1999,10 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         self.transitionType = transitionType
         self.continuePad = continuePad
         self.continueClick = continueClick
+        self.autoLinkDelaySeconds = max(0.0, autoLinkDelaySeconds)
+        self.autoLinkDelayMeasures = max(1, autoLinkDelayMeasures)
+        self.continuePadKeySource = continuePadKeySource
+        self.autoLinkClickTempoSource = autoLinkClickTempoSource
         self.cueNextSongSection = cueNextSongSection
         self.announceSongEnabled = announceSongEnabled
         self.endFadeOutEnabled = endFadeOutEnabled
@@ -2033,7 +2054,7 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
     }
     
     enum CodingKeys: String, CodingKey {
-        case id, title, artist, bpm, originalBPM, timeSignatureNumerator, timeSignatureDenominator, timeSignatureChanges, tempoEvents, keyChanges, musicalKey, transposeSemitones, preserveVocalFormants, sections, defaultSections, savedArrangements, activeArrangementId, defaultMidiCues, defaultDirectionalCues, defaultAutomationPoints, defaultSmpteCue, stemURLs, beatGrid, midiCues, directionalCues, automationPoints, smpteCue, proPresenterPlaylist, proPresenterPlaylistItem, transitionType, continuePad, continueClick, cueNextSongSection, announceSongEnabled, endFadeOutEnabled, fadeEndSectionEnabled, startPadWithSong, padPresetId, padIntroOutroOnly
+        case id, title, artist, bpm, originalBPM, timeSignatureNumerator, timeSignatureDenominator, timeSignatureChanges, tempoEvents, keyChanges, musicalKey, transposeSemitones, preserveVocalFormants, sections, defaultSections, savedArrangements, activeArrangementId, defaultMidiCues, defaultDirectionalCues, defaultAutomationPoints, defaultSmpteCue, stemURLs, beatGrid, midiCues, directionalCues, automationPoints, smpteCue, proPresenterPlaylist, proPresenterPlaylistItem, transitionType, continuePad, continueClick, autoLinkDelaySeconds, autoLinkDelayMeasures, continuePadKeySource, autoLinkClickTempoSource, cueNextSongSection, announceSongEnabled, endFadeOutEnabled, fadeEndSectionEnabled, startPadWithSong, padPresetId, padIntroOutroOnly
         case clickSource, guideSource, guideVoice, guideFallbackVoice, clickSound, usesDefaultClickSound, usesDefaultGuideVoice, usesDefaultGuideFallback, clickAccentEnabled, clickQuarterEnabled, clickEighthEnabled, clickSixteenthEnabled, clickAccentVolume, clickQuarterVolume, clickEighthVolume, clickSixteenthVolume, guideCountInEnabled, speakDirectionalCuesOnUploadedGuide, guideSectionsVolume, guideSectionsEnabled, guideDirectionsVolume, guideDirectionsEnabled, guideFallbackVolume, guideFallbackEnabled, autoInfiniteLoop, excludesClickAndGuide, chart, chartPdfData, chartVariants, skipInJellyCharts, playbackContentKey, sourceSongId
     }
     
@@ -2072,6 +2093,10 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         self.transitionType = try container.decodeIfPresent(SongTransitionType.self, forKey: .transitionType) ?? .cueNextSong
         self.continuePad = try container.decodeIfPresent(Bool.self, forKey: .continuePad) ?? false
         self.continueClick = try container.decodeIfPresent(Bool.self, forKey: .continueClick) ?? false
+        self.autoLinkDelaySeconds = max(0.0, try container.decodeIfPresent(TimeInterval.self, forKey: .autoLinkDelaySeconds) ?? 0.0)
+        self.autoLinkDelayMeasures = max(1, try container.decodeIfPresent(Int.self, forKey: .autoLinkDelayMeasures) ?? 2)
+        self.continuePadKeySource = try container.decodeIfPresent(TransitionTargetSource.self, forKey: .continuePadKeySource) ?? .nextSong
+        self.autoLinkClickTempoSource = try container.decodeIfPresent(TransitionTargetSource.self, forKey: .autoLinkClickTempoSource) ?? .currentSong
         self.cueNextSongSection = try container.decodeIfPresent(Bool.self, forKey: .cueNextSongSection) ?? false
         self.announceSongEnabled = try container.decodeIfPresent(Bool.self, forKey: .announceSongEnabled) ?? false
         self.endFadeOutEnabled = try container.decodeIfPresent(Bool.self, forKey: .endFadeOutEnabled) ?? false
@@ -2183,17 +2208,24 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         guard continueClick && !excludesClickAndGuide else { return false }
         if isLastSongInSetlist { return true }
         switch transitionType {
-        case .cueNextSong, .cueFirstSong, .stayInSong:
+        case .cueNextSong, .cueFirstSong, .stayInSong, .autoLink:
             return true
-        case .autoLink, .overlap, .crossfade:
+        case .overlap, .crossfade:
             return false
         }
+    }
+
+    public func isDelayedAutoLink(isLastSongInSetlist: Bool) -> Bool {
+        guard !isLastSongInSetlist && transitionType == .autoLink else { return false }
+        return continueClick || autoLinkDelaySeconds > 0.001
     }
 
     public func isCueNextSongSectionEffective(isLastSongInSetlist: Bool) -> Bool {
         guard cueNextSongSection && !excludesClickAndGuide && !isLastSongInSetlist else { return false }
         switch transitionType {
-        case .autoLink, .overlap, .crossfade:
+        case .autoLink:
+            return !isDelayedAutoLink(isLastSongInSetlist: isLastSongInSetlist)
+        case .overlap, .crossfade:
             return true
         case .cueNextSong, .stayInSong, .cueFirstSong:
             return false

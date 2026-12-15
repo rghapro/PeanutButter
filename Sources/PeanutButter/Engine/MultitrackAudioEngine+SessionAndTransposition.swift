@@ -64,6 +64,9 @@ extension MultitrackAudioEngine {
             return
         }
         cancelSongAnnouncement()
+        if !isArmingAutoLinkDelay {
+            cancelPendingAutoLinkDelay()
+        }
         
         // Cache current song's waveform image & buffers cleanly (with any automated parameters restored to baseline)
         if !currentSong.title.isEmpty {
@@ -474,7 +477,7 @@ extension MultitrackAudioEngine {
         captureBaseMixSnapshot()
         // When the pad is already playing and tracks are paused/stopped, keep the original pad key & type
         // until the next song actually fires (via play/jumpToSection/handover).
-        if !(padPlayer.isPlaying && playbackState != .playing) {
+        if !isArmingAutoLinkDelay && !(padPlayer.isPlaying && playbackState != .playing) {
             syncActivePadToCurrentSongIfNeeded()
         }
         if !isMetadataPlaceholder {

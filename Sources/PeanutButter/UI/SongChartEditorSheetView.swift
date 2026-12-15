@@ -1033,6 +1033,7 @@ public struct SongChartEditorSheetView: View {
         let fromKey = MusicalKey(parsing: baseKeyText) ?? MusicalKey(root: .c)
         let toKey = MusicalKey(parsing: previewTargetKey) ?? fromKey
         let resolved = SectionMapper.resolve(arrangementSections: arrangementRefs, chart: workingChart)
+        let grouped = SectionMapper.groupConsecutive(resolved)
 
         return AnyView(VStack(spacing: 0) {
             HStack(spacing: 14) {
@@ -1067,75 +1068,79 @@ public struct SongChartEditorSheetView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    ForEach(resolved) { item in
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(item.arrangementSection.name.uppercased())
-                                .font(.system(size: 11, weight: .bold))
-                                .foregroundColor(Color(red: 0.28, green: 0.75, blue: 0.98))
+                    ForEach(grouped) { group in
+                        let accent = Color.fromHex(group.primaryArrangementSection.colorHex) ?? JellyPreviewPalette.defaultAccent
 
-                            if let sec = item.chartSection {
-                                ForEach(sec.lines) { line in
-                                    previewLineView(line: line, fromKey: fromKey, toKey: toKey)
+                        VStack(alignment: .leading, spacing: 0) {
+                            HStack(spacing: 8) {
+                                Text(group.primaryArrangementSection.name.uppercased())
+                                    .font(.system(size: 12, weight: .black))
+                                    .tracking(0.6)
+                                    .foregroundColor(accent)
+
+                                if let sliceLabel = group.sliceLabel {
+                                    Text(sliceLabel)
+                                        .font(.system(size: 9.5, weight: .bold))
+                                        .foregroundColor(JellyPreviewPalette.sliceAmber)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(JellyPreviewPalette.sliceAmber.opacity(0.16))
+                                        .cornerRadius(4)
                                 }
-                            } else {
-                                Text("No chart section mapped")
-                                    .font(.system(size: 11))
-                                    .italic()
-                                    .foregroundColor(Color(white: 0.45))
+
+                                if group.spanCount > 1 {
+                                    Text("×\(group.spanCount)")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundColor(.white.opacity(0.85))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.white.opacity(0.12))
+                                        .cornerRadius(4)
+                                }
+
+                                Spacer()
                             }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(JellyPreviewPalette.cardHeader)
+
+                            Rectangle()
+                                .fill(JellyPreviewPalette.cardBorder)
+                                .frame(height: 1)
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                if let sec = group.chartSection {
+                                    ForEach(sec.lines) { line in
+                                        JellyWrappingChordLineView(
+                                            line: line,
+                                            fromKey: fromKey,
+                                            toKey: toKey,
+                                            capo: previewCapo,
+                                            notation: previewNotation
+                                        )
+                                    }
+                                } else {
+                                    Text("No chart section mapped")
+                                        .font(.system(size: 12))
+                                        .italic()
+                                        .foregroundColor(Color(white: 0.45))
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(14)
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(12)
-                        .background(Color(white: 0.14))
+                        .background(JellyPreviewPalette.cardBody)
                         .cornerRadius(8)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(JellyPreviewPalette.cardBorder, lineWidth: 1)
+                        )
                     }
                 }
                 .padding(16)
             }
+            .background(JellyPreviewPalette.stageBackground)
         })
-    }
-
-    @ViewBuilder
-    private func previewLineView(line: ChartLine, fromKey: MusicalKey, toKey: MusicalKey) -> some View {
-        switch line.kind {
-        case .empty:
-            Spacer().frame(height: 6)
-        case .comment:
-            Text(line.plainLyrics)
-                .font(.system(size: 11.5).italic())
-                .foregroundColor(Color(white: 0.65))
-        case .lyricsOnly:
-            Text(line.plainLyrics)
-                .font(.system(size: 13))
-                .foregroundColor(.white)
-        case .chordsOnly, .lyricAndChords:
-            HStack(alignment: .bottom, spacing: line.kind == .chordsOnly ? 8 : 0) {
-                ForEach(Array(line.segments.enumerated()), id: \.offset) { _, seg in
-                    VStack(alignment: .leading, spacing: 1) {
-                        if let chord = seg.chord, !chord.isEmpty {
-                            let isBarToken = ["|", "||:", ":||", "."].contains(chord.trimmingCharacters(in: .whitespaces))
-                            Text(isBarToken ? chord : ChordFormatter.formatToken(
-                                chord,
-                                fromKey: fromKey,
-                                toKey: toKey,
-                                capo: previewCapo,
-                                notation: previewNotation
-                            ))
-                            .font(.system(size: 12, weight: .bold, design: .monospaced))
-                            .foregroundColor(isBarToken ? Color(white: 0.60) : Color(red: 0.98, green: 0.75, blue: 0.28))
-                        } else {
-                            Text(" ")
-                                .font(.system(size: 12, design: .monospaced))
-                        }
-                        if line.kind == .lyricAndChords {
-                            Text(seg.lyric.isEmpty ? " " : seg.lyric)
-                                .font(.system(size: 13))
-                                .foregroundColor(.white)
-                        }
-                    }
-                }
-            }
-        }
     }
 
     // MARK: - Variant Management

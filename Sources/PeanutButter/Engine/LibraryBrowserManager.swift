@@ -113,6 +113,7 @@ public final class LibraryBrowserManager: ObservableObject {
 
     private nonisolated static let cloudPathDefaultsKey = "Playback_CloudLibraryPath"
     private nonisolated static let cloudBookmarkDefaultsKey = "Playback_CloudLibraryBookmark"
+    private let metadataWriteQueue = DispatchQueue(label: "com.peanutbutter.library-metadata-write", qos: .userInitiated)
 
     @Published public private(set) var songs: [SongLibraryItem] = []
     @Published public private(set) var setlists: [SetlistLibraryItem] = []
@@ -2064,6 +2065,130 @@ public final class LibraryBrowserManager: ObservableObject {
             refreshSongs()
         }
         return updatedLocations
+    }
+
+    func flushMetadataWritesForTesting() {
+        metadataWriteQueue.sync {}
+    }
+
+    /// Updates `savedArrangements` (and missing `defaultSections`) in `song.json` on any existing Local/Cloud `.pbsong`
+    /// packages asynchronously off the main thread, without re-exporting stems, `peaks.bin`, artwork, or chart sidecars.
+    public func persistSongArrangementsToExistingLibrariesAsync(
+        song: Song,
+        sourceTrackNamesById: [UUID: String] = [:],
+        preserveExistingLibraryArrangements: Bool = true,
+        cloudSongsDirOverride: URL? = nil,
+        localSongsDirOverride: URL? = nil,
+        completion: (@MainActor ([String]) -> Void)? = nil
+    ) {
+        let rawTitle = song.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Untitled Song" : song.title
+        let fileName = Self.sanitizedPackageFilename(rawTitle, ext: "pbsong")
+
+        let localDir = localSongsDirOverride ?? songsDirectory
+        let localMatch: URL = {
+            if localSongsDirOverride == nil,
+               let match = songs.first(where: { $0.source == .local && $0.title.caseInsensitiveCompare(rawTitle) == .orderedSame }) {
+                return match.url
+            }
+            return localDir.appendingPathComponent(fileName)
+        }()
+
+        let cloudMatch: URL? = {
+            guard let cloudDir = cloudSongsDirOverride ?? cloudSongsDirectory else { return nil }
+            if cloudSongsDirOverride == nil,
+               let match = songs.first(where: { $0.source == .cloud && $0.title.caseInsensitiveCompare(rawTitle) == .orderedSame }) {
+                return match.url
+            }
+            return cloudDir.appendingPathComponent(fileName)
+        }()
+
+        let incomingArrangements = song.savedArrangements
+        let incomingDefaultSections = song.defaultSections
+        let trackNamesById = sourceTrackNamesById
+        let preserveExisting = preserveExistingLibraryArrangements
+
+        metadataWriteQueue.async { [weak self] in
+            let fm = FileManager.default
+            let decoder = JSONDecoder()
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+
+            func patchPackage(at pkgURL: URL) -> Bool {
+                let songJsonURL = pkgURL.appendingPathComponent("song.json")
+                guard fm.fileExists(atPath: songJsonURL.path),
+                      let data = try? Data(contentsOf: songJsonURL),
+                      var meta = try? decoder.decode(SongPackageMetadata.self, from: data) else {
+                    return false
+                }
+
+                let targetTracks = meta.tracks.map { (id: $0.id, name: $0.name, role: $0.role) }
+                let mappedIncoming: [SavedArrangement]
+                if !trackNamesById.isEmpty && !targetTracks.isEmpty {
+                    mappedIncoming = incomingArrangements.map {
+                        PlaybackImporter.remapArrangementTrackIDs($0, sourceTrackNamesById: trackNamesById, targetTracks: targetTracks)
+                    }
+                } else {
+                    mappedIncoming = incomingArrangements
+                }
+
+                if preserveExisting {
+                    var merged = mappedIncoming
+                    for diskArr in meta.savedArrangements {
+                        let normName = diskArr.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        if let idx = merged.firstIndex(where: {
+                            $0.id == diskArr.id || (!normName.isEmpty && $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normName)
+                        }) {
+                            if (merged[idx].trackMixStates ?? []).isEmpty,
+                               let mix = diskArr.trackMixStates, !mix.isEmpty {
+                                merged[idx].trackMixStates = mix
+                            }
+                            if merged[idx].automationPoints.isEmpty,
+                               !diskArr.automationPoints.isEmpty {
+                                merged[idx].automationPoints = diskArr.automationPoints
+                            }
+                            if merged[idx].clickGuideState == nil {
+                                merged[idx].clickGuideState = diskArr.clickGuideState
+                            }
+                            if merged[idx].padTransitionState == nil {
+                                merged[idx].padTransitionState = diskArr.padTransitionState
+                            }
+                        } else {
+                            merged.append(diskArr)
+                        }
+                    }
+                    meta.savedArrangements = merged
+                } else {
+                    meta.savedArrangements = mappedIncoming
+                }
+
+                if meta.defaultSections.isEmpty && !incomingDefaultSections.isEmpty {
+                    meta.defaultSections = incomingDefaultSections
+                }
+
+                do {
+                    let encoded = try encoder.encode(meta)
+                    try PlaybackFileManager.shared.coordinatedWriteData(encoded, to: songJsonURL)
+                    return true
+                } catch {
+                    return false
+                }
+            }
+
+            var updatedLocations: [String] = []
+            if patchPackage(at: localMatch) {
+                updatedLocations.append("Local")
+            }
+            if let cloudURL = cloudMatch, patchPackage(at: cloudURL) {
+                updatedLocations.append("Cloud")
+            }
+
+            Task { @MainActor [weak self] in
+                if !updatedLocations.isEmpty {
+                    self?.refreshSongs()
+                }
+                completion?(updatedLocations)
+            }
+        }
     }
 
     /// Surgically updates only the chart fields (`chart`, `chartPdfData`, `chartVariants`, `skipInJellyCharts`)
