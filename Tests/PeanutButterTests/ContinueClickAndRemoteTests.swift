@@ -696,4 +696,77 @@ struct ContinueClickAndRemoteTests {
         #expect(status2.didAutoStart)
         #expect(!mixState.currentPostSongClickStatus().isActive)
     }
+
+    @Test
+    @MainActor
+    func contentTracksSelectionSilencesAudioAndPersistsInArrangements() throws {
+        let engine = MultitrackAudioEngine()
+        engine.cancelAllSessionBackgroundTasks()
+        defer { engine.clearAllTracks() }
+
+        let format = engine.getCanonicalProcessingFormat()
+        let frameCount = AVAudioFrameCount(max(1, Int(format.sampleRate * 0.5)))
+        let buf = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount))
+        buf.frameLength = frameCount
+
+        let clickTrack = StemTrack(name: "Click", role: .click)
+        let guideTrack = StemTrack(name: "Guide", role: .guide)
+        let drumsTrack = StemTrack(name: "Drums", role: .stem)
+        let bgvsTrack = StemTrack(name: "BGVS", role: .stem)
+
+        let song = Song(title: "Track Filter Song", artist: "Band", bpm: 120, musicalKey: "C", sections: [])
+        engine.songBuffersCache[song.id] = [
+            (clickTrack, buf),
+            (guideTrack, buf),
+            (drumsTrack, buf),
+            (bgvsTrack, buf)
+        ]
+        engine.currentSetlist = Setlist(name: "Track Filter Set", songs: [song])
+        engine.selectSongInSetlist(at: 0)
+
+        // 1. Click and Guide are excluded from selectableContentTracks
+        let selectable = engine.selectableContentTracks(for: song)
+        #expect(selectable.map(\.name) == ["Drums", "BGVS"])
+
+        // 2. Deselect BGVS -> BGVS gain becomes 0, Drums stays audible, Click/Guide unaffected
+        engine.setTrackIncluded(trackId: bgvsTrack.id, forSongId: song.id, isIncluded: false)
+        #expect(!bgvsTrack.isIncluded)
+        #expect(drumsTrack.isIncluded)
+
+        let drumsGain = engine.computeTrackOutputGain(
+            track: drumsTrack,
+            channel: try #require(engine.channels[drumsTrack.id]),
+            anyTrackSoloed: false,
+            anyBusSoloed: false
+        )
+        let bgvsGain = engine.computeTrackOutputGain(
+            track: bgvsTrack,
+            channel: try #require(engine.channels[bgvsTrack.id]),
+            anyTrackSoloed: false,
+            anyBusSoloed: false
+        )
+        #expect(drumsGain.gainL > 0.1)
+        #expect(bgvsGain.gainL == 0.0 && bgvsGain.gainR == 0.0)
+        #expect(!engine.tracksWithBuffersForBounce(song: song).contains(where: { $0.track.id == bgvsTrack.id }))
+
+        // 3. Attempting to exclude Click does nothing
+        engine.setTrackIncluded(trackId: clickTrack.id, forSongId: song.id, isIncluded: false)
+        #expect(clickTrack.isIncluded)
+
+        // 4. Arrangement snapshot captures and restores isIncluded
+        let captured = engine.captureTrackMixStates(for: song, isActiveSong: true)
+        let encoded = try JSONEncoder().encode(captured)
+        let decoded = try JSONDecoder().decode([ArrangementTrackMixState].self, from: encoded)
+        engine.setAllContentTracksIncluded(forSongId: song.id, isIncluded: true)
+        #expect(bgvsTrack.isIncluded)
+        engine.applyTrackMixStates(decoded, to: song, isActiveSong: true, resetToDefaultIfNil: true)
+        #expect(!bgvsTrack.isIncluded)
+        #expect(drumsTrack.isIncluded)
+
+        // 5. TrackFileMetadata persists isIncluded
+        let meta = TrackFileMetadata(name: "BGVS", role: .stem, relativeAudioPath: "stems/bgvs.wav", isIncluded: false)
+        let metaData = try JSONEncoder().encode(meta)
+        let decodedMeta = try JSONDecoder().decode(TrackFileMetadata.self, from: metaData)
+        #expect(!decodedMeta.isIncluded)
+    }
 }

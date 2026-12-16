@@ -1462,7 +1462,8 @@ extension MultitrackAudioEngine {
                 volume: trk.volume,
                 pan: trk.pan,
                 isMuted: trk.isMuted,
-                isSoloSafe: trk.isSoloSafe
+                isSoloSafe: trk.isSoloSafe,
+                isIncluded: trk.isIncluded
             )
         }
     }
@@ -1482,11 +1483,13 @@ extension MultitrackAudioEngine {
             let byId = Dictionary(states.map { ($0.trackId, $0) }, uniquingKeysWith: { first, _ in first })
             let byName = Dictionary(states.map { ($0.trackName.lowercased(), $0) }, uniquingKeysWith: { first, _ in first })
             for trk in targetTracks {
+                let keepAlwaysIncluded = Self.isClickTrack(trk) || Self.isGuideTrack(trk)
                 if let match = byId[trk.id] ?? byName[trk.name.lowercased()] {
                     trk.volume = match.volume
                     trk.pan = match.pan
                     trk.isMuted = match.isMuted
                     trk.isSoloSafe = match.isSoloSafe
+                    trk.isIncluded = keepAlwaysIncluded ? true : match.isIncluded
                     trk.isSoloed = false
                 } else {
                     trk.volume = 0.80
@@ -1494,6 +1497,7 @@ extension MultitrackAudioEngine {
                     trk.isMuted = false
                     trk.isSoloed = false
                     trk.isSoloSafe = false
+                    trk.isIncluded = true
                 }
             }
         } else if resetToDefaultIfNil {
@@ -1503,6 +1507,7 @@ extension MultitrackAudioEngine {
                 trk.isMuted = false
                 trk.isSoloed = false
                 trk.isSoloSafe = false
+                trk.isIncluded = true
             }
         }
     }

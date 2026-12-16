@@ -8,6 +8,7 @@ import JellyChartKit
 public struct SongChartEditorSheetView: View {
     @ObservedObject var engine: MultitrackAudioEngine
     let songId: UUID
+    let onSongChanged: ((Song) -> Void)?
     let onDismiss: () -> Void
 
     private enum EditorTab: String, CaseIterable {
@@ -16,6 +17,7 @@ public struct SongChartEditorSheetView: View {
     }
 
     @State private var selectedTab: EditorTab = .editAndMap
+    @State private var activeSongId: UUID
     @State private var variants: [SongChartVariant] = []
     @State private var selectedVariantId: UUID? = nil
 
@@ -42,10 +44,17 @@ public struct SongChartEditorSheetView: View {
     @State private var applyBindingToAllMatchingNames: Bool = true
     @State private var showTrackSidebar: Bool = true
 
-    public init(engine: MultitrackAudioEngine, songId: UUID, onDismiss: @escaping () -> Void) {
+    public init(
+        engine: MultitrackAudioEngine,
+        songId: UUID,
+        onSongChanged: ((Song) -> Void)? = nil,
+        onDismiss: @escaping () -> Void
+    ) {
         self.engine = engine
         self.songId = songId
+        self.onSongChanged = onSongChanged
         self.onDismiss = onDismiss
+        _activeSongId = State(initialValue: songId)
 
         let song = engine.currentSetlist.songs.first(where: { $0.id == songId }) ?? engine.currentSong
         let initialChart = song.defaultChartVariant?.chart ?? song.chart ?? SongChart(
@@ -66,11 +75,11 @@ public struct SongChartEditorSheetView: View {
     }
 
     private var resolvedSongIndex: Int? {
-        engine.currentSetlist.songs.firstIndex(where: { $0.id == songId })
+        engine.currentSetlist.songs.firstIndex(where: { $0.id == activeSongId })
     }
 
     private var songStillExists: Bool {
-        resolvedSongIndex != nil || engine.currentSong.id == songId
+        resolvedSongIndex != nil || engine.currentSong.id == activeSongId
     }
 
     private var targetSong: Song {
@@ -155,7 +164,7 @@ public struct SongChartEditorSheetView: View {
     }
 
     private var headerBar: some View {
-        HStack {
+        HStack(spacing: 12) {
             HStack(spacing: 6) {
                 Circle()
                     .fill(isDirty ? Color(red: 0.98, green: 0.72, blue: 0.22) : Color(red: 0.35, green: 0.85, blue: 0.55))
@@ -164,16 +173,126 @@ public struct SongChartEditorSheetView: View {
                     .font(.system(size: 11, weight: .medium))
                     .foregroundColor(Color(white: 0.65))
             }
+            .fixedSize()
 
-            Spacer()
+            if engine.currentSetlist.songs.count > 1 {
+                setlistSongStrip
+            } else {
+                Spacer()
+            }
 
             Button("Done") { saveAndClose() }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
+                .fixedSize()
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
         .background(Color(red: 0.13, green: 0.14, blue: 0.16))
+    }
+
+    private var setlistSongStrip: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(Array(engine.currentSetlist.songs.enumerated()), id: \.element.id) { idx, song in
+                        let isActive = (song.id == activeSongId)
+                        let hasChart = songHasChart(song)
+                        let keyText = song.currentTransposedKey.trimmingCharacters(in: .whitespacesAndNewlines)
+
+                        Button(action: {
+                            switchToSong(song)
+                        }) {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(hasChart ? Color(red: 0.27, green: 0.79, blue: 0.43) : Color.white.opacity(0.22))
+                                    .frame(width: 6, height: 6)
+
+                                Text("\(idx + 1)")
+                                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                                    .foregroundColor(isActive ? Color(red: 0.61, green: 0.76, blue: 0.98) : Color(white: 0.56))
+
+                                Text(song.title)
+                                    .font(.system(size: 11.5, weight: isActive ? .semibold : .medium))
+                                    .foregroundColor(isActive ? .white : Color(white: 0.70))
+                                    .lineLimit(1)
+                                    .frame(maxWidth: 155, alignment: .leading)
+
+                                if !keyText.isEmpty && keyText != "—" {
+                                    Text(keyText)
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundColor(Color(red: 0.27, green: 0.76, blue: 0.98))
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Color(red: 0.27, green: 0.76, blue: 0.98).opacity(0.14))
+                                        .cornerRadius(4)
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .frame(height: 28)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .fill(isActive ? Color(red: 0.11, green: 0.45, blue: 0.91).opacity(0.24) : Color.white.opacity(0.04))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .stroke(isActive ? Color(red: 0.18, green: 0.51, blue: 0.97).opacity(0.75) : Color.white.opacity(0.08), lineWidth: 1)
+                            )
+                            .opacity(isActive ? 1.0 : 0.72)
+                        }
+                        .buttonStyle(.plain)
+                        .id(song.id)
+                    }
+                }
+                .padding(.horizontal, 14)
+            }
+            .mask(
+                HStack(spacing: 0) {
+                    LinearGradient(colors: [.clear, .black], startPoint: .leading, endPoint: .trailing)
+                        .frame(width: 10)
+                    Rectangle().fill(Color.black)
+                    LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+                        .frame(width: 10)
+                }
+            )
+            .onAppear {
+                DispatchQueue.main.async {
+                    proxy.scrollTo(activeSongId, anchor: .center)
+                }
+            }
+            .onChange(of: activeSongId) { newId in
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    proxy.scrollTo(newId, anchor: .center)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func songHasChart(_ song: Song) -> Bool {
+        song.chart != nil || !song.chartVariants.isEmpty || song.chartPdfData != nil
+    }
+
+    private func switchToSong(_ newSong: Song) {
+        guard newSong.id != activeSongId else { return }
+        autoSaveTask?.cancel()
+        autoSaveTask = nil
+        if isDirty || reparseTask != nil {
+            flushPendingReparse()
+            commitChartToEngine()
+        } else {
+            reparseTask?.cancel()
+            reparseTask = nil
+        }
+        activeSongId = newSong.id
+        selectedVariantId = nil
+        statusMessage = nil
+        cachedPdfPageImages = []
+        cachedPdfDataHash = 0
+        isDirty = false
+        lastSavedTargetLabel = "Auto-saved"
+        syncFromTargetSong()
+        onSongChanged?(targetSong)
     }
 
     private var variantStripBar: some View {
@@ -1768,7 +1887,7 @@ public struct SongChartEditorSheetView: View {
             engine.currentSetlist.songs[idx].normalizeChartVariants()
             _ = ChartWorkflowAssistant.propagateSectionBindingsAcrossArrangements(in: &engine.currentSetlist.songs[idx])
         }
-        if engine.currentSong.id == songId {
+        if engine.currentSong.id == activeSongId {
             engine.currentSong.chartVariants = nonEmptyVariants
             if nonEmptyVariants.isEmpty {
                 engine.currentSong.chart = nil

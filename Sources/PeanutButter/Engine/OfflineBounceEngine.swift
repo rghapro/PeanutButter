@@ -268,7 +268,7 @@ public final class OfflineBounceEngine {
         await withTaskGroup(of: (Int, [Float], [Float]).self) { group in
             for (idx, item) in preparedSongs.enumerated() {
                 group.addTask(priority: .userInitiated) {
-                    let anyTrackSoloed = padChannelSoloed || item.trackBuffers.contains { $0.track.isSoloed }
+                    let anyTrackSoloed = padChannelSoloed || item.trackBuffers.contains { $0.track.isIncluded && $0.track.isSoloed }
                     let anyBusSoloed = busSnapshots.contains { $0.isSoloed }
                     let resolveBus: (StemTrack) -> BusBounceSnapshot? = { track in
                         let assignedLower = track.assignedBusName.lowercased()
@@ -304,6 +304,7 @@ public final class OfflineBounceEngine {
                             return busMuted ? 0.0 : b.linearGain
                         },
                         gainProvider: { track in
+                            if !track.isIncluded { return 0.0 }
                             if track.role == .click && !includeClick { return 0.0 }
                             if track.role == .guide && !includeGuide { return 0.0 }
                             let trackMuted: Bool

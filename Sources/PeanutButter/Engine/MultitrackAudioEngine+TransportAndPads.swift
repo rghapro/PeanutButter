@@ -453,7 +453,7 @@ extension MultitrackAudioEngine {
             preRenderTranspose(forSongIndex: currentSongIndex + 1)
         }
         
-        let anyTrackSoloed = nextSongItems.contains { $0.track.isSoloed }
+        let anyTrackSoloed = nextSongItems.contains { $0.track.isIncluded && $0.track.isSoloed }
         let anyBusSoloed = busses.contains { $0.isSoloed }
         var currentAutoBusMuteNames = Set<String>()
         var currentAutoBusVolNames = Set<String>()
@@ -509,7 +509,7 @@ extension MultitrackAudioEngine {
                 busMuted = anyBusSoloed
             }
             
-            let effectiveMute = track.isSoloed ? (anyBusSoloed && busMuted) : (trackMuted || busMuted)
+            let effectiveMute = !track.isIncluded || (track.isSoloed ? (anyBusSoloed && busMuted) : (trackMuted || busMuted))
             var gain = effectiveMute ? 0.0 : track.linearGain
             if let b = bus {
                 let bLower = b.name.lowercased()
@@ -1494,6 +1494,132 @@ extension MultitrackAudioEngine {
         }
     }
     
+    public func selectableContentTracks(for song: Song) -> [StemTrack] {
+        let rawTracks: [StemTrack]
+        if song.id == currentSong.id && !tracks.isEmpty {
+            rawTracks = tracks
+        } else if let cached = songBuffersCache[song.id], !cached.isEmpty {
+            rawTracks = cached.map { $0.track }
+        } else if let backup = songTrackMetadataBackup[song.id], !backup.isEmpty {
+            rawTracks = backup
+        } else {
+            rawTracks = []
+        }
+        return rawTracks.filter { !Self.isClickTrack($0) && !Self.isGuideTrack($0) }
+    }
+
+    public func setTrackIncluded(trackId: UUID, forSongId songId: UUID, isIncluded: Bool) {
+        var didChange = false
+        let apply: (StemTrack) -> Void = { track in
+            guard !Self.isClickTrack(track) && !Self.isGuideTrack(track) else { return }
+            if track.isIncluded != isIncluded {
+                track.isIncluded = isIncluded
+                if !isIncluded {
+                    track.isSoloed = false
+                }
+                didChange = true
+            }
+        }
+
+        if songId == currentSong.id {
+            for track in tracks where track.id == trackId {
+                apply(track)
+            }
+        }
+        if let cached = songBuffersCache[songId] {
+            for (track, _) in cached where track.id == trackId {
+                apply(track)
+            }
+        }
+        if let backup = songTrackMetadataBackup[songId] {
+            for track in backup where track.id == trackId {
+                apply(track)
+            }
+        }
+
+        guard didChange else { return }
+        if songId == currentSong.id {
+            updateMatrix(persistBusRouting: false)
+            syncMixState()
+        } else if currentSongIndex + 1 < currentSetlist.songs.count,
+                  currentSetlist.songs[currentSongIndex + 1].id == songId {
+            syncMixState()
+        }
+        markSessionChanged()
+        objectWillChange.send()
+    }
+
+    public func setAllContentTracksIncluded(forSongId songId: UUID, isIncluded: Bool) {
+        var didChange = false
+        let apply: (StemTrack) -> Void = { track in
+            guard !Self.isClickTrack(track) && !Self.isGuideTrack(track) else { return }
+            if track.isIncluded != isIncluded {
+                track.isIncluded = isIncluded
+                if !isIncluded {
+                    track.isSoloed = false
+                }
+                didChange = true
+            }
+        }
+
+        if songId == currentSong.id {
+            for track in tracks { apply(track) }
+        }
+        if let cached = songBuffersCache[songId] {
+            for (track, _) in cached { apply(track) }
+        }
+        if let backup = songTrackMetadataBackup[songId] {
+            for track in backup { apply(track) }
+        }
+
+        guard didChange else { return }
+        if songId == currentSong.id {
+            updateMatrix(persistBusRouting: false)
+            syncMixState()
+        } else if currentSongIndex + 1 < currentSetlist.songs.count,
+                  currentSetlist.songs[currentSongIndex + 1].id == songId {
+            syncMixState()
+        }
+        markSessionChanged()
+        objectWillChange.send()
+    }
+
+    public func applyContentTrackInclusions(_ inclusions: [UUID: Bool], forSongId songId: UUID) {
+        var didChange = false
+        let apply: (StemTrack) -> Void = { track in
+            guard !Self.isClickTrack(track) && !Self.isGuideTrack(track) else { return }
+            guard let targetIncluded = inclusions[track.id] else { return }
+            if track.isIncluded != targetIncluded {
+                track.isIncluded = targetIncluded
+                if !targetIncluded {
+                    track.isSoloed = false
+                }
+                didChange = true
+            }
+        }
+
+        if songId == currentSong.id {
+            for track in tracks { apply(track) }
+        }
+        if let cached = songBuffersCache[songId] {
+            for (track, _) in cached { apply(track) }
+        }
+        if let backup = songTrackMetadataBackup[songId] {
+            for track in backup { apply(track) }
+        }
+
+        guard didChange else { return }
+        if songId == currentSong.id {
+            updateMatrix(persistBusRouting: false)
+            syncMixState()
+        } else if currentSongIndex + 1 < currentSetlist.songs.count,
+                  currentSetlist.songs[currentSongIndex + 1].id == songId {
+            syncMixState()
+        }
+        markSessionChanged()
+        objectWillChange.send()
+    }
+
     // MARK: - Song Transitions
     
     public func updateSongTransition(at index: Int, type: SongTransitionType) {
@@ -2451,7 +2577,7 @@ extension MultitrackAudioEngine {
         if targetSong.id == currentSong.id,
            let ct = tracks.first(where: { Self.isClickTrack($0) }),
            let ch = channels[ct.id] {
-            let anyTrackSoloed = channels.values.contains { $0.track.isSoloed } || padChannelSoloed
+            let anyTrackSoloed = channels.values.contains { $0.track.isIncluded && $0.track.isSoloed } || padChannelSoloed
             let anyBusSoloed = busses.contains { $0.isSoloed }
             let g = computeTrackOutputGain(track: ct, channel: ch, anyTrackSoloed: anyTrackSoloed, anyBusSoloed: anyBusSoloed)
             return (ct.id, g.gainL, g.gainR, g.outL, g.outR)
@@ -2482,7 +2608,7 @@ extension MultitrackAudioEngine {
         if targetSong.id == currentSong.id,
            let gt = tracks.first(where: { Self.isGuideTrack($0) }),
            let ch = channels[gt.id] {
-            let anyTrackSoloed = channels.values.contains { $0.track.isSoloed } || padChannelSoloed
+            let anyTrackSoloed = channels.values.contains { $0.track.isIncluded && $0.track.isSoloed } || padChannelSoloed
             let anyBusSoloed = busses.contains { $0.isSoloed }
             let g = computeTrackOutputGain(track: gt, channel: ch, anyTrackSoloed: anyTrackSoloed, anyBusSoloed: anyBusSoloed)
             return (gt.id, g.gainL, g.gainR, g.outL, g.outR)

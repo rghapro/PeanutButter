@@ -140,7 +140,8 @@ public struct MainView: View {
                                                 EmptyFaderStripPlaceholderView()
                                             }
                                         } else {
-                                            ForEach(Array(engine.tracks.enumerated()), id: \.element.id) { index, track in
+                                            let visibleTracks = engine.tracks.filter { $0.isIncluded }
+                                            ForEach(Array(visibleTracks.enumerated()), id: \.element.id) { index, track in
                                                 ChannelStripView(
                                                     track: track,
                                                     engine: engine,
@@ -2720,17 +2721,18 @@ public struct MainView: View {
     
     private func busAssignedItemsCount(for bus: AudioBus) -> Int {
         let lower = bus.name.lowercased()
+        let visibleTracks = engine.tracks.filter { $0.isIncluded }
         if lower == "click" {
-            let clickTracks = engine.tracks.filter { $0.assignedBusName.lowercased() == "click" }
+            let clickTracks = visibleTracks.filter { $0.assignedBusName.lowercased() == "click" }
             return 4 + clickTracks.count
         } else if lower == "guide" {
-            let guideTracks = engine.tracks.filter { $0.assignedBusName.lowercased() == "guide" }
+            let guideTracks = visibleTracks.filter { $0.assignedBusName.lowercased() == "guide" }
             return engine.visibleGuideSubChannels.count + guideTracks.count
         } else if lower == "pad" {
-            let padTracks = engine.tracks.filter { $0.assignedBusName.lowercased() == "pad" }
+            let padTracks = visibleTracks.filter { $0.assignedBusName.lowercased() == "pad" }
             return 1 + padTracks.count
         } else {
-            return engine.tracks.filter { $0.assignedBusName.lowercased() == lower }.count
+            return visibleTracks.filter { $0.assignedBusName.lowercased() == lower }.count
         }
     }
     
@@ -2770,10 +2772,11 @@ public struct MainView: View {
     @ViewBuilder
     private func busAssignedChannelsTray(for bus: AudioBus) -> some View {
         let busNameLower = bus.name.lowercased()
+        let visibleTracks = engine.tracks.filter { $0.isIncluded }
         
         if busNameLower == "click" {
             // Click stem tracks + Click subdivisions tray
-            let clickTracks = engine.tracks.filter { $0.assignedBusName.lowercased() == "click" }
+            let clickTracks = visibleTracks.filter { $0.assignedBusName.lowercased() == "click" }
             ForEach(Array(clickTracks.enumerated()), id: \.element.id) { index, track in
                 ChannelStripView(
                     track: track,
@@ -2798,7 +2801,7 @@ public struct MainView: View {
             ClickSubdivisionChannelStripView(subdivision: .sixteenth, engine: engine)
                 .transition(.asymmetric(insertion: .opacity.combined(with: .move(edge: .leading)), removal: .opacity.combined(with: .move(edge: .leading))))
         } else if busNameLower == "guide" {
-            let guideTracks = engine.tracks.filter { $0.assignedBusName.lowercased() == "guide" }
+            let guideTracks = visibleTracks.filter { $0.assignedBusName.lowercased() == "guide" }
             ForEach(Array(guideTracks.enumerated()), id: \.element.id) { index, track in
                 ChannelStripView(
                     track: track,
@@ -2823,7 +2826,7 @@ public struct MainView: View {
             }
         } else if busNameLower == "pad" {
             // Pad stem tracks + Pad Channel strip feeding into Pad Bus
-            let padTracks = engine.tracks.filter { $0.assignedBusName.lowercased() == "pad" }
+            let padTracks = visibleTracks.filter { $0.assignedBusName.lowercased() == "pad" }
             ForEach(Array(padTracks.enumerated()), id: \.element.id) { index, track in
                 ChannelStripView(
                     track: track,
@@ -2845,7 +2848,7 @@ public struct MainView: View {
                     removal: .opacity.combined(with: .move(edge: .leading))
                 ))
         } else {
-            let assignedTracks = engine.tracks.filter { $0.assignedBusName.lowercased() == busNameLower }
+            let assignedTracks = visibleTracks.filter { $0.assignedBusName.lowercased() == busNameLower }
             if assignedTracks.isEmpty {
                 emptyBusTrayPlaceholder(busName: bus.name)
                     .transition(.asymmetric(

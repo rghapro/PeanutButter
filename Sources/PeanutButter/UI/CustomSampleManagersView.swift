@@ -36,6 +36,7 @@ public struct CustomClickSampleManagerSheet: View {
                         .font(.system(size: 11))
                         .foregroundColor(Color(white: 0.65))
                 }
+                .fixedSize(horizontal: false, vertical: true)
                 Spacer()
                 Button("Done") {
                     library.stopPreview()
@@ -110,6 +111,15 @@ public struct CustomClickSampleManagerSheet: View {
                                                     .foregroundColor(Color(white: 0.58))
                                             }
                                             Spacer()
+                                            if pack.isBundled {
+                                                Text("DEV")
+                                                    .font(.system(size: 9, weight: .bold))
+                                                    .foregroundColor(Color(red: 0.98, green: 0.72, blue: 0.25))
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 2)
+                                                    .background(Color(red: 0.98, green: 0.72, blue: 0.25).opacity(0.16))
+                                                    .cornerRadius(4)
+                                            }
                                             if library.defaultClickSound.customPackId == pack.id {
                                                 Text("DEF")
                                                     .font(.system(size: 9, weight: .bold))
@@ -150,7 +160,7 @@ public struct CustomClickSampleManagerSheet: View {
                             Button("Rename") {
                                 library.renameClickPack(id: pack.id, newName: editingPackName)
                             }
-                            .disabled(editingPackName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || editingPackName == pack.name)
+                            .disabled(pack.isBundled || editingPackName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || editingPackName == pack.name)
                             
                             Spacer()
                             
@@ -163,7 +173,8 @@ public struct CustomClickSampleManagerSheet: View {
                                 Image(systemName: "trash")
                             }
                             .buttonStyle(.bordered)
-                            .help("Delete this custom click pack")
+                            .disabled(pack.isBundled)
+                            .help(pack.isBundled ? "Dev-only bundled pack (read-only)" : "Delete this custom click pack")
                         }
                         
                         HStack(spacing: 8) {
@@ -230,7 +241,7 @@ public struct CustomClickSampleManagerSheet: View {
                 .background(Color(red: 0.12, green: 0.13, blue: 0.16))
             }
         }
-        .frame(width: 580, height: 390)
+        .frame(width: 780, height: 520)
         .background(Color(red: 0.11, green: 0.12, blue: 0.14))
         .cornerRadius(12)
         .overlay(
@@ -257,7 +268,7 @@ public struct CustomClickSampleManagerSheet: View {
                     .font(.system(size: 10))
                     .foregroundColor(Color(white: 0.55))
             }
-            .frame(width: 155, alignment: .leading)
+            .frame(width: 175, alignment: .leading)
             
             VStack(alignment: .leading, spacing: 1) {
                 if let file = assigned {
@@ -265,11 +276,13 @@ public struct CustomClickSampleManagerSheet: View {
                         .font(.system(size: 11, weight: .medium))
                         .foregroundColor(Color(red: 0.35, green: 0.90, blue: 0.65))
                         .lineLimit(1)
+                        .truncationMode(.middle)
                 } else if let fb = resolvedURL {
                     Text("Fallback: \(fb.lastPathComponent)")
                         .font(.system(size: 11))
                         .foregroundColor(Color(white: 0.60))
                         .lineLimit(1)
+                        .truncationMode(.middle)
                 } else {
                     Text("Unassigned (Synth fallback)")
                         .font(.system(size: 11))
@@ -300,6 +313,8 @@ public struct CustomClickSampleManagerSheet: View {
             }
             .buttonStyle(.bordered)
             .font(.system(size: 11))
+            .fixedSize()
+            .disabled(pack.isBundled)
             
             if assigned != nil {
                 Button(action: {
@@ -311,6 +326,7 @@ public struct CustomClickSampleManagerSheet: View {
                         .font(.system(size: 10))
                 }
                 .buttonStyle(.bordered)
+                .disabled(pack.isBundled)
                 .help("Remove sample from \(subdivision.rawValue)")
             }
         }
@@ -923,10 +939,12 @@ public struct CustomGuideSampleManagerSheet: View {
                     ? Color(red: 0.0, green: 0.68, blue: 0.88)
                     : Color(red: 0.36, green: 0.50, blue: 0.96)
                 Button(action: { onSelect(kind) }) {
-                    Text(kind == .directional ? "Directional" : "Song Section")
+                    Text(kind.shortLabel)
                         .font(.system(size: 10, weight: isSelected ? .bold : .medium))
                         .foregroundColor(isSelected ? .white : Color(white: 0.62))
-                        .padding(.horizontal, 7)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .padding(.horizontal, 8)
                         .padding(.vertical, 3.5)
                         .background(isSelected ? activeColor : Color.clear)
                         .cornerRadius(4)
@@ -937,6 +955,7 @@ public struct CustomGuideSampleManagerSheet: View {
         .padding(2)
         .background(Color.white.opacity(0.06))
         .cornerRadius(5)
+        .fixedSize()
     }
 
     @ViewBuilder
@@ -954,9 +973,10 @@ public struct CustomGuideSampleManagerSheet: View {
                     .lineLimit(1)
                 if let file = assignedFile {
                     Text(file)
-                        .font(.system(size: 10))
+                        .font(.system(size: 10.5))
                         .foregroundColor(Color(red: 0.35, green: 0.90, blue: 0.65))
                         .lineLimit(1)
+                        .truncationMode(.middle)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -986,6 +1006,7 @@ public struct CustomGuideSampleManagerSheet: View {
             }
             .buttonStyle(.bordered)
             .font(.system(size: 11))
+            .fixedSize()
 
             if assignedFile != nil {
                 Button(action: {
@@ -1012,23 +1033,25 @@ public struct CustomGuideSampleManagerSheet: View {
         let currentKind = pack.cueKind(forNormalizedPhrase: phraseKey)
         
         HStack(spacing: 8) {
-            Text(label)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundColor(.white)
-                .frame(width: 120, alignment: .leading)
-            
-            if let file = assignedFile {
-                Text(file)
-                    .font(.system(size: 11))
-                    .foregroundColor(Color(red: 0.35, green: 0.90, blue: 0.65))
+            VStack(alignment: .leading, spacing: 1) {
+                Text(label)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.white)
                     .lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
-                Text("Uses Fallback Voice")
-                    .font(.system(size: 11))
-                    .foregroundColor(Color(white: 0.48))
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                if let file = assignedFile {
+                    Text(file)
+                        .font(.system(size: 10.5))
+                        .foregroundColor(Color(red: 0.35, green: 0.90, blue: 0.65))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                } else {
+                    Text("Uses Fallback Voice")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(Color(white: 0.48))
+                        .lineLimit(1)
+                }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             if assignedFile != nil && !isCountIn {
                 cueKindSelectorPill(selectedKind: currentKind) { newKind in
@@ -1057,6 +1080,7 @@ public struct CustomGuideSampleManagerSheet: View {
             }
             .buttonStyle(.bordered)
             .font(.system(size: 11))
+            .fixedSize()
             
             if assignedFile != nil {
                 Button(action: {

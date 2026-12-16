@@ -170,6 +170,7 @@ public struct ChannelStripView: View {
     @State private var isLongPressed: Bool = false
     @State private var isShowingClickOptions: Bool = false
     @State private var isShowingGuideOptions: Bool = false
+    @State private var isShowingBusPicker: Bool = false
     @State private var didCommandResetFader: Bool = false
     @State private var isNormalDragFader: Bool = false
     
@@ -178,6 +179,10 @@ public struct ChannelStripView: View {
     private let capWidth: CGFloat = 42
     public var isInTray: Bool = false
     
+    private var isSetlistSongMapEditMode: Bool {
+        engine.isEditDrawerOpen && engine.selectedEditDrawerItem == .setlistSongMap
+    }
+
     private var isClick: Bool {
         track.role == .click || StemCategory.category(for: track.name, role: track.role) == .click
     }
@@ -428,8 +433,12 @@ public struct ChannelStripView: View {
                     cornerRadius: 4,
                     badgeOffset: CGPoint(x: 6, y: -6),
                     action: {
-                        track.isMuted.toggle()
-                        onParametersChanged()
+                        if isSetlistSongMapEditMode {
+                            isShowingBusPicker = true
+                        } else {
+                            track.isMuted.toggle()
+                            onParametersChanged()
+                        }
                     }
                 ) {
                     ZStack {
@@ -447,6 +456,12 @@ public struct ChannelStripView: View {
                         .padding(.horizontal, 3)
                     }
                     .frame(width: (isClick || isGuide) && !isMapping ? 42 : 76, height: 24)
+                }
+                .help(isSetlistSongMapEditMode && !isMapping ? "Select Bus (\(track.assignedBusName))" : "Mute / Unmute \(displayedTrackName)")
+                .popover(isPresented: $isShowingBusPicker, arrowEdge: .top) {
+                    TrackBusSelectionPopoverView(track: track, engine: engine) {
+                        isShowingBusPicker = false
+                    }
                 }
                 
                 if (isClick || isGuide) && !isMapping {
@@ -858,5 +873,118 @@ public struct PanBalanceControlView: View {
                 }
         )
         .help("Pan / Balance: \(panText) (Double-click or ⌘-click to center)")
+    }
+}
+
+private struct TrackBusSelectionPopoverView: View {
+    @ObservedObject var track: StemTrack
+    @ObservedObject var engine: MultitrackAudioEngine
+    let onDismiss: () -> Void
+
+    @State private var pendingBusName: String
+
+    init(track: StemTrack, engine: MultitrackAudioEngine, onDismiss: @escaping () -> Void) {
+        self.track = track
+        self.engine = engine
+        self.onDismiss = onDismiss
+        let matched = engine.busses.first {
+            $0.name.caseInsensitiveCompare(track.assignedBusName) == .orderedSame
+        }?.name ?? track.assignedBusName
+        _pendingBusName = State(initialValue: matched)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundColor(Color(red: 0.25, green: 0.65, blue: 1.0))
+                        .frame(width: 24, height: 24)
+                        .background(Color.white.opacity(0.08))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                Text("Select Bus")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(.white)
+
+                Spacer()
+
+                Button(action: commitSelection) {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 24, height: 24)
+                        .background(Color(red: 0.14, green: 0.56, blue: 0.98))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+
+            Divider().background(Color.white.opacity(0.10))
+
+            VStack(spacing: 0) {
+                ForEach(Array(engine.busses.enumerated()), id: \.element.id) { idx, bus in
+                    let isSelected = bus.name.caseInsensitiveCompare(pendingBusName) == .orderedSame
+                    Button(action: {
+                        pendingBusName = bus.name
+                    }) {
+                        HStack {
+                            Text(bus.name)
+                                .font(.system(size: 12.5, weight: .regular))
+                                .foregroundColor(.white)
+                            Spacer()
+                            if isSelected {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 11.5, weight: .bold))
+                                    .foregroundColor(Color(red: 0.20, green: 0.58, blue: 0.98))
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6.5)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if idx < engine.busses.count - 1 {
+                        Divider()
+                            .background(Color.white.opacity(0.08))
+                            .padding(.leading, 12)
+                    }
+                }
+            }
+            .padding(.bottom, 4)
+        }
+        .frame(width: 220)
+        .background(Color(red: 0.13, green: 0.14, blue: 0.16))
+        .presentationBackground(Color(red: 0.13, green: 0.14, blue: 0.16))
+    }
+
+    private func commitSelection() {
+        if track.assignedBusName.caseInsensitiveCompare(pendingBusName) != .orderedSame {
+            track.assignedBusName = pendingBusName
+            let activeSongId = engine.currentSong.id
+            if let cached = engine.songBuffersCache[activeSongId] {
+                for (cachedTrack, _) in cached where cachedTrack.id == track.id {
+                    cachedTrack.assignedBusName = pendingBusName
+                }
+            }
+            if let backup = engine.songTrackMetadataBackup[activeSongId] {
+                for backupTrack in backup where backupTrack.id == track.id {
+                    backupTrack.assignedBusName = pendingBusName
+                }
+            }
+            engine.updateMatrix(persistBusRouting: false)
+            engine.syncMixState()
+            engine.markSessionChanged()
+            engine.objectWillChange.send()
+        }
+        onDismiss()
     }
 }

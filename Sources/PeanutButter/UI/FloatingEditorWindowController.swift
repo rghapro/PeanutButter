@@ -90,6 +90,10 @@ public final class FloatingEditorWindowController: NSObject, NSWindowDelegate {
         window.makeKeyAndOrderFront(nil)
     }
 
+    public func updateTitle(key: String, title: String) {
+        entries[key]?.window.title = title
+    }
+
     public func windowWillClose(_ notification: Notification) {
         guard let closingWindow = notification.object as? NSWindow else { return }
         if let matchedKey = entries.first(where: { $0.value.window === closingWindow })?.key {
@@ -108,9 +112,17 @@ public final class FloatingEditorWindowController: NSObject, NSWindowDelegate {
             minSize: NSSize(width: 860, height: 520),
             autosaveName: "PeanutButter.ChordProEditorWindow.v4"
         ) {
-            SongChartEditorSheetView(engine: engine, songId: songId) {
-                shared.close(key: chordProEditorWindowKey)
-            }
+            SongChartEditorSheetView(
+                engine: engine,
+                songId: songId,
+                onSongChanged: { newSong in
+                    let keySuffix = newSong.currentTransposedKey.isEmpty ? "" : " (Key \(newSong.currentTransposedKey))"
+                    shared.updateTitle(key: chordProEditorWindowKey, title: "Chord Chart - \(newSong.title)\(keySuffix)")
+                },
+                onDismiss: {
+                    shared.close(key: chordProEditorWindowKey)
+                }
+            )
             .id("\(song.id.uuidString)-\(song.chart?.revisionHash ?? "none")")
         }
     }

@@ -1376,7 +1376,7 @@ public final class RemoteControlServer: ObservableObject {
             )
         }
 
-        let tracks = engine.tracks.map { track in
+        let tracks = engine.tracks.filter { $0.isIncluded }.map { track in
             RemoteTrackInfo(
                 id: track.id.uuidString,
                 name: track.name,
@@ -1537,7 +1537,7 @@ public final class RemoteControlServer: ObservableObject {
             : [quantize(engine.padMeterPeakL), quantize(engine.padMeterPeakR)]
 
         var tracksDict: [String: [Int]] = [:]
-        for track in engine.tracks {
+        for track in engine.tracks where track.isIncluded {
             if track.isMuted { continue }
             let l = quantize(track.peakLevelLeft)
             let r = quantize(track.peakLevelRight)

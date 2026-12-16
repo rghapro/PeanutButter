@@ -20,6 +20,7 @@ public struct SongMenuPopoverView: View {
         case keySelection
         case tempoSelection
         case padSelection
+        case trackSelection
     }
     
     @State private var stagedSong: Song?
@@ -32,6 +33,7 @@ public struct SongMenuPopoverView: View {
     @State private var pendingPreserveVocalFormants: Bool
     @State private var pendingTempoBPM: Double
     @State private var pendingArrangementId: UUID?
+    @State private var pendingTrackInclusion: [UUID: Bool]
     @State private var isHoveringTempoWheel: Bool = false
     @State private var scrollWheelMonitor: Any? = nil
     @State private var scrollWheelAccumulator: CGFloat = 0.0
@@ -85,6 +87,8 @@ public struct SongMenuPopoverView: View {
         _pendingPreserveVocalFormants = State(initialValue: s.preserveVocalFormants)
         _pendingTempoBPM = State(initialValue: (s.bpm * 100.0).rounded() / 100.0)
         _pendingArrangementId = State(initialValue: s.activeArrangementId)
+        let selectable = engine.selectableContentTracks(for: s)
+        _pendingTrackInclusion = State(initialValue: Dictionary(uniqueKeysWithValues: selectable.map { ($0.id, $0.isIncluded) }))
     }
     
     private var isPreAddMode: Bool {
@@ -181,6 +185,17 @@ public struct SongMenuPopoverView: View {
                             .padding(.horizontal, 14)
                             .padding(.vertical, 12)
                     }
+
+                case .trackSelection:
+                    trackSelectionSubmenuHeader
+                    Divider().background(Color(white: 0.18))
+                    ScrollView(showsIndicators: true) {
+                        trackSelectionSubmenuContent
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                    }
+                    Divider().background(Color(white: 0.18))
+                    trackSelectionSubmenuFooter
                 }
             }
         }
@@ -256,6 +271,9 @@ public struct SongMenuPopoverView: View {
         if pendingArrangementId != targetSong.activeArrangementId {
             engine.selectArrangement(id: pendingArrangementId, forSongIndex: idx)
         }
+        if trackSelectionChanged {
+            engine.applyContentTrackInclusions(pendingTrackInclusion, forSongId: targetSong.id)
+        }
         let formantChanged = pendingPreserveVocalFormants != targetSong.preserveVocalFormants
         let transposeChanged = pendingTransposeSemitones != targetSong.transposeSemitones
         let tempoChanged = abs(pendingTempoBPM - targetSong.bpm) > 0.005
@@ -269,6 +287,16 @@ public struct SongMenuPopoverView: View {
         }
         onClose()
     }
+
+    private func isTrackPendingIncluded(_ track: StemTrack) -> Bool {
+        pendingTrackInclusion[track.id] ?? track.isIncluded
+    }
+
+    private var trackSelectionChanged: Bool {
+        engine.selectableContentTracks(for: targetSong).contains { track in
+            isTrackPendingIncluded(track) != track.isIncluded
+        }
+    }
     
     private var hasPendingMainChanges: Bool {
         guard !isPreAddMode else { return false }
@@ -276,7 +304,7 @@ public struct SongMenuPopoverView: View {
         let formantChanged = pendingPreserveVocalFormants != targetSong.preserveVocalFormants
         let transposeChanged = pendingTransposeSemitones != targetSong.transposeSemitones
         let tempoChanged = abs(pendingTempoBPM - targetSong.bpm) > 0.005
-        return arrangementChanged || formantChanged || transposeChanged || tempoChanged
+        return arrangementChanged || formantChanged || transposeChanged || tempoChanged || trackSelectionChanged
     }
 
     // MARK: - Headers
@@ -464,6 +492,121 @@ public struct SongMenuPopoverView: View {
         }
     }
     
+    private var trackSelectionSubmenuHeader: some View {
+        HStack {
+            Button(action: {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    currentScreen = .main
+                }
+            }) {
+                HStack(spacing: 4) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text("Back")
+                        .font(.system(size: 14, weight: .regular))
+                }
+                .foregroundColor(Color(red: 0.25, green: 0.65, blue: 1.0))
+            }
+            .buttonStyle(.plain)
+
+            Spacer()
+
+            Text("Tracks")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundColor(.white)
+
+            Spacer()
+
+            HStack(spacing: 4) {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 13, weight: .semibold))
+                Text("Back")
+                    .font(.system(size: 14, weight: .regular))
+            }
+            .opacity(0)
+            .allowsHitTesting(false)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+    }
+
+    private var trackSelectionSubmenuContent: some View {
+        let selectableTracks = engine.selectableContentTracks(for: targetSong)
+        let includedCount = selectableTracks.filter { isTrackPendingIncluded($0) }.count
+        let countLabel = includedCount == selectableTracks.count
+            ? "\(selectableTracks.count) Tracks"
+            : "\(includedCount) of \(selectableTracks.count) Tracks"
+
+        return VStack(alignment: .leading, spacing: 6) {
+            Text(countLabel)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundColor(Color(white: 0.52))
+                .padding(.horizontal, 4)
+
+            if selectableTracks.isEmpty {
+                Text("No selectable tracks available.")
+                    .font(.system(size: 12.5))
+                    .foregroundColor(Color(white: 0.48))
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 24)
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(selectableTracks.enumerated()), id: \.element.id) { idx, track in
+                        let isIncluded = isTrackPendingIncluded(track)
+                        Button(action: {
+                            pendingTrackInclusion[track.id] = !isIncluded
+                        }) {
+                            HStack(spacing: 10) {
+                                Text(track.name)
+                                    .font(.system(size: 13, weight: .regular))
+                                    .foregroundColor(isIncluded ? .white : Color(white: 0.55))
+                                    .lineLimit(1)
+                                Spacer()
+                                Image(systemName: isIncluded ? "checkmark.circle.fill" : "circle")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundColor(isIncluded ? Color(red: 0.18, green: 0.54, blue: 0.98) : Color(white: 0.35))
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        if idx < selectableTracks.count - 1 {
+                            Divider()
+                                .background(Color(white: 0.18))
+                                .padding(.leading, 14)
+                        }
+                    }
+                }
+                .background(cardBackground)
+                .cornerRadius(10)
+            }
+        }
+    }
+
+    private var trackSelectionSubmenuFooter: some View {
+        let selectableTracks = engine.selectableContentTracks(for: targetSong)
+        let includedCount = selectableTracks.filter { isTrackPendingIncluded($0) }.count
+        let shouldSelectAll = includedCount == 0
+
+        return Button(action: {
+            for track in selectableTracks {
+                pendingTrackInclusion[track.id] = shouldSelectAll
+            }
+        }) {
+            Text(shouldSelectAll ? "Select All" : "Deselect All")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundColor(Color(red: 0.25, green: 0.65, blue: 1.0))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(selectableTracks.isEmpty)
+        .background(Color(red: 0.10, green: 0.11, blue: 0.13))
+    }
+
     private var keySubmenuHeader: some View {
         HStack {
             Button(action: {
@@ -687,35 +830,48 @@ public struct SongMenuPopoverView: View {
             }
             
             // 2. CONTENT SECTION
+            let selectableTracks = engine.selectableContentTracks(for: targetSong)
+            let includedTrackCount = selectableTracks.filter { isTrackPendingIncluded($0) }.count
             let trackSummaryText: String = {
-                if targetSong.id == engine.currentSong.id {
-                    let count = engine.tracks.count
-                    return count == 0 ? "None" : "All (\(count))"
+                if selectableTracks.isEmpty {
+                    return isPreAddMode ? "All" : "None"
                 }
-                if let cached = engine.songBuffersCache[targetSong.id], !cached.isEmpty {
-                    return "All (\(cached.count))"
+                if includedTrackCount == selectableTracks.count {
+                    return "All"
                 }
-                if let backup = engine.songTrackMetadataBackup[targetSong.id], !backup.isEmpty {
-                    return "All (\(backup.count))"
+                if includedTrackCount == 0 {
+                    return "None"
                 }
-                return isPreAddMode ? "All" : "None"
+                return "\(includedTrackCount) of \(selectableTracks.count)"
             }()
 
             VStack(alignment: .leading, spacing: 5) {
                 sectionHeader("CONTENT")
                 
                 VStack(spacing: 0) {
-                    HStack {
-                        Text("Tracks")
-                            .font(.system(size: 13, weight: .regular))
-                            .foregroundColor(.white)
-                        Spacer()
-                        Text(trackSummaryText)
-                            .font(.system(size: 13, weight: .regular))
-                            .foregroundColor(Color(white: 0.55))
+                    Button(action: {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            currentScreen = .trackSelection
+                        }
+                    }) {
+                        HStack {
+                            Text("Tracks")
+                                .font(.system(size: 13, weight: .regular))
+                                .foregroundColor(.white)
+                            Spacer()
+                            Text(trackSummaryText)
+                                .font(.system(size: 13, weight: .regular))
+                                .foregroundColor(Color(white: 0.55))
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(Color(white: 0.42))
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 11)
+                        .contentShape(Rectangle())
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 11)
+                    .buttonStyle(.plain)
+                    .disabled(selectableTracks.isEmpty)
                 }
                 .background(cardBackground)
                 .cornerRadius(10)

@@ -17,6 +17,7 @@ public struct TrackFileMetadata: Codable, Sendable {
     public var isMuted: Bool
     public var isSoloed: Bool
     public var isSoloSafe: Bool
+    public var isIncluded: Bool
     public var routing: OutputRoutingOption
     public var assignedBusName: String
     public var includeInWaveform: Bool
@@ -36,6 +37,7 @@ public struct TrackFileMetadata: Codable, Sendable {
         isMuted: Bool = false,
         isSoloed: Bool = false,
         isSoloSafe: Bool = false,
+        isIncluded: Bool = true,
         routing: OutputRoutingOption = .mainOut,
         assignedBusName: String = "Tracks",
         includeInWaveform: Bool = true,
@@ -54,6 +56,7 @@ public struct TrackFileMetadata: Codable, Sendable {
         self.isMuted = isMuted
         self.isSoloed = isSoloed
         self.isSoloSafe = isSoloSafe
+        self.isIncluded = isIncluded
         self.routing = routing
         self.assignedBusName = assignedBusName
         self.includeInWaveform = includeInWaveform
@@ -66,7 +69,7 @@ public struct TrackFileMetadata: Codable, Sendable {
     
     enum CodingKeys: String, CodingKey {
         case id, name, role, relativeAudioPath, volume, pan, isMuted, isSoloed
-        case isSoloSafe, routing, assignedBusName, includeInWaveform, duration
+        case isSoloSafe, isIncluded, routing, assignedBusName, includeInWaveform, duration
         case waveformPeaksData, relativeTransposedAudioPath, transposedSemitones
     }
     
@@ -81,6 +84,7 @@ public struct TrackFileMetadata: Codable, Sendable {
         self.isMuted = (try container.decodeIfPresent(Bool.self, forKey: .isMuted)) ?? false
         self.isSoloed = (try container.decodeIfPresent(Bool.self, forKey: .isSoloed)) ?? false
         self.isSoloSafe = (try container.decodeIfPresent(Bool.self, forKey: .isSoloSafe)) ?? false
+        self.isIncluded = (try container.decodeIfPresent(Bool.self, forKey: .isIncluded)) ?? true
         self.routing = (try container.decodeIfPresent(OutputRoutingOption.self, forKey: .routing)) ?? .mainOut
         self.assignedBusName = (try container.decodeIfPresent(String.self, forKey: .assignedBusName)) ?? "Tracks"
         self.includeInWaveform = (try container.decodeIfPresent(Bool.self, forKey: .includeInWaveform)) ?? true
@@ -1991,7 +1995,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
                         tm = TrackFileMetadata(
                             id: tm.id, name: tm.name, role: tm.role,
                             relativeAudioPath: cloudStemRelativePath(songId: meta.id, trackId: tm.id),
-                            volume: tm.volume, pan: tm.pan, isMuted: tm.isMuted, isSoloed: tm.isSoloed, isSoloSafe: tm.isSoloSafe,
+                            volume: tm.volume, pan: tm.pan, isMuted: tm.isMuted, isSoloed: tm.isSoloed, isSoloSafe: tm.isSoloSafe, isIncluded: tm.isIncluded,
                             routing: tm.routing, assignedBusName: tm.assignedBusName, includeInWaveform: tm.includeInWaveform,
                             duration: tm.duration, waveformPeaksData: nil,
                             relativeTransposedAudioPath: nil, transposedSemitones: tm.transposedSemitones,
@@ -2004,7 +2008,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
                         tm = TrackFileMetadata(
                             id: tm.id, name: tm.name, role: tm.role,
                             relativeAudioPath: "stems/\(filename)",
-                            volume: tm.volume, pan: tm.pan, isMuted: tm.isMuted, isSoloed: tm.isSoloed, isSoloSafe: tm.isSoloSafe,
+                            volume: tm.volume, pan: tm.pan, isMuted: tm.isMuted, isSoloed: tm.isSoloed, isSoloSafe: tm.isSoloSafe, isIncluded: tm.isIncluded,
                             routing: tm.routing, assignedBusName: tm.assignedBusName, includeInWaveform: tm.includeInWaveform,
                             duration: tm.duration, waveformPeaksData: nil,
                             relativeTransposedAudioPath: nil, transposedSemitones: tm.transposedSemitones,
@@ -2091,7 +2095,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
                             updatedTracks.append(TrackFileMetadata(
                                 id: tm.id, name: tm.name, role: tm.role,
                                 relativeAudioPath: cloudStemRelativePath(songId: songEntry.id, trackId: tm.id),
-                                volume: tm.volume, pan: tm.pan, isMuted: tm.isMuted, isSoloed: tm.isSoloed, isSoloSafe: tm.isSoloSafe,
+                                volume: tm.volume, pan: tm.pan, isMuted: tm.isMuted, isSoloed: tm.isSoloed, isSoloSafe: tm.isSoloSafe, isIncluded: tm.isIncluded,
                                 routing: tm.routing, assignedBusName: tm.assignedBusName, includeInWaveform: tm.includeInWaveform,
                                 duration: tm.duration, waveformPeaksData: nil,
                                 relativeTransposedAudioPath: nil, transposedSemitones: tm.transposedSemitones,
@@ -2104,7 +2108,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
                             updatedTracks.append(TrackFileMetadata(
                                 id: tm.id, name: tm.name, role: tm.role,
                                 relativeAudioPath: "songs/\(destFolderName)/stems/\(filename)",
-                                volume: tm.volume, pan: tm.pan, isMuted: tm.isMuted, isSoloed: tm.isSoloed, isSoloSafe: tm.isSoloSafe,
+                                volume: tm.volume, pan: tm.pan, isMuted: tm.isMuted, isSoloed: tm.isSoloed, isSoloSafe: tm.isSoloSafe, isIncluded: tm.isIncluded,
                                 routing: tm.routing, assignedBusName: tm.assignedBusName, includeInWaveform: tm.includeInWaveform,
                                 duration: tm.duration, waveformPeaksData: nil,
                                 relativeTransposedAudioPath: nil, transposedSemitones: tm.transposedSemitones,
@@ -2325,6 +2329,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
                 isMuted: track.isMuted,
                 isSoloed: track.isSoloed,
                 isSoloSafe: track.isSoloSafe,
+                isIncluded: track.isIncluded,
                 routing: track.routing,
                 assignedBusName: track.assignedBusName,
                 includeInWaveform: track.includeInWaveform,
@@ -2570,6 +2575,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
                 isMuted: tm.isMuted,
                 isSoloed: tm.isSoloed,
                 isSoloSafe: tm.isSoloSafe,
+                isIncluded: tm.isIncluded,
                 routing: tm.routing,
                 assignedBusName: tm.assignedBusName,
                 includeInWaveform: tm.includeInWaveform
@@ -2929,6 +2935,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
                     isMuted: track.isMuted,
                     isSoloed: track.isSoloed,
                     isSoloSafe: track.isSoloSafe,
+                    isIncluded: track.isIncluded,
                     routing: track.routing,
                     assignedBusName: track.assignedBusName,
                     includeInWaveform: track.includeInWaveform,
@@ -3324,6 +3331,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
                     isMuted: tm.isMuted,
                     isSoloed: tm.isSoloed,
                     isSoloSafe: tm.isSoloSafe,
+                    isIncluded: tm.isIncluded,
                     routing: tm.routing,
                     assignedBusName: tm.assignedBusName,
                     includeInWaveform: tm.includeInWaveform
@@ -3766,6 +3774,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
                         isMuted: tm.isMuted,
                         isSoloed: tm.isSoloed,
                         isSoloSafe: tm.isSoloSafe,
+                        isIncluded: tm.isIncluded,
                         routing: tm.routing,
                         assignedBusName: tm.assignedBusName,
                         includeInWaveform: tm.includeInWaveform
@@ -3850,6 +3859,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
                             isMuted: tm.isMuted,
                             isSoloed: tm.isSoloed,
                             isSoloSafe: tm.isSoloSafe,
+                            isIncluded: tm.isIncluded,
                             routing: tm.routing,
                             assignedBusName: tm.assignedBusName,
                             includeInWaveform: tm.includeInWaveform
@@ -3980,6 +3990,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
                     isMuted: tm.isMuted,
                     isSoloed: tm.isSoloed,
                     isSoloSafe: tm.isSoloSafe,
+                    isIncluded: tm.isIncluded,
                     routing: tm.routing,
                     assignedBusName: tm.assignedBusName,
                     includeInWaveform: tm.includeInWaveform
@@ -5588,7 +5599,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
                                 tm = TrackFileMetadata(
                                     id: tm.id, name: tm.name, role: tm.role,
                                     relativeAudioPath: self.cloudStemRelativePath(songId: meta.id, trackId: tm.id),
-                                    volume: tm.volume, pan: tm.pan, isMuted: tm.isMuted, isSoloed: tm.isSoloed, isSoloSafe: tm.isSoloSafe,
+                                    volume: tm.volume, pan: tm.pan, isMuted: tm.isMuted, isSoloed: tm.isSoloed, isSoloSafe: tm.isSoloSafe, isIncluded: tm.isIncluded,
                                     routing: tm.routing, assignedBusName: tm.assignedBusName, includeInWaveform: tm.includeInWaveform,
                                     duration: tm.duration, waveformPeaksData: tm.waveformPeaksData,
                                     relativeTransposedAudioPath: nil, transposedSemitones: tm.transposedSemitones,

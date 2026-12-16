@@ -300,7 +300,7 @@ public final class MultitrackAudioEngine: ObservableObject {
     /// Applies a single track's volume directly to the audio render state without rebuilding the full matrix (used by Remote sliders).
     public func applyDirectTrackVolume(_ track: StemTrack) {
         guard let channel = channels[track.id] else { return }
-        let anyTrackSoloed = channels.values.contains { $0.track.isSoloed } || padChannelSoloed
+        let anyTrackSoloed = channels.values.contains { $0.track.isIncluded && $0.track.isSoloed } || padChannelSoloed
         let anyBusSoloed = busses.contains { $0.isSoloed }
         let res = computeTrackOutputGain(
             track: track,
@@ -322,6 +322,7 @@ public final class MultitrackAudioEngine: ObservableObject {
     public func tracksWithBuffersForBounce(song: Song) -> [(track: StemTrack, buffer: AVAudioPCMBuffer)] {
         if song.id == currentSong.id {
             return tracks.compactMap { track in
+                guard track.isIncluded else { return nil }
                 if let buf = channels[track.id]?.buffer ?? pristineMasterBuffers[track.id] {
                     return (track, buf)
                 }
@@ -331,8 +332,9 @@ public final class MultitrackAudioEngine: ObservableObject {
         rehydrateEvictedSongBuffersIfNeeded(for: song)
         let transformed = cachedTransformedBuffers(for: song)
         if let cached = songBuffersCache[song.id] {
-            return cached.map { (track, rawBuf) in
-                (track, transformed?[track.id] ?? rawBuf)
+            return cached.compactMap { (track, rawBuf) in
+                guard track.isIncluded else { return nil }
+                return (track, transformed?[track.id] ?? rawBuf)
             }
         }
         return []
@@ -2164,7 +2166,7 @@ public final class MultitrackAudioEngine: ObservableObject {
         }
 
         let clickTrack = tracks.first { $0.isClickTrackCached }
-        let anyTrackSoloed = channels.values.contains { $0.track.isSoloed } || padChannelSoloed
+        let anyTrackSoloed = channels.values.contains { $0.track.isIncluded && $0.track.isSoloed } || padChannelSoloed
         let anyBusSoloed = busses.contains { $0.isSoloed }
         let clickBus = busses.first { $0.name.caseInsensitiveCompare("Click") == .orderedSame }
         let trackMuted: Bool = {
@@ -2892,7 +2894,7 @@ public final class MultitrackAudioEngine: ObservableObject {
             }
         }
         guard let channel = channels[track.id] else { return }
-        let anyTrackSoloed = channels.values.contains { $0.track.isSoloed } || padChannelSoloed
+        let anyTrackSoloed = channels.values.contains { $0.track.isIncluded && $0.track.isSoloed } || padChannelSoloed
         let anyBusSoloed = busses.contains { $0.isSoloed }
         let result = computeTrackOutputGain(
             track: track,
@@ -2905,7 +2907,7 @@ public final class MultitrackAudioEngine: ObservableObject {
 
     /// Fast-path gain update for all tracks routed to a single bus during live bus fader dragging.
     public func updateSingleBusGain(_ bus: AudioBus) {
-        let anyTrackSoloed = channels.values.contains { $0.track.isSoloed } || padChannelSoloed
+        let anyTrackSoloed = channels.values.contains { $0.track.isIncluded && $0.track.isSoloed } || padChannelSoloed
         let anyBusSoloed = busses.contains { $0.isSoloed }
         let targetBusLower = bus.name.lowercased()
         var gainsToUpdate: [UUID: (gainL: Float, gainR: Float, outL: Int, outR: Int)] = [:]
@@ -2963,7 +2965,7 @@ public final class MultitrackAudioEngine: ObservableObject {
             busMuted = anyBusSoloed
         }
 
-        let effectiveMute = track.isSoloed ? (anyBusSoloed && busMuted) : (trackMuted || busMuted)
+        let effectiveMute = !track.isIncluded || (track.isSoloed ? (anyBusSoloed && busMuted) : (trackMuted || busMuted))
 
         var gain = effectiveMute ? 0.0 : track.linearGain
         if let b = bus {
@@ -3007,7 +3009,7 @@ public final class MultitrackAudioEngine: ObservableObject {
     /// Updates real-time stem channel gains in `mixState` without encoding bus presets to UserDefaults
     /// or firing `engine.objectWillChange.send()`, keeping `WaveformTimelineView` and `MainView` untouched.
     func updateAllNonPadTrackGainsFastPath() {
-        let anyTrackSoloed = channels.values.contains { $0.track.isSoloed } || padChannelSoloed
+        let anyTrackSoloed = channels.values.contains { $0.track.isIncluded && $0.track.isSoloed } || padChannelSoloed
         let anyBusSoloed = busses.contains { $0.isSoloed }
         var gainsToUpdate: [UUID: (gainL: Float, gainR: Float, outL: Int, outR: Int)] = [:]
         gainsToUpdate.reserveCapacity(channels.count)
@@ -3029,7 +3031,7 @@ public final class MultitrackAudioEngine: ObservableObject {
     }
 
     public func updateMatrix(persistBusRouting: Bool = true) {
-        let anyTrackSoloed = channels.values.contains { $0.track.isSoloed } || padChannelSoloed
+        let anyTrackSoloed = channels.values.contains { $0.track.isIncluded && $0.track.isSoloed } || padChannelSoloed
         let anyBusSoloed = busses.contains { $0.isSoloed }
         
         var gainsToUpdate: [UUID: (gainL: Float, gainR: Float, outL: Int, outR: Int)] = [:]

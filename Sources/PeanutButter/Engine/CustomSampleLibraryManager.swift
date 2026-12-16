@@ -14,6 +14,46 @@ public struct CustomClickPack: Identifiable, Codable, Hashable, Sendable {
     public var eighthFile: String?
     public var sixteenthFile: String?
     public var isCloud: Bool
+    public var isBundled: Bool = false
+
+    public init(
+        id: String,
+        name: String,
+        folderPath: String,
+        accentFile: String? = nil,
+        quarterFile: String? = nil,
+        eighthFile: String? = nil,
+        sixteenthFile: String? = nil,
+        isCloud: Bool,
+        isBundled: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.folderPath = folderPath
+        self.accentFile = accentFile
+        self.quarterFile = quarterFile
+        self.eighthFile = eighthFile
+        self.sixteenthFile = sixteenthFile
+        self.isCloud = isCloud
+        self.isBundled = isBundled
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, folderPath, accentFile, quarterFile, eighthFile, sixteenthFile, isCloud, isBundled
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        folderPath = try c.decode(String.self, forKey: .folderPath)
+        accentFile = try c.decodeIfPresent(String.self, forKey: .accentFile)
+        quarterFile = try c.decodeIfPresent(String.self, forKey: .quarterFile)
+        eighthFile = try c.decodeIfPresent(String.self, forKey: .eighthFile)
+        sixteenthFile = try c.decodeIfPresent(String.self, forKey: .sixteenthFile)
+        isCloud = try c.decode(Bool.self, forKey: .isCloud)
+        isBundled = try c.decodeIfPresent(Bool.self, forKey: .isBundled) ?? false
+    }
     
     public var folderURL: URL {
         URL(fileURLWithPath: folderPath, isDirectory: true)
@@ -667,6 +707,23 @@ public final class CustomSampleLibraryManager: ObservableObject, @unchecked Send
                 loadedClicks.append(pack)
             }
         }
+        #if DEBUG
+        if !isIsolatedForTesting {
+            var devClickDirs: [URL] = []
+            if let resURL = Bundle.main.resourceURL {
+                devClickDirs.append(resURL.appendingPathComponent("Audio/Click", isDirectory: true))
+            }
+            devClickDirs.append(URL(fileURLWithPath: "Sources/PeanutButter/Resources/Audio/Click", isDirectory: true))
+            for devDir in devClickDirs {
+                let existingIds = Set(loadedClicks.map { $0.id })
+                let existingNames = Set(loadedClicks.map { $0.name.lowercased() })
+                for pack in scanBundledDevClickDirectory(devDir)
+                where !existingIds.contains(pack.id) && !existingNames.contains(pack.name.lowercased()) {
+                    loadedClicks.append(pack)
+                }
+            }
+        }
+        #endif
         loadedClicks.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         
         loadedGuides.append(contentsOf: scanGuideDirectory(localGuideSamplesDirectory, isCloud: false, isBundled: false))
@@ -723,6 +780,74 @@ public final class CustomSampleLibraryManager: ObservableObject, @unchecked Send
         lock.withLock { guidePackIndex[id] }
     }
     
+    #if DEBUG
+    private func scanBundledDevClickDirectory(_ directory: URL) -> [CustomClickPack] {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+
+        let supportedExts: Set<String> = ["wav", "m4a", "mp3", "aiff", "aif"]
+        struct GroupFiles {
+            var accent: String?
+            var quarter: String?
+            var eighth: String?
+            var sixteenth: String?
+        }
+        var grouped: [String: GroupFiles] = [:]
+
+        for fileURL in files.sorted(by: { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }) {
+            let ext = fileURL.pathExtension.lowercased()
+            guard supportedExts.contains(ext) else { continue }
+            let stem = fileURL.deletingPathExtension().lastPathComponent
+            let cleanStem = stem
+                .replacingOccurrences(of: "New Click -", with: "", options: .caseInsensitive)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let dashIdx = cleanStem.lastIndex(of: "-") else { continue }
+            let packName = String(cleanStem[..<dashIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let subToken = String(cleanStem[cleanStem.index(after: dashIdx)...])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            guard !packName.isEmpty else { continue }
+
+            var entry = grouped[packName] ?? GroupFiles()
+            switch subToken {
+            case "accent", "accents":
+                entry.accent = fileURL.lastPathComponent
+            case "quarter", "quarters":
+                entry.quarter = fileURL.lastPathComponent
+            case "eighth", "eighths":
+                entry.eighth = fileURL.lastPathComponent
+            case "sixteenth", "sixteenths":
+                entry.sixteenth = fileURL.lastPathComponent
+            default:
+                break
+            }
+            grouped[packName] = entry
+        }
+
+        return grouped.keys.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }.compactMap { name in
+            guard let files = grouped[name] else { return nil }
+            let slug = name.lowercased().replacingOccurrences(of: " ", with: "_")
+            return CustomClickPack(
+                id: "dev_bundled_\(slug)",
+                name: name,
+                folderPath: directory.path,
+                accentFile: files.accent,
+                quarterFile: files.quarter,
+                eighthFile: files.eighth,
+                sixteenthFile: files.sixteenth,
+                isCloud: false,
+                isBundled: true
+            )
+        }
+    }
+    #endif
+
     private func scanClickDirectory(_ root: URL, isCloud: Bool) -> [CustomClickPack] {
         let fm = FileManager.default
         guard let subdirs = try? fm.contentsOfDirectory(
@@ -982,7 +1107,7 @@ public final class CustomSampleLibraryManager: ObservableObject, @unchecked Send
     
     @discardableResult
     public func setClickSubdivisionFile(packId: String, subdivision: ClickSubdivision, sourceURL: URL?) -> Bool {
-        guard var pack = clickPack(forId: packId) else { return false }
+        guard var pack = clickPack(forId: packId), !pack.isBundled else { return false }
         let fm = FileManager.default
         try? fm.createDirectory(at: pack.folderURL, withIntermediateDirectories: true)
         
@@ -1018,14 +1143,14 @@ public final class CustomSampleLibraryManager: ObservableObject, @unchecked Send
     
     public func renameClickPack(id: String, newName: String) {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, var pack = clickPack(forId: id) else { return }
+        guard !trimmed.isEmpty, var pack = clickPack(forId: id), !pack.isBundled else { return }
         pack.name = trimmed
         writeClickManifest(pack)
         refreshPacks()
     }
     
     public func deleteClickPack(id: String) {
-        guard let pack = clickPack(forId: id) else { return }
+        guard let pack = clickPack(forId: id), !pack.isBundled else { return }
         AudioSampleBank.shared.invalidateCachedBuffers(matchingPathPrefix: pack.folderPath)
         try? FileManager.default.removeItem(at: pack.folderURL)
         if defaultClickSound.customPackId == id {

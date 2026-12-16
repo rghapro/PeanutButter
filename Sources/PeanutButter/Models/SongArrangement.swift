@@ -298,6 +298,7 @@ public struct ArrangementTrackMixState: Hashable, Sendable, Codable {
     public var pan: Float
     public var isMuted: Bool
     public var isSoloSafe: Bool
+    public var isIncluded: Bool
 
     public init(
         trackId: UUID,
@@ -305,7 +306,8 @@ public struct ArrangementTrackMixState: Hashable, Sendable, Codable {
         volume: Float,
         pan: Float,
         isMuted: Bool,
-        isSoloSafe: Bool = false
+        isSoloSafe: Bool = false,
+        isIncluded: Bool = true
     ) {
         self.trackId = trackId
         self.trackName = trackName
@@ -313,6 +315,22 @@ public struct ArrangementTrackMixState: Hashable, Sendable, Codable {
         self.pan = pan
         self.isMuted = isMuted
         self.isSoloSafe = isSoloSafe
+        self.isIncluded = isIncluded
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case trackId, trackName, volume, pan, isMuted, isSoloSafe, isIncluded
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        trackId = try c.decode(UUID.self, forKey: .trackId)
+        trackName = try c.decode(String.self, forKey: .trackName)
+        volume = try c.decode(Float.self, forKey: .volume)
+        pan = try c.decode(Float.self, forKey: .pan)
+        isMuted = try c.decode(Bool.self, forKey: .isMuted)
+        isSoloSafe = try c.decodeIfPresent(Bool.self, forKey: .isSoloSafe) ?? false
+        isIncluded = try c.decodeIfPresent(Bool.self, forKey: .isIncluded) ?? true
     }
 }
 

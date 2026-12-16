@@ -82,6 +82,7 @@ public final class StemTrack: Identifiable, ObservableObject, @unchecked Sendabl
     @Published public var isMuted: Bool = false
     @Published public var isSoloed: Bool = false
     @Published public var isSoloSafe: Bool = false
+    @Published public var isIncluded: Bool = true
     @Published public var routing: OutputRoutingOption = .mainOut
     @Published public var assignedBusName: String = "Tracks"
     
@@ -109,6 +110,7 @@ public final class StemTrack: Identifiable, ObservableObject, @unchecked Sendabl
         isMuted: Bool = false,
         isSoloed: Bool = false,
         isSoloSafe: Bool = false,
+        isIncluded: Bool = true,
         routing: OutputRoutingOption? = nil,
         assignedBusName: String? = nil,
         includeInWaveform: Bool? = nil
@@ -134,6 +136,7 @@ public final class StemTrack: Identifiable, ObservableObject, @unchecked Sendabl
         self.isMuted = isMuted
         self.isSoloed = isSoloed
         self.isSoloSafe = isSoloSafe
+        self.isIncluded = isIncluded
         self.routing = routing ?? (resolvedRole == .click ? .clickOut : resolvedRole == .guide ? .guideOut : .mainOut)
         self.assignedBusName = assignedBusName ?? StemTrack.autoAssignBus(for: name)
         
