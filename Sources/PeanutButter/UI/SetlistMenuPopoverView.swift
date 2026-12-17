@@ -7,9 +7,32 @@ public enum SetlistNavScreen {
     case newSetlist
     case saveAsNew
     case setlistDetail
+    case editSetlistInfo
     case setlistsBrowser
     case librarySetlistDetail
     case exportReference
+    case exportPractice
+}
+
+private enum SetlistTimeCategory: String, CaseIterable {
+    case upcoming = "Upcoming"
+    case past = "Past"
+}
+
+private enum SetlistSortField: String, CaseIterable {
+    case date = "Date"
+    case serviceType = "Service Type"
+    case alphabetical = "Alphabetical"
+    case lastModified = "Last Modified"
+
+    var shortLabel: String {
+        switch self {
+        case .date: return "Date"
+        case .serviceType: return "Service"
+        case .alphabetical: return "A-Z"
+        case .lastModified: return "Edited"
+        }
+    }
 }
 
 public struct SetlistMenuPopoverView: View {
@@ -18,8 +41,12 @@ public struct SetlistMenuPopoverView: View {
     
     @ObservedObject private var library = LibraryBrowserManager.shared
     @State private var currentScreen: SetlistNavScreen = .main
+    @State private var isNavigatingForward: Bool = true
     @State private var setlistSearchText: String = ""
     @State private var setlistSourceFilter: LibrarySourceFilter = .all
+    @State private var setlistTimeCategory: SetlistTimeCategory = .upcoming
+    @State private var setlistSortField: SetlistSortField = .date
+    @State private var setlistSortAscending: Bool = true
     
     // New Setlist form state (Photo 1)
     @State private var newSetlistName: String = ""
@@ -34,9 +61,14 @@ public struct SetlistMenuPopoverView: View {
         return Calendar.current.date(from: comp) ?? Date()
     }()
     
+    // Edit Setlist Info form state
+    @State private var editSetlistName: String = ""
+    @State private var editSetlistDate: Date = Date()
+    @State private var editSetlistServiceType: String = ""
+    @State private var editSetlistTime: Date = Date()
+    @State private var isHoveringCurrentSetlistHeader: Bool = false
+
     // Dialog & alert state
-    @State private var showingRenameAlert: Bool = false
-    @State private var setlistRenameText: String = ""
     @State private var showingDeleteConfirmation: Bool = false
     @State private var showingDeleteSetlistAlert: Bool = false
     @State private var selectedLibrarySetlist: SetlistLibraryItem? = nil
@@ -63,76 +95,67 @@ public struct SetlistMenuPopoverView: View {
     @State private var pendingCloudUpdateAlert: CloudUpdateAlertPayload? = nil
     @State private var showCloudUpdateConfirmAlert: Bool = false
     @State private var isFetchingCloudUpdateAlert: Bool = false
-    @State private var isPreparingPracticeExport: Bool = false
-    @State private var practiceExportStatus: PracticePrepareStatus? = nil
+    @State private var exportPracticeToCloud: Bool = true
+    @State private var exportPracticeToLocal: Bool = false
+    @State private var exportPracticeSelectedSongIds: Set<UUID> = []
+    @State private var exportPracticeResultMessage: String? = nil
     
     public init(engine: MultitrackAudioEngine, onDismiss: @escaping () -> Void) {
         self.engine = engine
         self.onDismiss = onDismiss
     }
     
+    private func navigate(to screen: SetlistNavScreen, forward: Bool) {
+        isNavigatingForward = forward
+        withAnimation(PopoverSlideNavigation.animation) {
+            currentScreen = screen
+        }
+    }
+
+    @ViewBuilder
+    private func slidePage<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        content()
+            .popoverSlidePage(
+                background: Color(red: 0.12, green: 0.13, blue: 0.14),
+                forward: isNavigatingForward
+            )
+    }
+
     public var body: some View {
-        Group {
+        ZStack {
             switch currentScreen {
             case .main:
-                mainSetlistsView
+                slidePage { mainSetlistsView }
             case .newSetlist:
-                newSetlistView
+                slidePage { newSetlistView }
             case .saveAsNew:
-                saveAsNewView
+                slidePage { saveAsNewView }
             case .setlistDetail:
-                setlistDetailView
+                slidePage { setlistDetailView }
+            case .editSetlistInfo:
+                slidePage { editSetlistInfoView }
             case .setlistsBrowser:
-                setlistsBrowserView
+                slidePage { setlistsBrowserView }
             case .librarySetlistDetail:
-                librarySetlistDetailView
+                slidePage { librarySetlistDetailView }
             case .exportReference:
-                OfflineBounceSheetView(
-                    engine: engine,
-                    initialMode: .sessionReference,
-                    lockMode: true,
-                    embeddedInPopover: true
-                ) {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        currentScreen = .main
+                slidePage {
+                    OfflineBounceSheetView(
+                        engine: engine,
+                        initialMode: .sessionReference,
+                        lockMode: true,
+                        embeddedInPopover: true
+                    ) {
+                        navigate(to: .main, forward: false)
                     }
                 }
+            case .exportPractice:
+                slidePage { exportPracticeView }
             }
         }
-        .frame(width: 325, height: 460)
+        .frame(width: 325, height: 496)
         .background(Color(red: 0.12, green: 0.13, blue: 0.14))
-        .overlay {
-            if isPreparingPracticeExport {
-                ZStack {
-                    Color.black.opacity(0.60)
-                    VStack(spacing: 10) {
-                        ProgressView(
-                            value: Double(practiceExportStatus?.completedSongs ?? 0),
-                            total: Double(max(1, practiceExportStatus?.totalSongs ?? 1))
-                        )
-                        .progressViewStyle(.linear)
-                        .tint(Color(red: 0.30, green: 0.88, blue: 0.98))
-                        Text("Preparing Practice Bundle...")
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundColor(.white)
-                        if let songTitle = practiceExportStatus?.currentSongTitle, !songTitle.isEmpty {
-                            Text(songTitle)
-                                .font(.system(size: 11.5))
-                                .foregroundColor(Color(white: 0.72))
-                                .lineLimit(1)
-                        }
-                    }
-                    .padding(18)
-                    .frame(width: 260)
-                    .background(Color(red: 0.16, green: 0.17, blue: 0.19))
-                    .cornerRadius(10)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10)
-                            .stroke(Color.white.opacity(0.12), lineWidth: 1)
-                    )
-                }
-            }
-        }
+        .clipped()
         .background(
             Color.clear
                 .alert("Cloud Update Available", isPresented: $showCloudUpdateConfirmAlert, presenting: pendingCloudUpdateAlert) { payload in
@@ -291,9 +314,7 @@ public struct SetlistMenuPopoverView: View {
                             newSetlistName = ""
                             newSetlistDate = Date()
                             newSetlistServiceType = ""
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                currentScreen = .newSetlist
-                            }
+                            navigate(to: .newSetlist, forward: true)
                         }
                         
                         rowDivider
@@ -302,9 +323,7 @@ public struct SetlistMenuPopoverView: View {
                         Button(action: {
                             setlistSearchText = ""
                             library.refreshSetlists()
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                currentScreen = .setlistsBrowser
-                            }
+                            navigate(to: .setlistsBrowser, forward: true)
                         }) {
                             HStack(spacing: 8) {
                                 Text("Open Setlist")
@@ -343,9 +362,7 @@ public struct SetlistMenuPopoverView: View {
                         
                         // Current Setlist Card (Navigates to Photo 2 submenu)
                         Button(action: {
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                currentScreen = .setlistDetail
-                            }
+                            navigate(to: .setlistDetail, forward: true)
                         }) {
                             HStack(spacing: 12) {
                                 // Thumbnail (2x2 grid or fallback icon)
@@ -443,9 +460,7 @@ public struct SetlistMenuPopoverView: View {
                             let baseName = engine.currentSetlist.name.trimmingCharacters(in: .whitespacesAndNewlines)
                             saveAsNewName = baseName.isEmpty ? "Untitled Session" : "\(baseName) Copy"
                             saveAsNewNotes = ""
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                currentScreen = .saveAsNew
-                            }
+                            navigate(to: .saveAsNew, forward: true)
                         }
 
                         switch currentSetlistLocation {
@@ -482,15 +497,17 @@ public struct SetlistMenuPopoverView: View {
 
                         // Export Session Reference Track (5.3A)
                         menuRow(title: "Export Reference Track...", showChevron: true) {
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                currentScreen = .exportReference
-                            }
+                            navigate(to: .exportReference, forward: true)
                         }
 
                         rowDivider
 
-                        menuRow(title: "Export Practice Bundle (.jellypractice)...", showChevron: false) {
-                            startPracticeBundleExport()
+                        menuRow(title: "Export Practice Bundle...", showChevron: true) {
+                            exportPracticeResultMessage = nil
+                            exportPracticeToCloud = library.isCloudConnected
+                            exportPracticeToLocal = !library.isCloudConnected
+                            exportPracticeSelectedSongIds = Set(engine.currentSetlist.songs.filter { !$0.skipInJellyCharts }.map(\.id))
+                            navigate(to: .exportPractice, forward: true)
                         }
                     }
                     .background(Color(red: 0.16, green: 0.17, blue: 0.18))
@@ -563,9 +580,7 @@ public struct SetlistMenuPopoverView: View {
         return VStack(spacing: 0) {
             HStack {
                 Button(action: {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        currentScreen = .main
-                    }
+                    navigate(to: .main, forward: false)
                 }) {
                     HStack(spacing: 4) {
                         Image(systemName: "chevron.left")
@@ -681,9 +696,7 @@ public struct SetlistMenuPopoverView: View {
             // Header: < Back (left), New Setlist (center), Create (right)
             HStack {
                 Button(action: {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        currentScreen = .main
-                    }
+                    navigate(to: .main, forward: false)
                 }) {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 14, weight: .bold))
@@ -741,24 +754,7 @@ public struct SetlistMenuPopoverView: View {
                         rowDivider
                         
                         // 2. Date Row
-                        HStack {
-                            Text("Date")
-                                .font(.system(size: 13.5))
-                                .foregroundColor(.white)
-                            
-                            Spacer()
-                            
-                            DatePicker(
-                                "",
-                                selection: $newSetlistDate,
-                                displayedComponents: [.date]
-                            )
-                            .datePickerStyle(.compact)
-                            .labelsHidden()
-                            .colorScheme(.dark)
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
+                        InlineSetlistDatePickerRow(selectedDate: $newSetlistDate)
                     }
                     .background(Color(red: 0.16, green: 0.17, blue: 0.18))
                     
@@ -835,6 +831,185 @@ public struct SetlistMenuPopoverView: View {
         )
         onDismiss()
     }
+
+    // MARK: - 2b. Edit Setlist Info View
+
+    private func openEditSetlistInfo() {
+        editSetlistName = engine.currentSetlist.name
+        let baseDate = engine.currentSetlist.scheduledDate ?? engine.currentSetlist.date
+        editSetlistDate = baseDate
+
+        var resolvedTime = baseDate
+        if let rawTime = engine.currentSetlist.serviceTime?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawTime.isEmpty,
+           rawTime.lowercased() != "none" {
+            let posixFormatter = DateFormatter()
+            posixFormatter.locale = Locale(identifier: "en_US_POSIX")
+            posixFormatter.dateFormat = "h:mm a"
+
+            let fallbackFormatter = DateFormatter()
+            fallbackFormatter.dateFormat = "h:mm a"
+
+            if let parsedTime = posixFormatter.date(from: rawTime) ?? fallbackFormatter.date(from: rawTime) {
+                let calendar = Calendar.current
+                let timeComps = calendar.dateComponents([.hour, .minute], from: parsedTime)
+                var dateComps = calendar.dateComponents([.year, .month, .day], from: baseDate)
+                dateComps.hour = timeComps.hour
+                dateComps.minute = timeComps.minute
+                if let merged = calendar.date(from: dateComps) {
+                    resolvedTime = merged
+                }
+            }
+        }
+        editSetlistTime = resolvedTime
+        editSetlistServiceType = engine.currentSetlist.serviceType ?? ""
+
+        navigate(to: .editSetlistInfo, forward: true)
+    }
+
+    private var editSetlistInfoView: some View {
+        VStack(spacing: 0) {
+            // Header: < Back (left), Setlist Info (center), Save (right)
+            HStack {
+                Button(action: {
+                    navigate(to: .setlistDetail, forward: false)
+                }) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(Color(red: 0.28, green: 0.68, blue: 0.98))
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                Text("Setlist Info")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundColor(.white)
+
+                Spacer()
+
+                let isSaveEnabled = !editSetlistName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                Button(action: {
+                    saveSetlistInfoAction()
+                }) {
+                    Text("Save")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(isSaveEnabled ? Color(red: 0.28, green: 0.68, blue: 0.98) : Color(white: 0.40))
+                }
+                .buttonStyle(.plain)
+                .disabled(!isSaveEnabled)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
+            Divider()
+                .background(Color.white.opacity(0.12))
+
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 0) {
+                    // Form fields card
+                    VStack(spacing: 0) {
+                        // 1. Name Row
+                        HStack {
+                            Text("Name")
+                                .font(.system(size: 13.5))
+                                .foregroundColor(.white)
+
+                            Spacer()
+
+                            TextField("Setlist Name", text: $editSetlistName)
+                                .font(.system(size: 13.5))
+                                .multilineTextAlignment(.trailing)
+                                .textFieldStyle(.plain)
+                                .foregroundColor(.white)
+                                .frame(maxWidth: 180)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 11)
+
+                        rowDivider
+
+                        // 2. Date Row
+                        InlineSetlistDatePickerRow(selectedDate: $editSetlistDate)
+                    }
+                    .background(Color(red: 0.16, green: 0.17, blue: 0.18))
+
+                    // Service Type & Service Times Group
+                    VStack(spacing: 0) {
+                        // 3. Service Type Row
+                        HStack {
+                            Text("Service Type")
+                                .font(.system(size: 13.5))
+                                .foregroundColor(.white)
+
+                            Spacer()
+
+                            TextField("None", text: $editSetlistServiceType)
+                                .font(.system(size: 13.5))
+                                .multilineTextAlignment(.trailing)
+                                .textFieldStyle(.plain)
+                                .foregroundColor(editSetlistServiceType.isEmpty ? Color(white: 0.5) : Color(red: 0.28, green: 0.68, blue: 0.98))
+                                .frame(maxWidth: 150)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 11)
+
+                        rowDivider
+
+                        // 4. Service Times Row (12-hour AM/PM clock)
+                        HStack {
+                            Text("Service Times")
+                                .font(.system(size: 13.5))
+                                .foregroundColor(.white)
+
+                            Spacer()
+
+                            DatePicker(
+                                "",
+                                selection: $editSetlistTime,
+                                displayedComponents: [.hourAndMinute]
+                            )
+                            .datePickerStyle(.compact)
+                            .labelsHidden()
+                            .colorScheme(.dark)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                    }
+                    .background(Color(red: 0.16, green: 0.17, blue: 0.18))
+                    .padding(.top, 16)
+                }
+            }
+        }
+    }
+
+    private func saveSetlistInfoAction() {
+        let name = editSetlistName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+
+        let calendar = Calendar.current
+        let timeComps = calendar.dateComponents([.hour, .minute], from: editSetlistTime)
+        var dateComps = calendar.dateComponents([.year, .month, .day], from: editSetlistDate)
+        dateComps.hour = timeComps.hour
+        dateComps.minute = timeComps.minute
+        let mergedDate = calendar.date(from: dateComps) ?? editSetlistDate
+
+        let tf = DateFormatter()
+        tf.dateFormat = "h:mm a"
+        let timeString = tf.string(from: editSetlistTime)
+
+        let trimmedServiceType = editSetlistServiceType.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        engine.currentSetlist.name = name
+        engine.currentSetlist.date = mergedDate
+        engine.currentSetlist.scheduledDate = mergedDate
+        engine.currentSetlist.serviceTime = timeString
+        engine.currentSetlist.serviceType = trimmedServiceType.isEmpty ? nil : trimmedServiceType
+        engine.markSessionChanged()
+        engine.objectWillChange.send()
+
+        navigate(to: .setlistDetail, forward: false)
+    }
     
     // MARK: - 3. Current Setlist Detail View (Matching Photo 2)
     
@@ -843,9 +1018,7 @@ public struct SetlistMenuPopoverView: View {
             // Header: < Back (left), Setlist (center)
             HStack {
                 Button(action: {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        currentScreen = .main
-                    }
+                    navigate(to: .main, forward: false)
                 }) {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 14, weight: .bold))
@@ -875,45 +1048,45 @@ public struct SetlistMenuPopoverView: View {
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 0) {
                     // Top Card: Artwork + Setlist Name + User Date/Time + Songs Count
-                    HStack(spacing: 12) {
-                        setlistThumbnail
-                        
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Text(engine.currentSetlist.name.isEmpty ? "Untitled Setlist" : engine.currentSetlist.name)
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundColor(.white)
-                                    .lineLimit(1)
+                    Button(action: openEditSetlistInfo) {
+                        HStack(spacing: 12) {
+                            setlistThumbnail
+                            
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(engine.currentSetlist.name.isEmpty ? "Untitled Setlist" : engine.currentSetlist.name)
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundColor(.white)
+                                        .lineLimit(1)
 
-                                storageLocationBadge(currentSetlistLocation)
+                                    storageLocationBadge(currentSetlistLocation)
+                                }
+                                
+                                Text(engine.currentSetlist.formattedUserDateTime)
+                                    .font(.system(size: 10.5))
+                                    .foregroundColor(Color(white: 0.6))
+                                    .lineLimit(1)
+                                
+                                Text("\(engine.currentSetlist.songs.count) Songs • \(engine.currentSetlist.formattedDuration)")
+                                    .font(.system(size: 10.5))
+                                    .foregroundColor(Color(white: 0.6))
+                                    .lineLimit(1)
                             }
                             
-                            Text(engine.currentSetlist.formattedUserDateTime)
-                                .font(.system(size: 10.5))
-                                .foregroundColor(Color(white: 0.6))
-                                .lineLimit(1)
+                            Spacer()
                             
-                            Text("\(engine.currentSetlist.songs.count) Songs • \(engine.currentSetlist.formattedDuration)")
-                                .font(.system(size: 10.5))
-                                .foregroundColor(Color(white: 0.6))
-                                .lineLimit(1)
-                        }
-                        
-                        Spacer()
-                        
-                        Button(action: {
-                            setlistRenameText = engine.currentSetlist.name
-                            showingRenameAlert = true
-                        }) {
                             Image(systemName: "square.and.pencil")
                                 .font(.system(size: 13))
-                                .foregroundColor(Color(white: 0.50))
+                                .foregroundColor(isHoveringCurrentSetlistHeader ? Color(red: 0.28, green: 0.68, blue: 0.98) : Color(white: 0.50))
                         }
-                        .buttonStyle(.plain)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .background(isHoveringCurrentSetlistHeader ? Color(red: 0.20, green: 0.21, blue: 0.23) : Color(red: 0.16, green: 0.17, blue: 0.18))
+                        .contentShape(Rectangle())
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-                    .background(Color(red: 0.16, green: 0.17, blue: 0.18))
+                    .buttonStyle(.plain)
+                    .onHover { isHoveringCurrentSetlistHeader = $0 }
+                    .help("Edit Setlist Info")
                     
                     // SONGS Section Header
                     Text("SONGS")
@@ -1018,17 +1191,6 @@ public struct SetlistMenuPopoverView: View {
                 }
             }
         }
-        .alert("Rename Setlist", isPresented: $showingRenameAlert) {
-            TextField("Setlist Name", text: $setlistRenameText)
-            Button("Cancel", role: .cancel) { }
-            Button("Rename") {
-                let trimmed = setlistRenameText.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    engine.currentSetlist.name = trimmed
-                    engine.markSessionChanged()
-                }
-            }
-        }
         .alert("Delete Setlist?", isPresented: $showingDeleteSetlistAlert) {
             Button("Cancel", role: .cancel) { }
             Button("Delete", role: .destructive) {
@@ -1042,9 +1204,7 @@ public struct SetlistMenuPopoverView: View {
                     }
                 }
                 engine.newSession(name: "New Setlist")
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    currentScreen = .main
-                }
+                navigate(to: .main, forward: false)
             }
         } message: {
             Text("Are you sure you want to delete '\(engine.currentSetlist.name)'? This action cannot be undone.")
@@ -1203,7 +1363,7 @@ public struct SetlistMenuPopoverView: View {
     
     // MARK: - 4. Saved Setlists Browser (~/Library/Application Support/PeanutButter/Setlists/)
 
-    private var filteredLibrarySetlists: [SetlistLibraryItem] {
+    private var baseFilteredLibrarySetlists: [SetlistLibraryItem] {
         let bySource: [SetlistLibraryItem]
         switch setlistSourceFilter {
         case .all:
@@ -1215,16 +1375,105 @@ public struct SetlistMenuPopoverView: View {
         }
         let q = setlistSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return bySource }
-        return bySource.filter { $0.name.lowercased().contains(q) }
+        return bySource.filter { item in
+            item.name.lowercased().contains(q)
+                || (item.serviceType?.lowercased().contains(q) ?? false)
+        }
+    }
+
+    private func isUpcomingSetlist(_ item: SetlistLibraryItem) -> Bool {
+        let startOfToday = Calendar.current.startOfDay(for: Date())
+        let itemDate = item.scheduledDate ?? item.modifiedDate
+        return itemDate >= startOfToday
+    }
+
+    private var upcomingLibrarySetlists: [SetlistLibraryItem] {
+        sortLibrarySetlists(baseFilteredLibrarySetlists.filter(isUpcomingSetlist))
+    }
+
+    private var pastLibrarySetlists: [SetlistLibraryItem] {
+        sortLibrarySetlists(baseFilteredLibrarySetlists.filter { !isUpcomingSetlist($0) })
+    }
+
+    private var filteredLibrarySetlists: [SetlistLibraryItem] {
+        setlistTimeCategory == .upcoming ? upcomingLibrarySetlists : pastLibrarySetlists
+    }
+
+    private var setlistSortDirectionHelpText: String {
+        switch setlistSortField {
+        case .date:
+            return setlistSortAscending ? "Soonest First" : "Latest First"
+        case .serviceType, .alphabetical:
+            return setlistSortAscending ? "A to Z" : "Z to A"
+        case .lastModified:
+            return setlistSortAscending ? "Oldest Edited" : "Newest Edited"
+        }
+    }
+
+    private func sortLibrarySetlists(_ items: [SetlistLibraryItem]) -> [SetlistLibraryItem] {
+        items.sorted { a, b in
+            let asc = setlistSortAscending
+            switch setlistSortField {
+            case .date:
+                let da = a.scheduledDate ?? a.modifiedDate
+                let db = b.scheduledDate ?? b.modifiedDate
+                if da != db {
+                    return asc ? (da < db) : (da > db)
+                }
+                let nameCmp = a.name.localizedCaseInsensitiveCompare(b.name)
+                return asc ? (nameCmp == .orderedAscending) : (nameCmp == .orderedDescending)
+
+            case .serviceType:
+                let sa = (a.serviceType ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let sb = (b.serviceType ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if sa.isEmpty != sb.isEmpty {
+                    return !sa.isEmpty
+                }
+                if !sa.isEmpty && !sb.isEmpty {
+                    let cmp = sa.localizedCaseInsensitiveCompare(sb)
+                    if cmp != .orderedSame {
+                        return asc ? (cmp == .orderedAscending) : (cmp == .orderedDescending)
+                    }
+                }
+                let da = a.scheduledDate ?? a.modifiedDate
+                let db = b.scheduledDate ?? b.modifiedDate
+                if da != db {
+                    return asc ? (da < db) : (da > db)
+                }
+                let nameCmp = a.name.localizedCaseInsensitiveCompare(b.name)
+                return asc ? (nameCmp == .orderedAscending) : (nameCmp == .orderedDescending)
+
+            case .alphabetical:
+                let cmp = a.name.localizedCaseInsensitiveCompare(b.name)
+                if cmp != .orderedSame {
+                    return asc ? (cmp == .orderedAscending) : (cmp == .orderedDescending)
+                }
+                return a.url.path < b.url.path
+
+            case .lastModified:
+                if a.modifiedDate != b.modifiedDate {
+                    return asc ? (a.modifiedDate < b.modifiedDate) : (a.modifiedDate > b.modifiedDate)
+                }
+                let nameCmp = a.name.localizedCaseInsensitiveCompare(b.name)
+                return asc ? (nameCmp == .orderedAscending) : (nameCmp == .orderedDescending)
+            }
+        }
     }
 
     private var setlistsBrowserView: some View {
-        VStack(spacing: 0) {
+        let upcomingCount = upcomingLibrarySetlists.count
+        let pastCount = pastLibrarySetlists.count
+        let visibleItems = setlistTimeCategory == .upcoming ? upcomingLibrarySetlists : pastLibrarySetlists
+        let otherCategory: SetlistTimeCategory = setlistTimeCategory == .upcoming ? .past : .upcoming
+        let otherCount = setlistTimeCategory == .upcoming ? pastCount : upcomingCount
+        let controlHeight: CGFloat = 28
+        let rightControlWidth: CGFloat = 92
+        let sortArrowWidth: CGFloat = 26
+
+        return VStack(spacing: 0) {
             HStack {
                 Button(action: {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        currentScreen = .main
-                    }
+                    navigate(to: .main, forward: false)
                 }) {
                     HStack(spacing: 4) {
                         Image(systemName: "chevron.left")
@@ -1252,63 +1501,184 @@ public struct SetlistMenuPopoverView: View {
                 .foregroundColor(Color(red: 0.28, green: 0.68, blue: 0.98))
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 12)
+            .padding(.vertical, 10)
 
             Divider()
                 .background(Color.white.opacity(0.12))
 
-            // Search bar
+            // Bar 1: Search + Compact Split Sort Control
             HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 11))
-                    .foregroundColor(Color(white: 0.5))
-                TextField("Search setlists...", text: $setlistSearchText)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12))
-                    .foregroundColor(.white)
-                if !setlistSearchText.isEmpty {
-                    Button(action: { setlistSearchText = "" }) {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 11))
-                            .foregroundColor(Color(white: 0.5))
+                HStack(spacing: 5) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(Color(white: 0.5))
+                    TextField("Search...", text: $setlistSearchText)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.white)
+                    if !setlistSearchText.isEmpty {
+                        Button(action: { setlistSearchText = "" }) {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(Color(white: 0.5))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .frame(maxWidth: .infinity)
+                .frame(height: controlHeight)
+                .background(Color(white: 0.18))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(Color.white.opacity(0.10), lineWidth: 1)
+                )
+
+                HStack(spacing: 0) {
+                    Menu {
+                        ForEach(SetlistSortField.allCases, id: \.self) { field in
+                            Button(action: {
+                                setlistSortField = field
+                                switch field {
+                                case .date:
+                                    setlistSortAscending = (setlistTimeCategory == .upcoming)
+                                case .lastModified:
+                                    setlistSortAscending = false
+                                case .alphabetical, .serviceType:
+                                    setlistSortAscending = true
+                                }
+                            }) {
+                                if setlistSortField == field {
+                                    Label(field.rawValue, systemImage: "checkmark")
+                                } else {
+                                    Text(field.rawValue)
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(setlistSortField.shortLabel)
+                                .font(.system(size: 11, weight: .medium))
+                            Spacer(minLength: 2)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .opacity(0.7)
+                        }
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 7)
+                        .frame(width: rightControlWidth - sortArrowWidth, height: controlHeight)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .frame(width: rightControlWidth - sortArrowWidth, height: controlHeight)
+
+                    Button(action: {
+                        setlistSortAscending.toggle()
+                    }) {
+                        Image(systemName: setlistSortAscending ? "arrow.up" : "arrow.down")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundColor(Color(red: 0.28, green: 0.68, blue: 0.98))
+                            .frame(width: sortArrowWidth, height: controlHeight)
+                            .background(Color(red: 0.28, green: 0.68, blue: 0.98).opacity(0.14))
                     }
                     .buttonStyle(.plain)
+                    .help(setlistSortDirectionHelpText)
                 }
+                .frame(width: rightControlWidth, height: controlHeight)
+                .background(Color(white: 0.18))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(Color.white.opacity(0.10), lineWidth: 1)
+                )
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(Color(white: 0.18))
-            .cornerRadius(6)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .padding(.top, 7)
+            .padding(.bottom, 5)
 
-            // Source Filter Tabs (All | Local | Cloud)
+            // Bar 2: Upcoming/Past Segmented Control + Fixed-Width Source Dropdown
             HStack(spacing: 6) {
-                ForEach(LibrarySourceFilter.allCases, id: \.self) { filter in
-                    let isSelected = setlistSourceFilter == filter
-                    Button(action: { setlistSourceFilter = filter }) {
-                        HStack(spacing: 4) {
-                            if filter == .cloud {
-                                Image(systemName: library.isCloudConnected ? "icloud.fill" : "icloud")
-                                    .font(.system(size: 10))
-                            } else if filter == .local {
-                                Image(systemName: "internaldrive")
-                                    .font(.system(size: 10))
+                HStack(spacing: 2) {
+                    ForEach(SetlistTimeCategory.allCases, id: \.self) { category in
+                        let isSelected = setlistTimeCategory == category
+                        let count = category == .upcoming ? upcomingCount : pastCount
+                        Button(action: {
+                            setlistTimeCategory = category
+                            if setlistSortField == .date {
+                                setlistSortAscending = (category == .upcoming)
                             }
-                            Text(filter.rawValue)
-                                .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                        }) {
+                            HStack(spacing: 4) {
+                                Text(category.rawValue)
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text("\(count)")
+                                    .font(.system(size: 9.5, weight: .bold))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Color.white.opacity(0.14))
+                                    .clipShape(Capsule())
+                            }
+                            .foregroundColor(isSelected ? .white : Color(white: 0.62))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: controlHeight - 4)
+                            .background(isSelected ? Color(red: 0.22, green: 0.45, blue: 0.72) : Color.clear)
+                            .cornerRadius(4)
                         }
-                        .foregroundColor(isSelected ? .white : Color(white: 0.65))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 5)
-                        .background(isSelected ? Color(red: 0.22, green: 0.45, blue: 0.72) : Color(white: 0.16))
-                        .cornerRadius(5)
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
+                .padding(2)
+                .frame(maxWidth: .infinity)
+                .frame(height: controlHeight)
+                .background(Color.white.opacity(0.06))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(Color.white.opacity(0.10), lineWidth: 1)
+                )
+
+                let isSourceFiltered = setlistSourceFilter != .all
+                Menu {
+                    ForEach(LibrarySourceFilter.allCases, id: \.self) { filter in
+                        Button(action: {
+                            setlistSourceFilter = filter
+                        }) {
+                            if setlistSourceFilter == filter {
+                                Label(filter.rawValue, systemImage: "checkmark")
+                            } else {
+                                Text(filter.rawValue)
+                            }
+                        }
+                    }
+                } label: {
+                    HStack {
+                        Text(setlistSourceFilter.rawValue)
+                            .font(.system(size: 11, weight: isSourceFiltered ? .semibold : .medium))
+                        Spacer(minLength: 2)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .opacity(0.75)
+                    }
+                    .foregroundColor(isSourceFiltered ? Color(red: 0.28, green: 0.68, blue: 0.98) : .white)
+                    .padding(.horizontal, 8)
+                    .frame(width: rightControlWidth, height: controlHeight)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .frame(width: rightControlWidth, height: controlHeight)
+                .background(isSourceFiltered ? Color(red: 0.28, green: 0.68, blue: 0.98).opacity(0.16) : Color(white: 0.18))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(isSourceFiltered ? Color(red: 0.28, green: 0.68, blue: 0.98).opacity(0.40) : Color.white.opacity(0.10), lineWidth: 1)
+                )
             }
-            .padding(.horizontal, 12)
-            .padding(.bottom, 8)
+            .padding(.horizontal, 10)
+            .padding(.bottom, 7)
+
+            Divider()
+                .background(Color.white.opacity(0.10))
 
             if let warning = library.cloudSyncWarning,
                (setlistSourceFilter == .all || setlistSourceFilter == .cloud) {
@@ -1353,7 +1723,7 @@ public struct SetlistMenuPopoverView: View {
                     .foregroundColor(Color(white: 0.55))
                     .padding(.top, 6)
                 Spacer()
-            } else if filteredLibrarySetlists.isEmpty {
+            } else if visibleItems.isEmpty {
                 Spacer()
                 if setlistSourceFilter == .cloud && !library.isCloudConnected {
                     VStack(spacing: 8) {
@@ -1374,80 +1744,122 @@ public struct SetlistMenuPopoverView: View {
                         Image(systemName: "music.note.list")
                             .font(.system(size: 24))
                             .foregroundColor(Color(white: 0.45))
-                        Text(library.setlists.isEmpty ? "No Saved Setlists Found" : "No Matching Setlists")
+                        Text(library.setlists.isEmpty ? "No Saved Setlists Found" : "No \(setlistTimeCategory.rawValue) Setlists")
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundColor(Color(white: 0.8))
-                        Text(setlistSourceFilter == .cloud ? (library.cloudSetlistsDirectory?.path ?? "Cloud/Setlists") : "~/Library/Application Support/PeanutButter/Setlists")
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundColor(Color(white: 0.5))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .padding(.horizontal, 16)
-                        Button("Open from Finder...") {
-                            openSessionDialog()
+                        if otherCount > 0 {
+                            Button("View \(otherCount) in \(otherCategory.rawValue)") {
+                                setlistTimeCategory = otherCategory
+                                if setlistSortField == .date {
+                                    setlistSortAscending = (otherCategory == .upcoming)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(Color(red: 0.28, green: 0.68, blue: 0.98))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Color(red: 0.28, green: 0.68, blue: 0.98).opacity(0.15))
+                            .cornerRadius(5)
+                        } else {
+                            Text(setlistSourceFilter == .cloud ? (library.cloudSetlistsDirectory?.path ?? "Cloud/Setlists") : "~/Library/Application Support/PeanutButter/Setlists")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundColor(Color(white: 0.5))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .padding(.horizontal, 16)
+                            Button("Open from Finder...") {
+                                openSessionDialog()
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Color(red: 0.28, green: 0.68, blue: 0.98).opacity(0.25))
+                            .cornerRadius(5)
+                            .padding(.top, 4)
                         }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(Color(red: 0.28, green: 0.68, blue: 0.98).opacity(0.25))
-                        .cornerRadius(5)
-                        .padding(.top, 4)
                     }
                 }
                 Spacer()
             } else {
                 ScrollView(.vertical, showsIndicators: true) {
-                    LazyVStack(spacing: 1) {
-                        ForEach(filteredLibrarySetlists) { item in
-                            HStack(spacing: 10) {
+                    VStack(spacing: 1) {
+                        ForEach(visibleItems) { item in
+                            HStack(spacing: 9) {
                                 Button(action: {
                                     openLibrarySetlistDetail(item)
                                 }) {
-                                    HStack(spacing: 10) {
+                                    HStack(spacing: 9) {
                                         setlistLibraryThumbnail(item.artworks)
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            HStack(spacing: 5) {
-                                                Text(item.name)
-                                                    .font(.system(size: 12.5, weight: .semibold))
-                                                    .foregroundColor(.white)
-                                                    .lineLimit(1)
+                                        VStack(alignment: .leading, spacing: 1.5) {
+                                            Text(item.name)
+                                                .font(.system(size: 12.5, weight: .semibold))
+                                                .foregroundColor(.white)
+                                                .lineLimit(2)
+                                                .fixedSize(horizontal: false, vertical: true)
 
-                                                storageLocationBadge(item.source == .cloud ? .cloud : .local)
-
-                                                if setlistHasCloudUpdate(item) {
-                                                    HStack(spacing: 3) {
-                                                        Image(systemName: "arrow.triangle.2.circlepath")
-                                                            .font(.system(size: 8.5, weight: .bold))
-                                                        Text("Update")
-                                                            .font(.system(size: 9, weight: .bold))
-                                                    }
-                                                    .foregroundColor(.black)
-                                                    .padding(.horizontal, 5)
-                                                    .padding(.vertical, 1.5)
-                                                    .background(Color(red: 0.30, green: 0.88, blue: 0.98))
-                                                    .cornerRadius(3)
-                                                    .help("A newer version of this Cloud Setlist is available")
-                                                } else if item.source == .cloud && !item.isDownloaded {
-                                                    Image(systemName: "icloud.and.arrow.down")
-                                                        .font(.system(size: 10))
-                                                        .foregroundColor(.orange)
-                                                        .help("In Cloud — will download automatically when opened")
-                                                }
-                                            }
                                             if !item.formattedDate.isEmpty {
                                                 Text(item.formattedDate)
                                                     .font(.system(size: 10.5))
                                                     .foregroundColor(Color(white: 0.58))
                                                     .lineLimit(1)
                                             }
-                                            Text("\(item.songCount) Songs • \(item.formattedDuration)")
-                                                .font(.system(size: 10.5))
-                                                .foregroundColor(Color(white: 0.58))
-                                                .lineLimit(1)
+
+                                            HStack(spacing: 5) {
+                                                HStack(spacing: 4) {
+                                                    Text("\(item.songCount) songs • \(item.formattedDuration)")
+                                                        .font(.system(size: 10.5))
+                                                        .foregroundColor(Color(white: 0.58))
+                                                        .lineLimit(1)
+
+                                                    if let serviceType = item.serviceType?.trimmingCharacters(in: .whitespacesAndNewlines),
+                                                       !serviceType.isEmpty {
+                                                        Text(serviceType)
+                                                            .font(.system(size: 9, weight: .semibold))
+                                                            .foregroundColor(Color(white: 0.84))
+                                                            .lineLimit(1)
+                                                            .padding(.horizontal, 4.5)
+                                                            .padding(.vertical, 1)
+                                                            .background(Color.white.opacity(0.09))
+                                                            .cornerRadius(3)
+                                                    }
+                                                }
+                                                .frame(minWidth: 0, alignment: .leading)
+
+                                                Spacer(minLength: 4)
+
+                                                Group {
+                                                    if setlistHasCloudUpdate(item) {
+                                                        HStack(spacing: 3) {
+                                                            Image(systemName: "arrow.triangle.2.circlepath")
+                                                                .font(.system(size: 8.5, weight: .bold))
+                                                            Text("Update")
+                                                                .font(.system(size: 9, weight: .bold))
+                                                        }
+                                                        .foregroundColor(.black)
+                                                        .padding(.horizontal, 5)
+                                                        .padding(.vertical, 1.5)
+                                                        .background(Color(red: 0.30, green: 0.88, blue: 0.98))
+                                                        .cornerRadius(3)
+                                                        .help("A newer version of this Cloud Setlist is available")
+                                                    } else {
+                                                        HStack(spacing: 4) {
+                                                            if item.source == .cloud && !item.isDownloaded {
+                                                                Image(systemName: "icloud.and.arrow.down")
+                                                                    .font(.system(size: 10))
+                                                                    .foregroundColor(.orange)
+                                                                    .help("In Cloud - will download automatically when opened")
+                                                            }
+                                                            storageLocationBadge(item.source == .cloud ? .cloud : .local)
+                                                        }
+                                                    }
+                                                }
+                                                .fixedSize()
+                                            }
                                         }
-                                        Spacer()
+                                        Spacer(minLength: 2)
                                     }
                                     .contentShape(Rectangle())
                                 }
@@ -1540,8 +1952,8 @@ public struct SetlistMenuPopoverView: View {
                                     .font(.system(size: 11, weight: .semibold))
                                     .foregroundColor(Color(white: 0.45))
                             }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 9)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
                             .background(Color(red: 0.16, green: 0.17, blue: 0.18))
                         }
                     }
@@ -1572,9 +1984,7 @@ public struct SetlistMenuPopoverView: View {
         selectedLibrarySetlist = item
         selectedSetlistSongs = []
         isLoadingSetlistSongs = true
-        withAnimation(.easeInOut(duration: 0.18)) {
-            currentScreen = .librarySetlistDetail
-        }
+        navigate(to: .librarySetlistDetail, forward: true)
         let targetItem = item
         Task.detached(priority: .userInitiated) {
             let previews = LibraryBrowserManager.loadSetlistSongsPreview(for: targetItem)
@@ -1594,9 +2004,7 @@ public struct SetlistMenuPopoverView: View {
                 // Header: < (left), Setlist (center), Load (right)
                 HStack {
                     Button(action: {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            currentScreen = .setlistsBrowser
-                        }
+                        navigate(to: .setlistsBrowser, forward: false)
                     }) {
                         Image(systemName: "chevron.left")
                             .font(.system(size: 14, weight: .bold))
@@ -1795,9 +2203,7 @@ public struct SetlistMenuPopoverView: View {
                             if item.source == .cloud {
                                 Button(action: {
                                     library.removeSetlistFromDevice(item)
-                                    withAnimation(.easeInOut(duration: 0.18)) {
-                                        currentScreen = .setlistsBrowser
-                                    }
+                                    navigate(to: .setlistsBrowser, forward: false)
                                 }) {
                                     HStack {
                                         Text("Remove Setlist From Device")
@@ -1841,9 +2247,7 @@ public struct SetlistMenuPopoverView: View {
                 Button("Delete Setlist", role: .destructive) {
                     do {
                         try library.deleteSetlist(item)
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            currentScreen = .setlistsBrowser
-                        }
+                        navigate(to: .setlistsBrowser, forward: false)
                     } catch {
                         statusMessage = "Delete error: \(error.localizedDescription)"
                     }
@@ -2065,55 +2469,417 @@ public struct SetlistMenuPopoverView: View {
         }
     }
 
-    private func startPracticeBundleExport() {
-        guard !isPreparingPracticeExport else { return }
-        guard !engine.currentSetlist.songs.isEmpty else {
-            statusMessage = "Add at least one song before exporting a Practice Bundle."
-            return
-        }
-        statusMessage = nil
-        isPreparingPracticeExport = true
-        practiceExportStatus = PracticePrepareStatus(
-            status: "preparing",
-            completedSongs: 0,
-            totalSongs: engine.currentSetlist.songs.count,
-            currentSongTitle: engine.currentSetlist.songs.first?.title
-        )
+    private var currentPracticeBundleFilename: String {
+        let baseName = engine.currentSetlist.name.isEmpty ? "Practice Setlist" : engine.currentSetlist.name
+        return LibraryBrowserManager.sanitizedPackageFilename(baseName, ext: "jellypractice")
+    }
 
-        Task { @MainActor in
-            do {
-                let manifest = try await PracticeAudioBouncer.shared.prepareSetlist(engine: engine) { st in
-                    Task { @MainActor in
-                        practiceExportStatus = st
+    private var existingCloudPracticeBundleURL: URL? {
+        guard let cloudRoot = library.cloudRootURL else { return nil }
+        return cloudRoot
+            .appendingPathComponent("Jelly", isDirectory: true)
+            .appendingPathComponent("Practice", isDirectory: true)
+            .appendingPathComponent(currentPracticeBundleFilename)
+    }
+
+    private var existingCloudPracticeBundleSizeString: String? {
+        guard let url = existingCloudPracticeBundleURL,
+              FileManager.default.fileExists(atPath: url.path),
+              let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let bytes = attrs[.size] as? Int64 else {
+            return nil
+        }
+        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    private var exportPracticeView: some View {
+        let allSongs = engine.currentSetlist.songs
+        let hasSongs = !allSongs.isEmpty
+        let selectedSongs = allSongs.filter { exportPracticeSelectedSongIds.contains($0.id) }
+        let allSongsSelected = !allSongs.isEmpty && selectedSongs.count == allSongs.count
+        let isCloudReady = library.cloudRootURL != nil
+        let canPublishCloud = isCloudReady && exportPracticeToCloud
+        let canSaveLocal = exportPracticeToLocal
+        let canExport = !selectedSongs.isEmpty && (canPublishCloud || canSaveLocal) && !engine.isExportingPracticeBundle
+        let existingSize = existingCloudPracticeBundleSizeString
+
+        let ctaTitle: String = {
+            if canPublishCloud && canSaveLocal { return "Publish & Save..." }
+            if canPublishCloud { return "Publish to Jelly Cloud" }
+            if canSaveLocal { return "Save Local Bundle..." }
+            return "Select a Destination"
+        }()
+        let accentBlue = Color(red: 0.28, green: 0.68, blue: 0.98)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            // Header (matching Export Reference)
+            HStack {
+                Button(action: {
+                    navigate(to: .main, forward: false)
+                }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text("Back")
+                            .font(.system(size: 14, weight: .regular))
+                    }
+                    .foregroundColor(accentBlue)
+                }
+                .buttonStyle(.plain)
+                .disabled(engine.isExportingPracticeBundle)
+
+                Spacer()
+
+                Text("Export Practice")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundColor(.white)
+
+                Spacer()
+
+                Text("Back")
+                    .font(.system(size: 14, weight: .regular))
+                    .foregroundColor(.clear)
+            }
+
+            Divider().background(Color.white.opacity(0.12))
+
+            // Songs Card (matching Export Reference sessionReferenceSection)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Songs to Include (\(selectedSongs.count)/\(allSongs.count))")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(.white)
+
+                    Spacer()
+
+                    if hasSongs {
+                        Button(allSongsSelected ? "Select None" : "Select All") {
+                            exportPracticeResultMessage = nil
+                            if allSongsSelected {
+                                exportPracticeSelectedSongIds.removeAll()
+                            } else {
+                                exportPracticeSelectedSongIds = Set(allSongs.map(\.id))
+                            }
+                        }
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(accentBlue)
+                        .buttonStyle(.plain)
+                        .disabled(engine.isExportingPracticeBundle)
                     }
                 }
-                let setlistSnapshot = engine.currentSetlist
+
+                if !hasSongs {
+                    Text("No songs in current setlist.")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(Color(white: 0.55))
+                        .padding(.vertical, 8)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 4) {
+                            ForEach(Array(allSongs.enumerated()), id: \.element.id) { idx, song in
+                                let isChecked = exportPracticeSelectedSongIds.contains(song.id)
+                                let displayKey = (!song.currentTransposedKey.isEmpty && song.currentTransposedKey != "—")
+                                    ? song.currentTransposedKey
+                                    : song.musicalKey
+                                Button(action: {
+                                    exportPracticeResultMessage = nil
+                                    if isChecked {
+                                        exportPracticeSelectedSongIds.remove(song.id)
+                                    } else {
+                                        exportPracticeSelectedSongIds.insert(song.id)
+                                    }
+                                }) {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: isChecked ? "checkmark.square.fill" : "square")
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundColor(isChecked ? accentBlue : Color(white: 0.45))
+
+                                        Text("\(idx + 1). \(song.title.isEmpty ? "Untitled" : song.title)")
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundColor(isChecked ? .white : Color(white: 0.55))
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+
+                                        Spacer()
+
+                                        if song.skipInJellyCharts {
+                                            Text("Skipped")
+                                                .font(.system(size: 9.5, weight: .semibold))
+                                                .foregroundColor(Color(white: 0.62))
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 2)
+                                                .background(Color.white.opacity(0.08))
+                                                .cornerRadius(4)
+                                                .help("Skipped in Jelly Charts")
+                                        }
+
+                                        if !displayKey.isEmpty && displayKey != "—" {
+                                            Text(displayKey)
+                                                .font(.system(size: 10.5, weight: .bold))
+                                                .foregroundColor(isChecked ? accentBlue : Color(white: 0.45))
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 2)
+                                                .background(Color.white.opacity(0.07))
+                                                .cornerRadius(4)
+                                        }
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(Color.white.opacity(isChecked ? 0.05 : 0.02))
+                                    .cornerRadius(5)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(engine.isExportingPracticeBundle)
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 165)
+                }
+
+                if let sizeStr = existingSize {
+                    HStack(spacing: 5) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 10.5))
+                        Text("Published in Jelly Cloud (\(sizeStr))")
+                            .font(.system(size: 10.5, weight: .semibold))
+                    }
+                    .foregroundColor(Color(red: 0.25, green: 0.88, blue: 0.45))
+                } else {
+                    Text("Exports individual stems with your current arrangement, key, and tempo baked in.")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(Color(white: 0.58))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(white: 0.16))
+            .cornerRadius(6)
+
+            // Destination Checkboxes (matching Export Reference common options)
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle("Publish to Jelly Cloud", isOn: $exportPracticeToCloud)
+                    .toggleStyle(.checkbox)
+                    .foregroundColor(isCloudReady ? .white : Color(white: 0.45))
+                    .disabled(!isCloudReady || engine.isExportingPracticeBundle)
+                    .onChange(of: exportPracticeToCloud) { _, _ in
+                        exportPracticeResultMessage = nil
+                    }
+
+                if !isCloudReady {
+                    Text("Connect a Cloud Library folder in Settings to publish to Jelly Cloud.")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(Color(white: 0.55))
+                        .padding(.leading, 18)
+                }
+
+                Toggle("Save Local Copy (.jellypractice)", isOn: $exportPracticeToLocal)
+                    .toggleStyle(.checkbox)
+                    .foregroundColor(.white)
+                    .disabled(engine.isExportingPracticeBundle)
+                    .onChange(of: exportPracticeToLocal) { _, _ in
+                        exportPracticeResultMessage = nil
+                    }
+            }
+            .font(.system(size: 12.5))
+
+            if engine.isExportingPracticeBundle {
+                VStack(alignment: .leading, spacing: 4) {
+                    ProgressView(value: engine.practiceExportProgress, total: 1.0)
+                    Text(engine.practiceExportStatus.isEmpty ? "Exporting Practice..." : engine.practiceExportStatus)
+                        .font(.system(size: 11))
+                        .foregroundColor(Color(white: 0.7))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+
+            if let msg = exportPracticeResultMessage {
+                Text(msg)
+                    .font(.system(size: 11))
+                    .foregroundColor(
+                        msg.lowercased().contains("failed")
+                            ? Color(red: 0.98, green: 0.35, blue: 0.38)
+                            : Color(red: 0.45, green: 0.92, blue: 0.62)
+                    )
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer()
+
+            // Action Footer (matching Export Reference)
+            HStack {
+                Button("Close") {
+                    navigate(to: .main, forward: false)
+                }
+                .keyboardShortcut(.cancelAction)
+                .disabled(engine.isExportingPracticeBundle)
+
+                Spacer()
+
+                Button(action: {
+                    startPracticeBundleExport(
+                        publishToCloud: canPublishCloud,
+                        saveLocal: canSaveLocal,
+                        includedSongIds: Set(selectedSongs.map(\.id))
+                    )
+                }) {
+                    Label(ctaTitle, systemImage: canPublishCloud ? "icloud.and.arrow.up" : "arrow.down.doc")
+                        .font(.system(size: 12.5, weight: .semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!canExport)
+            }
+        }
+        .padding(16)
+        .frame(width: 325, height: 496)
+        .background(Color(red: 0.12, green: 0.13, blue: 0.15))
+    }
+
+    private func startPracticeBundleExport(publishToCloud: Bool, saveLocal: Bool, includedSongIds: Set<UUID>) {
+        guard !engine.isExportingPracticeBundle else { return }
+        guard publishToCloud || saveLocal else { return }
+        let selectedSongs = engine.currentSetlist.songs.filter { includedSongIds.contains($0.id) }
+        guard !selectedSongs.isEmpty else {
+            exportPracticeResultMessage = "Select at least one song before exporting a Practice Bundle."
+            return
+        }
+        exportPracticeResultMessage = nil
+        statusMessage = nil
+
+        if saveLocal {
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = currentPracticeBundleFilename
+            panel.allowedContentTypes = [UTType(filenameExtension: "jellypractice") ?? .zip]
+            panel.message = "Export Practice Bundle for Jelly"
+            panel.begin { response in
+                guard response == .OK, let url = panel.url else { return }
+                runPracticeBundleExport(
+                    publishToCloud: publishToCloud,
+                    localDestURL: url,
+                    selectedSongs: selectedSongs,
+                    includedSongIds: includedSongIds
+                )
+            }
+        } else {
+            runPracticeBundleExport(
+                publishToCloud: publishToCloud,
+                localDestURL: nil,
+                selectedSongs: selectedSongs,
+                includedSongIds: includedSongIds
+            )
+        }
+    }
+
+    private func runPracticeBundleExport(
+        publishToCloud: Bool,
+        localDestURL: URL?,
+        selectedSongs: [Song],
+        includedSongIds: Set<UUID>
+    ) {
+        let cloudDestURL = publishToCloud ? existingCloudPracticeBundleURL : nil
+        let setlistSnapshotBase = engine.currentSetlist
+
+        Task { @MainActor in
+            engine.practiceExportError = nil
+            engine.isExportingPracticeBundle = true
+            engine.practiceExportProgress = 0.0
+            engine.practiceExportStatus = "Preparing practice stems..."
+
+            do {
+                let manifest = try await PracticeAudioBouncer.shared.prepareSetlist(
+                    engine: engine,
+                    includedSongIds: includedSongIds
+                ) { st in
+                    Task { @MainActor in
+                        let fraction = Double(st.completedSongs) / Double(max(1, st.totalSongs))
+                        engine.practiceExportProgress = min(0.85, fraction * 0.85)
+                        if let title = st.currentSongTitle, !title.isEmpty {
+                            engine.practiceExportStatus = "Bouncing \(title)..."
+                        } else {
+                            engine.practiceExportStatus = "Preparing practice stems..."
+                        }
+                    }
+                }
+
+                var setlistSnapshot = setlistSnapshotBase
+                setlistSnapshot.songs = selectedSongs
                 let stemMap = PracticeAudioBouncer.shared.stemURLsBySong()
-                isPreparingPracticeExport = false
-                practiceExportStatus = nil
 
-                let panel = NSSavePanel()
-                let baseName = setlistSnapshot.name.isEmpty ? "Practice Setlist" : setlistSnapshot.name
-                panel.nameFieldStringValue = LibraryBrowserManager.sanitizedPackageFilename(baseName, ext: "jellypractice")
-                panel.allowedContentTypes = [UTType(filenameExtension: "jellypractice") ?? .zip]
-                panel.message = "Export Practice Bundle for Jelly"
+                engine.practiceExportProgress = 0.90
+                engine.practiceExportStatus = publishToCloud ? "Publishing to Jelly Cloud..." : "Packaging Practice Bundle..."
 
-                let response = panel.runModal()
-                guard response == .OK, let destURL = panel.url else { return }
+                let tempURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("pb_practice_\(UUID().uuidString).jellypractice")
 
-                try await Task.detached(priority: .userInitiated) {
+                let byteCount: Int64 = try await Task.detached(priority: .userInitiated) {
+                    let fm = FileManager.default
+                    defer { try? fm.removeItem(at: tempURL) }
+
                     try PracticeAudioBouncer.writePracticeBundle(
                         setlist: setlistSnapshot,
                         manifest: manifest,
                         stemURLsBySong: stemMap,
-                        to: destURL
+                        to: tempURL
                     )
+
+                    let size = (try? fm.attributesOfItem(atPath: tempURL.path)[.size] as? Int64) ?? 0
+
+                    if let localURL = localDestURL {
+                        if fm.fileExists(atPath: localURL.path) {
+                            try fm.removeItem(at: localURL)
+                        }
+                        try fm.copyItem(at: tempURL, to: localURL)
+                    }
+
+                    if let cloudURL = cloudDestURL {
+                        let practiceDir = cloudURL.deletingLastPathComponent()
+                        try fm.createDirectory(at: practiceDir, withIntermediateDirectories: true)
+                        if fm.fileExists(atPath: cloudURL.path) {
+                            _ = try fm.replaceItemAt(cloudURL, withItemAt: tempURL)
+                        } else {
+                            try fm.moveItem(at: tempURL, to: cloudURL)
+                        }
+                    }
+
+                    return size
                 }.value
-                onDismiss()
+
+                engine.isExportingPracticeBundle = false
+                engine.practiceExportProgress = 1.0
+                if publishToCloud && localDestURL != nil {
+                    engine.practiceExportStatus = "Published & Saved!"
+                } else if publishToCloud {
+                    engine.practiceExportStatus = "Published to Jelly Cloud!"
+                } else {
+                    engine.practiceExportStatus = "Practice Export Complete!"
+                }
+
+                let sizeText = ByteCountFormatter.string(fromByteCount: byteCount, countStyle: .file)
+                if publishToCloud && localDestURL != nil {
+                    exportPracticeResultMessage = "Published to Jelly Cloud (\(sizeText)) and saved local copy."
+                } else if publishToCloud {
+                    exportPracticeResultMessage = "Published to Jelly Cloud (\(sizeText)). Google Drive will sync automatically."
+                } else {
+                    exportPracticeResultMessage = "Saved local Practice Bundle (\(sizeText))."
+                }
+
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                if !engine.isExportingPracticeBundle {
+                    engine.practiceExportStatus = ""
+                }
             } catch {
-                isPreparingPracticeExport = false
-                practiceExportStatus = nil
-                statusMessage = "Practice export failed: \(error.localizedDescription)"
+                engine.isExportingPracticeBundle = false
+                engine.practiceExportError = error.localizedDescription
+                engine.practiceExportStatus = "Export failed: \(error.localizedDescription)"
+                exportPracticeResultMessage = "Practice export failed: \(error.localizedDescription)"
+
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                if !engine.isExportingPracticeBundle {
+                    engine.practiceExportStatus = ""
+                    engine.practiceExportError = nil
+                }
             }
         }
     }
@@ -2131,6 +2897,230 @@ public struct SetlistMenuPopoverView: View {
             loadSetlistAsync(from: currentURL, errorPrefix: "Restore error")
         } else {
             openSessionDialog()
+        }
+    }
+}
+
+private struct InlineSetlistDatePickerRow: View {
+    @Binding var selectedDate: Date
+    @State private var isExpanded: Bool = false
+    @State private var displayedMonth: Date
+    @State private var isHoveringRow: Bool = false
+
+    private let calendar = Calendar.current
+    private let accentBlue = Color(red: 0.28, green: 0.68, blue: 0.98)
+
+    init(selectedDate: Binding<Date>) {
+        self._selectedDate = selectedDate
+        self._displayedMonth = State(initialValue: selectedDate.wrappedValue)
+    }
+
+    private var formattedPillDate: String {
+        let df = DateFormatter()
+        df.dateFormat = "MMM d, yyyy"
+        return df.string(from: selectedDate)
+    }
+
+    private var monthYearTitle: String {
+        let df = DateFormatter()
+        df.dateFormat = "MMMM yyyy"
+        return df.string(from: displayedMonth)
+    }
+
+    private var weekdaySymbols: [String] {
+        let symbols = calendar.veryShortWeekdaySymbols
+        let firstIndex = max(0, min(symbols.count - 1, calendar.firstWeekday - 1))
+        return Array(symbols[firstIndex...] + symbols[..<firstIndex])
+    }
+
+    private var monthGridInfo: (startOfMonth: Date, leadingDays: Int, totalCells: Int) {
+        let comps = calendar.dateComponents([.year, .month], from: displayedMonth)
+        let startOfMonth = calendar.date(from: comps) ?? displayedMonth
+        let weekday = calendar.component(.weekday, from: startOfMonth)
+        let leadingDays = (weekday - calendar.firstWeekday + 7) % 7
+        let daysInMonth = calendar.range(of: .day, in: .month, for: startOfMonth)?.count ?? 30
+        let totalCells = ((leadingDays + daysInMonth + 6) / 7) * 7
+        return (startOfMonth, leadingDays, totalCells)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Button(action: {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    isExpanded.toggle()
+                }
+            }) {
+                HStack {
+                    Text("Date")
+                        .font(.system(size: 13.5))
+                        .foregroundColor(.white)
+
+                    Spacer()
+
+                    HStack(spacing: 6) {
+                        Text(formattedPillDate)
+                            .font(.system(size: 13, weight: .medium))
+                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .opacity(0.8)
+                    }
+                    .foregroundColor(isExpanded ? accentBlue : .white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(isExpanded ? accentBlue.opacity(0.16) : Color.white.opacity(0.08))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(isExpanded ? accentBlue.opacity(0.45) : Color.white.opacity(0.10), lineWidth: 1)
+                    )
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(isHoveringRow ? Color(red: 0.20, green: 0.21, blue: 0.23) : Color.clear)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { isHoveringRow = $0 }
+
+            if isExpanded {
+                VStack(spacing: 0) {
+                    Rectangle()
+                        .fill(Color.white.opacity(0.10))
+                        .frame(height: 1)
+
+                    VStack(spacing: 8) {
+                        HStack(spacing: 6) {
+                            Button(action: { shiftMonth(by: -1) }) {
+                                Image(systemName: "chevron.left")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundColor(.white)
+                                    .frame(width: 26, height: 26)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 6)
+                                            .fill(Color.white.opacity(0.06))
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 6)
+                                            .stroke(Color.white.opacity(0.10), lineWidth: 1)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+
+                            Button(action: { shiftMonth(by: 1) }) {
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundColor(.white)
+                                    .frame(width: 26, height: 26)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 6)
+                                            .fill(Color.white.opacity(0.06))
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 6)
+                                            .stroke(Color.white.opacity(0.10), lineWidth: 1)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+
+                            Text(monthYearTitle)
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundColor(.white)
+                                .padding(.leading, 2)
+
+                            Spacer()
+
+                            Button(action: {
+                                let today = Date()
+                                selectedDate = today
+                                displayedMonth = today
+                            }) {
+                                Text("Today")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundColor(accentBlue)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 5)
+                                            .fill(accentBlue.opacity(0.12))
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 5)
+                                            .stroke(accentBlue.opacity(0.35), lineWidth: 1)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        let columns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 7)
+                        LazyVGrid(columns: columns, spacing: 2) {
+                            ForEach(Array(weekdaySymbols.enumerated()), id: \.offset) { _, symbol in
+                                Text(symbol)
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundColor(Color(white: 0.56))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 3)
+                            }
+                        }
+
+                        let grid = monthGridInfo
+                        LazyVGrid(columns: columns, spacing: 2) {
+                            ForEach(0..<grid.totalCells, id: \.self) { idx in
+                                if let cellDate = calendar.date(byAdding: .day, value: idx - grid.leadingDays, to: grid.startOfMonth) {
+                                    let dayNumber = calendar.component(.day, from: cellDate)
+                                    let isSelected = calendar.isDate(cellDate, inSameDayAs: selectedDate)
+                                    let isToday = calendar.isDateInToday(cellDate)
+                                    let isCurrentMonth = calendar.isDate(cellDate, equalTo: grid.startOfMonth, toGranularity: .month)
+
+                                    Button(action: {
+                                        selectedDate = cellDate
+                                        if !isCurrentMonth {
+                                            displayedMonth = cellDate
+                                        }
+                                    }) {
+                                        Text("\(dayNumber)")
+                                            .font(.system(size: 12.5, weight: (isSelected || isToday) ? .bold : .medium))
+                                            .foregroundColor(
+                                                isSelected
+                                                    ? .white
+                                                    : (isToday
+                                                        ? accentBlue
+                                                        : (isCurrentMonth ? .white : Color.white.opacity(0.28)))
+                                            )
+                                            .frame(maxWidth: .infinity)
+                                            .frame(height: 32)
+                                            .background(
+                                                Circle()
+                                                    .fill(isSelected ? accentBlue : Color.clear)
+                                            )
+                                            .overlay(
+                                                Circle()
+                                                    .stroke((isToday && !isSelected) ? accentBlue.opacity(0.65) : Color.clear, lineWidth: 1)
+                                            )
+                                            .contentShape(Circle())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                }
+                .background(Color(red: 0.135, green: 0.145, blue: 0.16))
+            }
+        }
+        .onChange(of: selectedDate) { newValue in
+            if !calendar.isDate(newValue, equalTo: displayedMonth, toGranularity: .month) {
+                displayedMonth = newValue
+            }
+        }
+    }
+
+    private func shiftMonth(by offset: Int) {
+        if let updated = calendar.date(byAdding: .month, value: offset, to: displayedMonth) {
+            displayedMonth = updated
         }
     }
 }

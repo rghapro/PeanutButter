@@ -160,6 +160,10 @@ public struct WaveformTimelineView: View {
     @State private var isDraggingSMPTECue: Bool = false
     @State private var draggingCuePreviewTime: TimeInterval? = nil
     @State private var draggingCueStartTime: TimeInterval? = nil
+
+    // Multi-Select MIDI Cues State
+    @State private var isShowingBatchEditMIDICues: Bool = false
+    @State private var isConfirmingBatchDeleteMIDICues: Bool = false
     
     // Scrubbing drag state
     @State private var isScrubbing: Bool = false
@@ -559,9 +563,38 @@ public struct WaveformTimelineView: View {
                         .frame(width: geo.size.width, height: waveformHeight, alignment: .topTrailing)
                         .zIndex(150)
                     }
+
+                    if engine.isEditDrawerOpen && engine.selectedEditDrawerItem == .midiCues {
+                        midiMultiSelectViewportOverlay(
+                            geoWidth: geo.size.width,
+                            waveformHeight: waveformHeight,
+                            pixelsPerSecond: pixelsPerSecond,
+                            currentScrollX: currentScrollXProvider()
+                        )
+                        .zIndex(180)
+                    }
                 }
             }
             .coordinateSpace(name: "timelineViewport")
+            .onChange(of: engine.requestedBatchEditMIDICues) { _, requested in
+                if requested {
+                    engine.requestedBatchEditMIDICues = false
+                    if !engine.effectiveSelectedMIDICueIds.isEmpty {
+                        isShowingBatchEditMIDICues = true
+                    }
+                }
+            }
+            .alert(
+                "Delete \(engine.effectiveSelectedMIDICueIds.count) MIDI Cues?",
+                isPresented: $isConfirmingBatchDeleteMIDICues
+            ) {
+                Button("Cancel", role: .cancel) { }
+                Button("Delete", role: .destructive) {
+                    engine.removeMIDICues(ids: engine.effectiveSelectedMIDICueIds)
+                }
+            } message: {
+                Text("Are you sure you want to delete the selected MIDI cues?")
+            }
             .clipShape(RoundedRectangle(cornerRadius: 4))
             .simultaneousGesture(
                 MagnificationGesture()
@@ -1024,6 +1057,7 @@ public struct WaveformTimelineView: View {
                 selectedAutomationPointId: engine.selectedAutomationPointId,
                 selectedDirectionalCueId: engine.selectedDirectionalCueId,
                 selectedMIDICueId: engine.selectedMIDICueId,
+                selectedMIDICueIds: engine.effectiveSelectedMIDICueIds,
                 engine: engine,
                 isAddingAutomationAtPlayhead: $isAddingAutomationAtPlayhead,
                 editingAutomationPoint: $editingAutomationPoint,
@@ -1455,6 +1489,105 @@ public struct WaveformTimelineView: View {
         .offset(x: bubbleX, y: 12)
     }
     
+    private func previewDisplayTime(forMIDICue cue: MIDICue, baseTime: TimeInterval) -> TimeInterval {
+        guard let dragId = draggingCueId,
+              let preview = draggingCuePreviewTime,
+              let start = draggingCueStartTime else {
+            return baseTime
+        }
+        let selectedIds = engine.effectiveSelectedMIDICueIds
+        if selectedIds.count >= 2 && selectedIds.contains(dragId) && selectedIds.contains(cue.id) {
+            return max(0.0, baseTime + (preview - start))
+        }
+        if dragId == cue.id {
+            return preview
+        }
+        return baseTime
+    }
+
+    @ViewBuilder
+    private func midiMultiSelectViewportOverlay(
+        geoWidth: CGFloat,
+        waveformHeight: CGFloat,
+        pixelsPerSecond: CGFloat,
+        currentScrollX: CGFloat
+    ) -> some View {
+        let selectedCues = engine.effectiveSelectedMIDICues
+        let selectedCount = selectedCues.count
+        let showActionBar = selectedCount >= 2 || (engine.isMultiSelectingMIDICues && selectedCount >= 1)
+
+        ZStack(alignment: .topLeading) {
+            if engine.isMultiSelectingMIDICues {
+                HStack(spacing: 8) {
+                    Text("Click cues to select (\(selectedCount))")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(Color(red: 0.28, green: 0.68, blue: 0.98))
+                    Button("Done") {
+                        engine.isMultiSelectingMIDICues = false
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Color(red: 0.28, green: 0.68, blue: 0.98).opacity(0.28))
+                    .cornerRadius(4)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color(red: 0.10, green: 0.12, blue: 0.16).opacity(0.94))
+                .clipShape(Capsule())
+                .overlay(
+                    Capsule()
+                        .stroke(Color(red: 0.28, green: 0.68, blue: 0.98).opacity(0.45), lineWidth: 1)
+                )
+                .frame(width: geoWidth, height: waveformHeight, alignment: .topTrailing)
+                .padding(.top, 8)
+                .padding(.trailing, 10)
+            }
+
+            if showActionBar {
+                let xs = selectedCues.map { cue -> CGFloat in
+                    let baseTime = engine.displayTime(forMIDICue: cue)
+                    let dispTime = previewDisplayTime(forMIDICue: cue, baseTime: baseTime)
+                    return currentScrollX + CGFloat(dispTime) * pixelsPerSecond
+                }
+                let rawMidX = ((xs.min() ?? geoWidth * 0.5) + (xs.max() ?? geoWidth * 0.5)) * 0.5
+                let clampedX = max(135, min(max(135, geoWidth - 135), rawMidX))
+
+                TimelineMultiSelectActionBar(
+                    isNudging: engine.isNudgingMIDICue,
+                    onEdit: {
+                        isShowingBatchEditMIDICues = true
+                    },
+                    onNudge: {
+                        withAnimation(.easeInOut(duration: 0.15)) {
+                            engine.isNudgingMIDICue.toggle()
+                        }
+                    },
+                    onDelete: {
+                        isConfirmingBatchDeleteMIDICues = true
+                    },
+                    onDeselectAll: {
+                        isShowingBatchEditMIDICues = false
+                        engine.deselectAllMIDICues()
+                    }
+                )
+                .popover(isPresented: $isShowingBatchEditMIDICues, arrowEdge: .bottom) {
+                    BatchEditMIDICuesPopoverView(
+                        engine: engine,
+                        selectedCues: selectedCues,
+                        onDismiss: {
+                            isShowingBatchEditMIDICues = false
+                        }
+                    )
+                }
+                .position(x: clampedX, y: 22)
+            }
+        }
+        .frame(width: geoWidth, height: waveformHeight, alignment: .topLeading)
+    }
+
     // MARK: - Active Cue Vertical Guideline Layer (Ends at the bottom of the shape)
     
     @ViewBuilder
@@ -1470,14 +1603,17 @@ public struct WaveformTimelineView: View {
         if engine.isEditDrawerOpen {
             switch engine.selectedEditDrawerItem {
             case .midiCues:
-                if let cueId = engine.selectedMIDICueId,
-                   let cue = engine.currentSong.midiCues.first(where: { $0.id == cueId }),
-                   !midiEngine.disabledBuses.contains(cue.bus),
-                   (!engine.isMIDICueTrimmedOut(cue) || engine.isEditingArrangement) {
-                    let cueTime = (draggingCueId == cue.id ? draggingCuePreviewTime : nil) ?? engine.displayTime(forMIDICue: cue)
+                let selectedIds = engine.effectiveSelectedMIDICueIds
+                ForEach(engine.currentSong.midiCues.filter {
+                    selectedIds.contains($0.id) &&
+                    !midiEngine.disabledBuses.contains($0.bus) &&
+                    (!engine.isMIDICueTrimmedOut($0) || engine.isEditingArrangement)
+                }) { cue in
+                    let baseTime = engine.displayTime(forMIDICue: cue)
+                    let cueTime = previewDisplayTime(forMIDICue: cue, baseTime: baseTime)
                     let cueX = CGFloat(cueTime) * pixelsPerSecond
                     let busColor = cue.bus.color
-                    
+
                     Rectangle()
                         .fill(busColor)
                         .frame(width: 1.8, height: lowerShapeBottomY)
@@ -1613,15 +1749,17 @@ public struct WaveformTimelineView: View {
         if engine.isEditDrawerOpen {
             switch engine.selectedEditDrawerItem {
             case .midiCues:
-                if let cueId = engine.selectedMIDICueId,
-                   let cue = engine.currentSong.midiCues.first(where: { $0.id == cueId }),
-                   !midiEngine.disabledBuses.contains(cue.bus),
-                   (!engine.isMIDICueTrimmedOut(cue) || engine.isEditingArrangement) {
+                let selectedIds = engine.effectiveSelectedMIDICueIds
+                ForEach(engine.currentSong.midiCues.filter {
+                    selectedIds.contains($0.id) &&
+                    !midiEngine.disabledBuses.contains($0.bus) &&
+                    (!engine.isMIDICueTrimmedOut($0) || engine.isEditingArrangement)
+                }) { cue in
                     let baseTime = engine.displayTime(forMIDICue: cue)
-                    let dispTime = (draggingCueId == cue.id ? draggingCuePreviewTime : nil) ?? baseTime
+                    let dispTime = previewDisplayTime(forMIDICue: cue, baseTime: baseTime)
                     let cueX = CGFloat(dispTime) * pixelsPerSecond
                     let busColor = cue.bus.color
-                    
+
                     // Floating interactive pill badge (4.3: clean text badge without shape icon)
                     Text(cue.pillBadgeText)
                         .font(.system(size: 10, weight: .bold))
@@ -1647,14 +1785,24 @@ public struct WaveformTimelineView: View {
                             currentTimeProvider: currentTimeProvider,
                             viewportWidth: viewportWidth,
                             onTap: {
-                                isAddingMIDICueAtPlayhead = false
-                                editingMIDICue = cue
+                                if NSEvent.modifierFlags.contains(.command) || engine.isMultiSelectingMIDICues {
+                                    engine.toggleMIDICueSelection(id: cue.id)
+                                } else {
+                                    isAddingMIDICueAtPlayhead = false
+                                    engine.selectSingleMIDICue(id: cue.id)
+                                    editingMIDICue = cue
+                                }
                             },
                             onCommit: { newTime in
-                                engine.moveMIDICue(id: cue.id, toDisplayTime: newTime)
+                                let ids = engine.effectiveSelectedMIDICueIds
+                                if ids.count >= 2 && ids.contains(cue.id) {
+                                    engine.moveMIDICues(ids: ids, byDisplayDelta: newTime - baseTime)
+                                } else {
+                                    engine.moveMIDICue(id: cue.id, toDisplayTime: newTime)
+                                }
                             }
                         ))
-                        .help("Click to Edit or Drag to Move MIDI Cue (\(cue.pillBadgeText))")
+                        .help("Click to Edit, Cmd+Click to Multi-Select, or Drag to Move (\(cue.pillBadgeText))")
                 }
                 
             case .directionalCues:
@@ -3321,6 +3469,7 @@ struct TimelineCuesLaneLayerView: View, Equatable {
     let selectedAutomationPointId: UUID?
     let selectedDirectionalCueId: UUID?
     let selectedMIDICueId: UUID?
+    let selectedMIDICueIds: Set<UUID>
     let engine: MultitrackAudioEngine
     @Binding var isAddingAutomationAtPlayhead: Bool
     @Binding var editingAutomationPoint: AutomationPoint?
@@ -3364,6 +3513,7 @@ struct TimelineCuesLaneLayerView: View, Equatable {
         lhs.selectedAutomationPointId == rhs.selectedAutomationPointId &&
         lhs.selectedDirectionalCueId == rhs.selectedDirectionalCueId &&
         lhs.selectedMIDICueId == rhs.selectedMIDICueId &&
+        lhs.selectedMIDICueIds == rhs.selectedMIDICueIds &&
         lhs.editingAutomationPoint?.id == rhs.editingAutomationPoint?.id &&
         lhs.editingDirectionalCue?.id == rhs.editingDirectionalCue?.id &&
         lhs.editingSMPTECue?.id == rhs.editingSMPTECue?.id &&
@@ -3684,7 +3834,19 @@ struct TimelineCuesLaneLayerView: View, Equatable {
                 let isTrimmedOut = engine.isMIDICueTrimmedOut(cue)
                 if !isTrimmedOut || isEditingArrangement {
                     let baseTime = engine.displayTime(forMIDICue: cue)
-                    let dispTime = (draggingCueId == cue.id ? draggingCuePreviewTime : nil) ?? baseTime
+                    let dispTime: TimeInterval = {
+                        if let dragId = draggingCueId,
+                           let preview = draggingCuePreviewTime,
+                           let start = draggingCueStartTime {
+                            if selectedMIDICueIds.count >= 2 && selectedMIDICueIds.contains(dragId) && selectedMIDICueIds.contains(cue.id) {
+                                return max(0.0, baseTime + (preview - start))
+                            }
+                            if dragId == cue.id {
+                                return preview
+                            }
+                        }
+                        return baseTime
+                    }()
                     let cueX = CGFloat(dispTime) * pixelsPerSecond
                     UpwardTriangle()
                         .fill(cue.bus.color)
@@ -3696,29 +3858,43 @@ struct TimelineCuesLaneLayerView: View, Equatable {
                         .highPriorityGesture(cueDragGesture(
                             id: cue.id,
                             baseTime: baseTime,
-                            onSelect: { engine.selectedMIDICueId = cue.id },
+                            onSelect: {
+                                if !selectedMIDICueIds.contains(cue.id)
+                                    && !NSEvent.modifierFlags.contains(.command)
+                                    && !engine.isMultiSelectingMIDICues {
+                                    engine.selectSingleMIDICue(id: cue.id)
+                                }
+                            },
                             onTap: {
                                 if isEditMIDICuesMode {
                                     isAddingMIDICueAtPlayhead = false
-                                    if selectedMIDICueId != cue.id {
-                                        engine.selectedMIDICueId = cue.id
+                                    if NSEvent.modifierFlags.contains(.command) || engine.isMultiSelectingMIDICues {
+                                        engine.toggleMIDICueSelection(id: cue.id)
+                                    } else {
+                                        engine.selectSingleMIDICue(id: cue.id)
+                                        editingMIDICue = cue
                                     }
-                                    editingMIDICue = cue
                                 } else {
                                     onSeek(dispTime)
                                 }
                             },
-                            onCommit: { newTime in engine.moveMIDICue(id: cue.id, toDisplayTime: newTime) }
+                            onCommit: { newTime in
+                                if selectedMIDICueIds.count >= 2 && selectedMIDICueIds.contains(cue.id) {
+                                    engine.moveMIDICues(ids: selectedMIDICueIds, byDisplayDelta: newTime - baseTime)
+                                } else {
+                                    engine.moveMIDICue(id: cue.id, toDisplayTime: newTime)
+                                }
+                            }
                         ))
                     .help(cue.displaySummary)
                     .contextMenu {
                         Button("Edit MIDI Cue (\(cue.displaySummary))...") {
-                            engine.selectedMIDICueId = cue.id
+                            engine.selectSingleMIDICue(id: cue.id)
                             isAddingMIDICueAtPlayhead = false
                             editingMIDICue = cue
                         }
                         Button("Nudge MIDI Cue") {
-                            engine.selectedMIDICueId = cue.id
+                            engine.selectSingleMIDICue(id: cue.id)
                             engine.isNudgingMIDICue = true
                         }
                         Button("Test MIDI Cue") {

@@ -302,4 +302,76 @@ struct JellyCloudMirrorTests {
         #expect(!fm.fileExists(atPath: legacyFile.path))
         #expect(fm.fileExists(atPath: jellySetlistsDir.appendingPathComponent("Migrated Set.jellyset").path))
     }
+
+    @Test
+    func setlistScheduledDateIncludedInIndexAndPreservedAcrossSongMirror() throws {
+        let root = try makeTempCloudRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let targetScheduledDate = ISO8601DateFormatter().date(from: "2026-12-20T15:00:00Z")!
+        let setlistId = UUID()
+        let setlist = Setlist(
+            id: setlistId,
+            name: "Sunday Service",
+            date: targetScheduledDate,
+            scheduledDate: targetScheduledDate,
+            songs: []
+        )
+
+        try JellyCloudMirror.shared.mirrorSetlistSync(setlist, cloudRoot: root)
+
+        let indexURL = root.appendingPathComponent("Jelly/index.json")
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+
+        let rawJSON = try String(contentsOf: indexURL, encoding: .utf8)
+        #expect(rawJSON.contains("\"scheduledDate\""))
+
+        let index1 = try decoder.decode(JellyCloudIndex.self, from: Data(contentsOf: indexURL))
+        let entry1 = try #require(index1.setlists.first(where: { $0.setlistId == setlistId }))
+        #expect(abs((entry1.scheduledDate?.timeIntervalSince1970 ?? 0) - targetScheduledDate.timeIntervalSince1970) < 1.0)
+
+        var extraChart = SongChart(title: "Extra Chart", artist: "Band", baseKey: "G", sourceFormat: .structured, sections: [])
+        extraChart.refreshRevisionHash()
+        let extraSong = Song(
+            id: UUID(),
+            title: "Extra Chart",
+            artist: "Band",
+            bpm: 120,
+            musicalKey: "G",
+            chart: extraChart
+        )
+        try JellyCloudMirror.shared.mirrorSongSync(extraSong, cloudRoot: root)
+
+        let index2 = try decoder.decode(JellyCloudIndex.self, from: Data(contentsOf: indexURL))
+        let entry2 = try #require(index2.setlists.first(where: { $0.setlistId == setlistId }))
+        #expect(abs((entry2.scheduledDate?.timeIntervalSince1970 ?? 0) - targetScheduledDate.timeIntervalSince1970) < 1.0)
+    }
+
+    @Test
+    func removeSetlistCleansUpPracticeBundleAndSupportsNameFallbackWhenIdIsNil() throws {
+        let root = try makeTempCloudRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let fm = FileManager.default
+        let setlistId = UUID()
+        let setlist = Setlist(id: setlistId, name: "Sunday Practice Test", songs: [])
+        try JellyCloudMirror.shared.mirrorSetlistSync(setlist, cloudRoot: root)
+
+        let practiceDir = root.appendingPathComponent("Jelly/Practice", isDirectory: true)
+        try fm.createDirectory(at: practiceDir, withIntermediateDirectories: true)
+        let practiceFile = practiceDir.appendingPathComponent("Sunday Practice Test.jellypractice")
+        try Data("zip-bytes".utf8).write(to: practiceFile)
+
+        let jellysetFile = root.appendingPathComponent("Jelly/Setlists/Sunday Practice Test.jellyset")
+        #expect(fm.fileExists(atPath: jellysetFile.path))
+        #expect(fm.fileExists(atPath: practiceFile.path))
+
+        try JellyCloudMirror.shared.removeSetlistSync(setlistId: nil, setlistName: "Sunday Practice Test", cloudRoot: root)
+
+        #expect(!fm.fileExists(atPath: jellysetFile.path))
+        #expect(!fm.fileExists(atPath: practiceFile.path))
+        let index = try makeDecoder().decode(JellyCloudIndex.self, from: Data(contentsOf: root.appendingPathComponent("Jelly/index.json")))
+        #expect(!index.setlists.contains(where: { $0.setlistId == setlistId }))
+    }
 }

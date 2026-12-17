@@ -67,6 +67,8 @@ public struct SetlistLibraryItem: Identifiable {
     public let hasUnresolvedServerUpdate: Bool
     public let lastSavedRevisionId: UUID?
     public let lastSavedByDeviceId: String?
+    public let scheduledDate: Date?
+    public let serviceType: String?
 
     public init(
         id: URL,
@@ -83,7 +85,9 @@ public struct SetlistLibraryItem: Identifiable {
         changeDescription: String? = nil,
         hasUnresolvedServerUpdate: Bool = false,
         lastSavedRevisionId: UUID? = nil,
-        lastSavedByDeviceId: String? = nil
+        lastSavedByDeviceId: String? = nil,
+        scheduledDate: Date? = nil,
+        serviceType: String? = nil
     ) {
         self.id = id
         self.url = url
@@ -100,6 +104,8 @@ public struct SetlistLibraryItem: Identifiable {
         self.hasUnresolvedServerUpdate = hasUnresolvedServerUpdate
         self.lastSavedRevisionId = lastSavedRevisionId
         self.lastSavedByDeviceId = lastSavedByDeviceId
+        self.scheduledDate = scheduledDate
+        self.serviceType = serviceType
     }
 }
 
@@ -755,7 +761,9 @@ public final class LibraryBrowserManager: ObservableObject {
                     changeDescription: item.changeDescription,
                     hasUnresolvedServerUpdate: false,
                     lastSavedRevisionId: matchesURL ? revisionId : item.lastSavedRevisionId,
-                    lastSavedByDeviceId: matchesURL ? deviceId : item.lastSavedByDeviceId
+                    lastSavedByDeviceId: matchesURL ? deviceId : item.lastSavedByDeviceId,
+                    scheduledDate: item.scheduledDate,
+                    serviceType: item.serviceType
                 )
                 didModify = true
             }
@@ -791,7 +799,9 @@ public final class LibraryBrowserManager: ObservableObject {
                     changeDescription: item.changeDescription,
                     hasUnresolvedServerUpdate: false,
                     lastSavedRevisionId: revisionId ?? item.lastSavedRevisionId,
-                    lastSavedByDeviceId: item.lastSavedByDeviceId
+                    lastSavedByDeviceId: item.lastSavedByDeviceId,
+                    scheduledDate: item.scheduledDate,
+                    serviceType: item.serviceType
                 )
                 didModify = true
             }
@@ -1637,10 +1647,11 @@ public final class LibraryBrowserManager: ObservableObject {
             let secs = totalSec % 60
             let formattedDur = String(format: "%d:%02d", mins, secs)
 
+            let effectiveScheduledDate = meta.scheduledDate ?? meta.date
             let dateFmt = DateFormatter()
             dateFmt.dateStyle = .medium
             dateFmt.timeStyle = .short
-            let dateStr = dateFmt.string(from: meta.scheduledDate ?? modDate)
+            let dateStr = dateFmt.string(from: effectiveScheduledDate)
 
             let allSongsDownloaded = (source == .local)
                 ? true
@@ -1661,7 +1672,9 @@ public final class LibraryBrowserManager: ObservableObject {
                 changeDescription: meta.changeDescription,
                 hasUnresolvedServerUpdate: rawServerCloudUpdate,
                 lastSavedRevisionId: meta.lastSavedRevisionId,
-                lastSavedByDeviceId: meta.lastSavedByDeviceId
+                lastSavedByDeviceId: meta.lastSavedByDeviceId,
+                scheduledDate: effectiveScheduledDate,
+                serviceType: meta.serviceType
             )
             setlistPackageCache.set(
                 url: url,
@@ -1936,8 +1949,12 @@ public final class LibraryBrowserManager: ObservableObject {
                 try fm.removeItem(at: placeholder)
             }
         }
-        if item.source == .cloud, let setlistId = deletedSetlistId, let cloudRoot = cloudRootURL {
-            JellyCloudMirror.shared.removeSetlistAsync(setlistId: setlistId, cloudRoot: cloudRoot)
+        if item.source == .cloud, let cloudRoot = cloudRootURL {
+            JellyCloudMirror.shared.removeSetlistAsync(
+                setlistId: deletedSetlistId,
+                setlistName: item.name,
+                cloudRoot: cloudRoot
+            )
         }
         refreshSetlists()
     }

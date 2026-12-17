@@ -46,6 +46,16 @@ public struct SettingsSheetView: View {
     @State private var showRemoteCopiedCheck: Bool = false
     @State private var showSyncCopiedCheck: Bool = false
 
+    // Jelly Cloud Share (Google Drive Join Link & QR)
+    @AppStorage("PB_JellyGDriveShareLink") private var jellyGDriveShareLink: String = ""
+    @AppStorage("PB_JellyGDriveFolderName") private var jellyGDriveCachedFolderName: String = ""
+    @AppStorage("PB_JellyGDriveSetlistCount") private var jellyGDriveCachedSetlistCount: Int = -1
+    @State private var isVerifyingJellyGDrive: Bool = false
+    @State private var jellyGDriveError: String? = nil
+    @State private var isJellyGDriveGuideExpanded: Bool = false
+    @State private var didCopyJellyJoinLink: Bool = false
+    @State private var isShowingLargeJellyQR: Bool = false
+
     public init(
         engine: MultitrackAudioEngine,
         isPresented: Binding<Bool>,
@@ -1124,6 +1134,7 @@ public struct SettingsSheetView: View {
                         if panel.runModal() == .OK, let url = panel.url {
                             library.setCloudLibraryFolder(url)
                             PadLibraryManager.shared.reloadPacks()
+                            clearJellyGDriveShareState()
                         }
                     }
                     .controlSize(.small)
@@ -1147,6 +1158,7 @@ public struct SettingsSheetView: View {
                         Button("Disconnect") {
                             library.disconnectCloudLibrary()
                             PadLibraryManager.shared.reloadPacks()
+                            clearJellyGDriveShareState()
                         }
                         .controlSize(.small)
                         .foregroundColor(Color(red: 0.95, green: 0.45, blue: 0.45))
@@ -1158,6 +1170,10 @@ public struct SettingsSheetView: View {
                         .font(.system(size: 11))
                         .foregroundColor(Color(white: 0.65))
                 }
+            }
+
+            if library.isCloudConnected, let cloudURL = library.cloudRootURL {
+                jellyCloudShareCard(cloudRootURL: cloudURL)
             }
 
             settingsCard {
@@ -1321,6 +1337,295 @@ public struct SettingsSheetView: View {
         showSyncCopiedCheck = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
             withAnimation(.easeOut(duration: 0.25)) { showSyncCopiedCheck = false }
+        }
+    }
+
+    @ViewBuilder
+    private func jellyCloudShareCard(cloudRootURL: URL) -> some View {
+        let extractedFolderId = JellyGDriveShareHelper.extractFolderId(from: jellyGDriveShareLink)
+        let cachedName = jellyGDriveCachedFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveName = cachedName.isEmpty ? "Jelly" : cachedName
+        let isParentFolderWarning = extractedFolderId != nil && !cachedName.isEmpty && cachedName.lowercased() != "jelly"
+        let showGuide = (extractedFolderId == nil) || isJellyGDriveGuideExpanded
+        let joinURL = extractedFolderId.flatMap {
+            JellyGDriveShareHelper.makeJellyJoinURL(folderId: $0, folderName: cachedName.isEmpty ? nil : cachedName)
+        }
+
+        settingsCard {
+            HStack(spacing: 8) {
+                Image(systemName: "qrcode")
+                    .font(.system(size: 13))
+                    .foregroundColor(Color(red: 0.35, green: 0.72, blue: 1.0))
+                Text("Jelly Cloud Share (Google Drive)")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(.white)
+                Spacer()
+
+                if isVerifyingJellyGDrive {
+                    Text("Verifying...")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundColor(Color(red: 0.35, green: 0.78, blue: 1.0))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color(red: 0.12, green: 0.24, blue: 0.34))
+                        .cornerRadius(4)
+                } else if jellyGDriveError != nil {
+                    Text("Access Error")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundColor(Color(red: 1.0, green: 0.48, blue: 0.48))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color(red: 0.35, green: 0.12, blue: 0.12))
+                        .cornerRadius(4)
+                } else if isParentFolderWarning {
+                    Text("Warning: \(effectiveName)")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundColor(Color(red: 1.0, green: 0.72, blue: 0.30))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color(red: 0.32, green: 0.22, blue: 0.08))
+                        .cornerRadius(4)
+                } else if extractedFolderId != nil {
+                    let countText = jellyGDriveCachedSetlistCount >= 0
+                        ? " • \(jellyGDriveCachedSetlistCount) \(jellyGDriveCachedSetlistCount == 1 ? "setlist" : "setlists")"
+                        : " (Cached)"
+                    Text("Connected: \(effectiveName)\(countText)")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundColor(Color(red: 0.25, green: 0.88, blue: 0.45))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color(red: 0.10, green: 0.28, blue: 0.16))
+                        .cornerRadius(4)
+                } else {
+                    Text("Not Configured")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundColor(Color(white: 0.55))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color(white: 0.20))
+                        .cornerRadius(4)
+                }
+            }
+
+            if extractedFolderId != nil {
+                Button(action: {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        isJellyGDriveGuideExpanded.toggle()
+                    }
+                }) {
+                    HStack(spacing: 5) {
+                        Image(systemName: isJellyGDriveGuideExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 10, weight: .bold))
+                        Text("Setup Guide & Share Link")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    }
+                    .foregroundColor(Color(red: 0.35, green: 0.72, blue: 1.0))
+                }
+                .buttonStyle(.plain)
+            }
+
+            if showGuide {
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack {
+                        Text("One-Time Google Drive Setup")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(.white)
+                        Spacer()
+                        Button("Reveal Jelly Folder in Finder") {
+                            let jellyURL = cloudRootURL.appendingPathComponent("Jelly", isDirectory: true)
+                            try? FileManager.default.createDirectory(at: jellyURL, withIntermediateDirectories: true)
+                            NSWorkspace.shared.activateFileViewerSelecting([jellyURL])
+                        }
+                        .controlSize(.small)
+                    }
+
+                    Text("1. Right-click the Jelly folder in Finder -> Share (or Manage access).")
+                        .font(.system(size: 11))
+                        .foregroundColor(Color(white: 0.72))
+                    Text("2. Set General access to Anyone with the link -> Viewer.")
+                        .font(.system(size: 11))
+                        .foregroundColor(Color(white: 0.72))
+                    Text("3. Click Copy link and paste it below.")
+                        .font(.system(size: 11))
+                        .foregroundColor(Color(white: 0.72))
+                }
+                .padding(10)
+                .background(Color.black.opacity(0.24))
+                .cornerRadius(7)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7)
+                        .stroke(Color.white.opacity(0.06), lineWidth: 1)
+                )
+
+                HStack(spacing: 6) {
+                    TextField("Paste Google Drive share link...", text: $jellyGDriveShareLink)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11.5))
+
+                    Button("Paste Link") {
+                        if let clip = NSPasteboard.general.string(forType: .string) {
+                            jellyGDriveShareLink = clip.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if let fid = JellyGDriveShareHelper.extractFolderId(from: jellyGDriveShareLink) {
+                                verifyJellyGDriveFolder(id: fid)
+                            }
+                        }
+                    }
+                    .controlSize(.small)
+
+                    Button("Verify") {
+                        if let fid = JellyGDriveShareHelper.extractFolderId(from: jellyGDriveShareLink) {
+                            verifyJellyGDriveFolder(id: fid)
+                        } else {
+                            jellyGDriveError = "Could not find a valid Google Drive folder ID in that link."
+                        }
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(jellyGDriveShareLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isVerifyingJellyGDrive)
+                }
+            }
+
+            if isParentFolderWarning {
+                Text("Heads up: this link points to \"\(effectiveName)\" instead of the \"Jelly\" subfolder. Share only the Jelly folder so multitrack audio stays private.")
+                    .font(.system(size: 11))
+                    .foregroundColor(Color(red: 1.0, green: 0.82, blue: 0.48))
+                    .padding(9)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(red: 0.30, green: 0.21, blue: 0.08))
+                    .cornerRadius(6)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color(red: 1.0, green: 0.72, blue: 0.30).opacity(0.35), lineWidth: 1)
+                    )
+            }
+
+            if let err = jellyGDriveError {
+                Text(err)
+                    .font(.system(size: 11))
+                    .foregroundColor(Color(red: 1.0, green: 0.58, blue: 0.58))
+                    .padding(9)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(red: 0.30, green: 0.11, blue: 0.11))
+                    .cornerRadius(6)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color(red: 0.95, green: 0.35, blue: 0.35).opacity(0.35), lineWidth: 1)
+                    )
+            }
+
+            if let url = joinURL, let qrImage = JellyGDriveShareHelper.makeQRCodeImage(for: url.absoluteString) {
+                HStack(alignment: .center, spacing: 14) {
+                    Button(action: { isShowingLargeJellyQR = true }) {
+                        VStack(spacing: 4) {
+                            Image(nsImage: qrImage)
+                                .interpolation(.none)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 124, height: 124)
+                                .padding(10)
+                                .background(Color.white)
+                                .cornerRadius(10)
+                            Text("Click to enlarge")
+                                .font(.system(size: 10))
+                                .foregroundColor(Color(white: 0.55))
+                        }
+                    }
+                    .buttonStyle(.plain)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(url.absoluteString)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundColor(Color(white: 0.68))
+                            .lineLimit(3)
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.black.opacity(0.25))
+                            .cornerRadius(6)
+
+                        HStack(spacing: 6) {
+                            Button(didCopyJellyJoinLink ? "✓ Copied!" : "Copy Join Link") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(url.absoluteString, forType: .string)
+                                didCopyJellyJoinLink = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                                    didCopyJellyJoinLink = false
+                                }
+                            }
+                            .controlSize(.small)
+                            .buttonStyle(.borderedProminent)
+
+                            Button("Test in Browser") {
+                                NSWorkspace.shared.open(url)
+                            }
+                            .controlSize(.small)
+
+                            if !showGuide, let fid = extractedFolderId {
+                                Button("Verify") {
+                                    verifyJellyGDriveFolder(id: fid)
+                                }
+                                .controlSize(.small)
+                                .disabled(isVerifyingJellyGDrive)
+                            }
+                        }
+                    }
+                }
+                .sheet(isPresented: $isShowingLargeJellyQR) {
+                    VStack(spacing: 14) {
+                        Text("Scan to Join Jelly Cloud")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundColor(.white)
+                        if let bigQR = JellyGDriveShareHelper.makeQRCodeImage(for: url.absoluteString, size: NSSize(width: 260, height: 260)) {
+                            Image(nsImage: bigQR)
+                                .interpolation(.none)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 240, height: 240)
+                                .padding(14)
+                                .background(Color.white)
+                                .cornerRadius(12)
+                        }
+                        Text("Connected: \(effectiveName)")
+                            .font(.system(size: 12))
+                            .foregroundColor(Color(white: 0.65))
+                        Button("Done") {
+                            isShowingLargeJellyQR = false
+                        }
+                        .keyboardShortcut(.defaultAction)
+                        .buttonStyle(.borderedProminent)
+                    }
+                    .padding(24)
+                    .background(Color(red: 0.12, green: 0.13, blue: 0.15))
+                }
+            }
+        }
+    }
+
+    private func clearJellyGDriveShareState() {
+        jellyGDriveShareLink = ""
+        jellyGDriveCachedFolderName = ""
+        jellyGDriveCachedSetlistCount = -1
+        jellyGDriveError = nil
+        isJellyGDriveGuideExpanded = false
+    }
+
+    private func verifyJellyGDriveFolder(id: String) {
+        isVerifyingJellyGDrive = true
+        jellyGDriveError = nil
+        Task {
+            do {
+                let result = try await JellyGDriveShareHelper.verifyFolder(folderId: id)
+                await MainActor.run {
+                    jellyGDriveCachedFolderName = result.folderName
+                    jellyGDriveCachedSetlistCount = result.setlistCount
+                    isVerifyingJellyGDrive = false
+                    isJellyGDriveGuideExpanded = false
+                }
+            } catch {
+                await MainActor.run {
+                    jellyGDriveError = error.localizedDescription
+                    isVerifyingJellyGDrive = false
+                }
+            }
         }
     }
 }

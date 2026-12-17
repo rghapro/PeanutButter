@@ -48,6 +48,7 @@ public struct AddSongMenuPopoverView: View {
     private static let musicalKeys = ["C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"]
 
     @State private var screen: Screen = .root
+    @State private var isNavigatingForward: Bool = true
 
     // Click & Pad form state
     @State private var nameText: String = ""
@@ -106,35 +107,52 @@ public struct AddSongMenuPopoverView: View {
         return Self.timeSignatureOptions[clamped]
     }
 
+    private func navigate(to target: Screen, forward: Bool) {
+        isNavigatingForward = forward
+        withAnimation(PopoverSlideNavigation.animation) {
+            screen = target
+        }
+    }
+
+    @ViewBuilder
+    private func slidePage<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        content()
+            .popoverSlidePage(
+                background: Color(red: 0.11, green: 0.12, blue: 0.14),
+                forward: isNavigatingForward
+            )
+    }
+
     public var body: some View {
-        Group {
+        ZStack {
             switch screen {
             case .root:
-                rootMenuBody
+                slidePage { rootMenuBody }
             case .songs:
-                SongLibraryBrowserView(
-                    engine: engine,
-                    insertAtIndex: insertAtIndex,
-                    onImportFromFinder: onImportFromFinder,
-                    onImportFromFolder: onImportFromFolder,
-                    onBuildNewSong: onBuildNewSong,
-                    onDismiss: onDismiss,
-                    onBack: {
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            screen = .root
+                slidePage {
+                    SongLibraryBrowserView(
+                        engine: engine,
+                        insertAtIndex: insertAtIndex,
+                        onImportFromFinder: onImportFromFinder,
+                        onImportFromFolder: onImportFromFolder,
+                        onBuildNewSong: onBuildNewSong,
+                        onDismiss: onDismiss,
+                        onBack: {
+                            navigate(to: .root, forward: false)
                         }
-                    }
-                )
+                    )
+                }
             case .clickAndPad:
-                clickAndPadBody
+                slidePage { clickAndPadBody }
             case .padPackPicker:
-                padPackPickerBody
+                slidePage { padPackPickerBody }
             case .keyPicker:
-                keyPickerBody
+                slidePage { keyPickerBody }
             }
         }
         .frame(width: 330, height: 525)
         .background(Color(red: 0.11, green: 0.12, blue: 0.14))
+        .clipped()
         .onChange(of: screen) { _, newScreen in
             if newScreen != .clickAndPad {
                 isTempoFieldFocused = false
@@ -177,17 +195,13 @@ public struct AddSongMenuPopoverView: View {
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(spacing: 0) {
                     rootMenuRow(title: "Songs") {
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            screen = .songs
-                        }
+                        navigate(to: .songs, forward: true)
                     }
 
                     rowDivider
 
                     rootMenuRow(title: "Click & Pad") {
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            screen = .clickAndPad
-                        }
+                        navigate(to: .clickAndPad, forward: true)
                     }
 
                     rowDivider
@@ -249,9 +263,7 @@ public struct AddSongMenuPopoverView: View {
 
                 HStack {
                     Button(action: {
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            screen = .root
-                        }
+                        navigate(to: .root, forward: false)
                     }) {
                         Image(systemName: "chevron.left")
                             .font(.system(size: 13.5, weight: .semibold))
@@ -321,9 +333,7 @@ public struct AddSongMenuPopoverView: View {
                             rowDivider
 
                             Button(action: {
-                                withAnimation(.easeInOut(duration: 0.16)) {
-                                    screen = .padPackPicker
-                                }
+                                navigate(to: .padPackPicker, forward: true)
                             }) {
                                 HStack(spacing: 10) {
                                     padThumbnailView(for: selectedPadPack)
@@ -354,9 +364,7 @@ public struct AddSongMenuPopoverView: View {
                             rowDivider
 
                             Button(action: {
-                                withAnimation(.easeInOut(duration: 0.16)) {
-                                    screen = .keyPicker
-                                }
+                                navigate(to: .keyPicker, forward: true)
                             }) {
                                 HStack {
                                     Text("Key")
@@ -704,9 +712,7 @@ public struct AddSongMenuPopoverView: View {
 
                 HStack {
                     Button(action: {
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            screen = .clickAndPad
-                        }
+                        navigate(to: .clickAndPad, forward: false)
                     }) {
                         HStack(spacing: 3) {
                             Image(systemName: "chevron.left")
@@ -791,9 +797,7 @@ public struct AddSongMenuPopoverView: View {
                             } else {
                                 Button(action: {
                                     selectedPadPackId = pack.id
-                                    withAnimation(.easeInOut(duration: 0.14)) {
-                                        screen = .clickAndPad
-                                    }
+                                    navigate(to: .clickAndPad, forward: false)
                                 }) {
                                     HStack(spacing: 10) {
                                         padThumbnailView(for: pack)
@@ -898,9 +902,7 @@ public struct AddSongMenuPopoverView: View {
 
                 HStack {
                     Button(action: {
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            screen = .clickAndPad
-                        }
+                        navigate(to: .clickAndPad, forward: false)
                     }) {
                         HStack(spacing: 3) {
                             Image(systemName: "chevron.left")
@@ -928,9 +930,7 @@ public struct AddSongMenuPopoverView: View {
                         let isSelected = (selectedKey == keyName)
                         Button(action: {
                             selectedKey = keyName
-                            withAnimation(.easeInOut(duration: 0.14)) {
-                                screen = .clickAndPad
-                            }
+                            navigate(to: .clickAndPad, forward: false)
                         }) {
                             HStack {
                                 Text(keyName)

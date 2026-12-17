@@ -87,9 +87,13 @@ public final class PracticeAudioBouncer: ObservableObject {
     public func prepareSetlist(
         engine: MultitrackAudioEngine,
         cacheRootURL: URL? = nil,
+        includedSongIds: Set<UUID>? = nil,
         progress: ((PracticePrepareStatus) -> Void)? = nil
     ) async throws -> PracticeSetManifest {
-        let setlist = engine.currentSetlist
+        var setlist = engine.currentSetlist
+        if let includedSongIds {
+            setlist.songs = setlist.songs.filter { includedSongIds.contains($0.id) }
+        }
         let sig = setlistSignature(for: setlist, engine: engine)
 
         if preparedSetlistSignature == sig,

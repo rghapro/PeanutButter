@@ -556,6 +556,7 @@ extension MultitrackAudioEngine {
         let sortedBefore = currentSong.midiCues.sorted { $0.time < $1.time }
         let removedIdx = sortedBefore.firstIndex(where: { $0.id == id })
         currentSong.midiCues.removeAll { $0.id == id }
+        selectedMIDICueIds.remove(id)
         if selectedMIDICueId == id {
             let remaining = currentSong.midiCues.sorted { $0.time < $1.time }
             if let idx = removedIdx, !remaining.isEmpty {
@@ -568,11 +569,29 @@ extension MultitrackAudioEngine {
         }
         syncCurrentSongMIDICuesToSetlist()
     }
+
+    public func removeMIDICues(ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        currentSong.midiCues.removeAll { ids.contains($0.id) }
+        selectedMIDICueIds.subtract(ids)
+        if let single = selectedMIDICueId, ids.contains(single) {
+            selectedMIDICueId = selectedMIDICueIds.first
+        }
+        if selectedMIDICueIds.isEmpty {
+            selectedMIDICueId = nil
+            isNudgingMIDICue = false
+            isMultiSelectingMIDICues = false
+        }
+        syncCurrentSongMIDICuesToSetlist()
+    }
     
     public func clearAllMIDICues() {
         selectedMIDICueId = nil
+        selectedMIDICueIds = []
+        isMultiSelectingMIDICues = false
         isNudgingMIDICue = false
         requestedEditMIDICueId = nil
+        requestedBatchEditMIDICues = false
         guard !currentSong.midiCues.isEmpty else { return }
         currentSong.midiCues.removeAll()
         syncCurrentSongMIDICuesToSetlist()
@@ -581,6 +600,114 @@ extension MultitrackAudioEngine {
     public var selectedMIDICue: MIDICue? {
         guard let id = selectedMIDICueId else { return nil }
         return currentSong.midiCues.first(where: { $0.id == id })
+    }
+
+    public var effectiveSelectedMIDICueIds: Set<UUID> {
+        if !selectedMIDICueIds.isEmpty {
+            return selectedMIDICueIds
+        }
+        if let single = selectedMIDICueId {
+            return [single]
+        }
+        return []
+    }
+
+    public var effectiveSelectedMIDICues: [MIDICue] {
+        let ids = effectiveSelectedMIDICueIds
+        return currentSong.midiCues.filter { ids.contains($0.id) }.sorted { $0.time < $1.time }
+    }
+
+    public func toggleMIDICueSelection(id: UUID) {
+        if selectedMIDICueIds.isEmpty, let single = selectedMIDICueId {
+            if single == id {
+                selectedMIDICueId = nil
+                isNudgingMIDICue = false
+                return
+            }
+            selectedMIDICueIds = [single, id]
+        } else if selectedMIDICueIds.contains(id) {
+            selectedMIDICueIds.remove(id)
+        } else {
+            selectedMIDICueIds.insert(id)
+        }
+        selectedMIDICueId = selectedMIDICueIds.first
+        if selectedMIDICueIds.isEmpty {
+            isNudgingMIDICue = false
+        }
+    }
+
+    public func selectSingleMIDICue(id: UUID) {
+        selectedMIDICueIds = [id]
+        selectedMIDICueId = id
+    }
+
+    public func selectMIDICues(ids: Set<UUID>) {
+        selectedMIDICueIds = ids
+        selectedMIDICueId = ids.first
+        isNudgingMIDICue = false
+    }
+
+    public func deselectAllMIDICues() {
+        selectedMIDICueIds = []
+        selectedMIDICueId = nil
+        isMultiSelectingMIDICues = false
+        isNudgingMIDICue = false
+        requestedBatchEditMIDICues = false
+    }
+
+    public func selectMIDICuesInCurrentSection(buses: Set<MIDIBus>) {
+        guard !buses.isEmpty else {
+            deselectAllMIDICues()
+            return
+        }
+        let sections = currentSong.sections
+        let targetSection = sections.first(where: { playbackOffsetSeconds >= $0.startTime && playbackOffsetSeconds < $0.endTime })
+            ?? sections.min(by: { abs($0.startTime - playbackOffsetSeconds) < abs($1.startTime - playbackOffsetSeconds) })
+        guard let sec = targetSection else {
+            deselectAllMIDICues()
+            return
+        }
+        let matching = currentSong.midiCues.filter { cue in
+            guard buses.contains(cue.bus), !isMIDICueTrimmedOut(cue) else { return false }
+            if let cueSecId = cue.sectionId {
+                return cueSecId == sec.id
+            }
+            return cue.time >= sec.startTime && cue.time < sec.endTime
+        }
+        selectMIDICues(ids: Set(matching.map(\.id)))
+    }
+
+    public func selectAllMIDICues(buses: Set<MIDIBus>) {
+        guard !buses.isEmpty else {
+            deselectAllMIDICues()
+            return
+        }
+        let matching = currentSong.midiCues.filter { cue in
+            buses.contains(cue.bus) && !isMIDICueTrimmedOut(cue)
+        }
+        selectMIDICues(ids: Set(matching.map(\.id)))
+    }
+
+    public func batchUpdateMIDICues(ids: Set<UUID>, bus: MIDIBus?, primaryValue: Int?, velocityOffset: Int) {
+        guard !ids.isEmpty else { return }
+        var changed = false
+        for idx in currentSong.midiCues.indices where ids.contains(currentSong.midiCues[idx].id) {
+            if let bus = bus {
+                currentSong.midiCues[idx].bus = bus
+                changed = true
+            }
+            if let pv = primaryValue {
+                currentSong.midiCues[idx].primaryValue = max(0, min(127, pv))
+                changed = true
+            }
+            if velocityOffset != 0 {
+                currentSong.midiCues[idx].secondaryValue = max(1, min(127, currentSong.midiCues[idx].secondaryValue + velocityOffset))
+                changed = true
+            }
+        }
+        if changed {
+            syncCurrentSongMIDICuesToSetlist()
+        }
     }
     
     /// Handles the top-left `<` button in MIDI Cues mode:
@@ -625,22 +752,32 @@ extension MultitrackAudioEngine {
         }
     }
     
-    /// Nudges the currently selected MIDI cue by `step` 16th-note increments
+    /// Nudges all currently selected MIDI cues by `step` 16th-note increments while preserving relative spacing
     public func nudgeSelectedMIDICue(bySixteenthNotes step: Int) {
-        guard let id = selectedMIDICueId,
-              let idx = currentSong.midiCues.firstIndex(where: { $0.id == id }) else { return }
-        
-        var cue = currentSong.midiCues[idx]
-        let activeBPM = currentSong.activeMarker(at: cue.time)?.instantaneousBPM ?? currentSong.bpm
+        let ids = effectiveSelectedMIDICueIds
+        let indices = currentSong.midiCues.indices.filter { ids.contains(currentSong.midiCues[$0].id) }
+        guard !indices.isEmpty else { return }
+
+        let anchorCue = currentSong.midiCues[indices[0]]
+        let activeBPM = currentSong.activeMarker(at: anchorCue.time)?.instantaneousBPM ?? currentSong.bpm
         let beatSec = (60.0 / max(20.0, activeBPM)) * (4.0 / Double(max(1, currentSong.timeSignatureDenominator)))
         let sixteenthSec = (currentSong.timeSignatureDenominator == 8) ? (beatSec / 2.0) : (beatSec / 4.0)
+        let rawDelta = Double(step) * sixteenthSec
         let maxTime = currentSongDuration > 0 ? currentSongDuration : max(300.0, currentSong.totalDuration)
-        
-        cue.time = max(0.0, min(maxTime, cue.time + Double(step) * sixteenthSec))
-        if let matchedSection = currentSong.sections.first(where: { cue.time >= $0.startTime && cue.time < $0.endTime }) {
-            cue.sectionId = matchedSection.id
+
+        let minCueTime = indices.map { currentSong.midiCues[$0].time }.min() ?? 0.0
+        let maxCueTime = indices.map { currentSong.midiCues[$0].time }.max() ?? 0.0
+        let clampedDelta = max(-minCueTime, min(maxTime - maxCueTime, rawDelta))
+
+        for idx in indices {
+            var cue = currentSong.midiCues[idx]
+            cue.time = max(0.0, min(maxTime, cue.time + clampedDelta))
+            if let matchedSection = currentSong.sections.first(where: { cue.time >= $0.startTime && cue.time < $0.endTime }) {
+                cue.sectionId = matchedSection.id
+            }
+            currentSong.midiCues[idx] = cue
         }
-        currentSong.midiCues[idx] = cue
+        currentSong.midiCues.sort { $0.time < $1.time }
         syncCurrentSongMIDICuesToSetlist()
     }
     

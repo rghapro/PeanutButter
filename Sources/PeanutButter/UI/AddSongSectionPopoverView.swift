@@ -28,6 +28,7 @@ public struct AddSongSectionPopoverView: View {
     @State private var rampCurve: TempoCurveType = .easeIn
     @State private var activeSourceStartBPM: Double = 120.0
     @State private var isChoosingKeyChange: Bool = false
+    @State private var isNavigatingForward: Bool = true
     @State private var selectedKeyRoot: String = "C"
     @State private var selectedKeyIsMinor: Bool = false
     @State private var keyChangePitchShiftAudio: Bool = false
@@ -82,14 +83,28 @@ public struct AddSongSectionPopoverView: View {
             Divider()
                 .background(Color(white: 0.22))
             
-            if isChoosingTimeSignature {
-                timeSignaturePickerView
-            } else if isChoosingTempo {
-                tempoPickerView
-            } else if isChoosingKeyChange {
-                keyChangePickerView
-            } else {
-                let isSongSectionsMode = insertAfterIndex == nil && !(engine.isEditDrawerOpen && engine.selectedEditDrawerItem == .setlistSongMap)
+            ZStack {
+                if isChoosingTimeSignature {
+                    timeSignaturePickerView
+                        .popoverSlidePage(
+                            background: Color(red: 0.11, green: 0.12, blue: 0.13),
+                            forward: isNavigatingForward
+                        )
+                } else if isChoosingTempo {
+                    tempoPickerView
+                        .popoverSlidePage(
+                            background: Color(red: 0.11, green: 0.12, blue: 0.13),
+                            forward: isNavigatingForward
+                        )
+                } else if isChoosingKeyChange {
+                    keyChangePickerView
+                        .popoverSlidePage(
+                            background: Color(red: 0.11, green: 0.12, blue: 0.13),
+                            forward: isNavigatingForward
+                        )
+                } else {
+                    VStack(spacing: 0) {
+                        let isSongSectionsMode = insertAfterIndex == nil && !(engine.isEditDrawerOpen && engine.selectedEditDrawerItem == .setlistSongMap)
                 if isSongSectionsMode {
                     // Custom Section Name Input Field (Section Labeling mode only)
                     HStack(spacing: 6) {
@@ -130,7 +145,10 @@ public struct AddSongSectionPopoverView: View {
                         let curTS = engine.currentSong.timeSignature(atSourceTime: srcTime)
                         selectedNumerator = curTS.numerator
                         selectedDenominator = curTS.denominator
-                        isChoosingTimeSignature = true
+                        isNavigatingForward = true
+                        withAnimation(PopoverSlideNavigation.animation) {
+                            isChoosingTimeSignature = true
+                        }
                     }) {
                         HStack(spacing: 8) {
                             Image(systemName: "metronome")
@@ -165,7 +183,10 @@ public struct AddSongSectionPopoverView: View {
                         tempoTargetBPMText = Song.formatBPM(curBPM, decimals: Song.tempoDecimalPrecision(for: curBPM))
                         rampBars = 2
                         rampBeats = Double(max(1, curTS.numerator) * 2)
-                        isChoosingTempo = true
+                        isNavigatingForward = true
+                        withAnimation(PopoverSlideNavigation.animation) {
+                            isChoosingTempo = true
+                        }
                     }) {
                         HStack(spacing: 8) {
                             Image(systemName: "speedometer")
@@ -201,7 +222,10 @@ public struct AddSongSectionPopoverView: View {
                             ?? "C"
                         selectedKeyIsMinor = isMin
                         keyChangePitchShiftAudio = false
-                        isChoosingKeyChange = true
+                        isNavigatingForward = true
+                        withAnimation(PopoverSlideNavigation.animation) {
+                            isChoosingKeyChange = true
+                        }
                     }) {
                         HStack(spacing: 8) {
                             Image(systemName: "music.note")
@@ -274,7 +298,15 @@ public struct AddSongSectionPopoverView: View {
                     .padding(.vertical, 4)
                 }
                 .frame(maxHeight: .infinity)
+                    }
+                    .popoverSlidePage(
+                        background: Color(red: 0.11, green: 0.12, blue: 0.13),
+                        forward: isNavigatingForward
+                    )
+                }
             }
+            .frame(maxHeight: .infinity)
+            .clipped()
             
             Divider()
                 .background(Color(white: 0.22))
@@ -406,7 +438,12 @@ public struct AddSongSectionPopoverView: View {
         let presets: [(Int, Int)] = [(2, 4), (3, 4), (4, 4), (5, 4), (6, 8), (7, 8), (9, 8), (12, 8)]
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Button(action: { isChoosingTimeSignature = false }) {
+                Button(action: {
+                    isNavigatingForward = false
+                    withAnimation(PopoverSlideNavigation.animation) {
+                        isChoosingTimeSignature = false
+                    }
+                }) {
                     HStack(spacing: 4) {
                         Image(systemName: "chevron.left")
                         Text("Back")
@@ -493,7 +530,12 @@ public struct AddSongSectionPopoverView: View {
         let accent = Color(red: 0.72, green: 0.50, blue: 1.0)
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Button(action: { isChoosingKeyChange = false }) {
+                Button(action: {
+                    isNavigatingForward = false
+                    withAnimation(PopoverSlideNavigation.animation) {
+                        isChoosingKeyChange = false
+                    }
+                }) {
                     HStack(spacing: 4) {
                         Image(systemName: "chevron.left")
                         Text("Back")
@@ -625,7 +667,12 @@ public struct AddSongSectionPopoverView: View {
         return ScrollView(.vertical, showsIndicators: false) {
         VStack(alignment: .leading, spacing: 11) {
             HStack {
-                Button(action: { isChoosingTempo = false }) {
+                Button(action: {
+                    isNavigatingForward = false
+                    withAnimation(PopoverSlideNavigation.animation) {
+                        isChoosingTempo = false
+                    }
+                }) {
                     HStack(spacing: 4) {
                         Image(systemName: "chevron.left")
                         Text("Back")

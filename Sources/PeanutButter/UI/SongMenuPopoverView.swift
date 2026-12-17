@@ -25,6 +25,7 @@ public struct SongMenuPopoverView: View {
     
     @State private var stagedSong: Song?
     @State private var currentScreen: MenuScreen = .main
+    @State private var isNavigatingForward: Bool = true
     @State private var playlistText: String = ""
     @State private var playlistItemText: String = ""
     @State private var midiCuesStatusMessage: String? = nil
@@ -127,14 +128,32 @@ public struct SongMenuPopoverView: View {
         return String(format: "%d:%02d", m, s)
     }
     
+    private func navigate(to screen: MenuScreen, forward: Bool) {
+        isNavigatingForward = forward
+        withAnimation(PopoverSlideNavigation.animation) {
+            currentScreen = screen
+        }
+    }
+
+    @ViewBuilder
+    private func slidePage<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        VStack(spacing: 0) {
+            content()
+        }
+        .popoverSlidePage(
+            background: Color(red: 0.10, green: 0.11, blue: 0.13),
+            forward: isNavigatingForward
+        )
+    }
+
     public var body: some View {
         ZStack {
             Color(red: 0.10, green: 0.11, blue: 0.13)
                 .ignoresSafeArea()
-            
-            VStack(spacing: 0) {
-                switch currentScreen {
-                case .main:
+
+            switch currentScreen {
+            case .main:
+                slidePage {
                     mainMenuHeader
                     Divider().background(Color(white: 0.18))
                     ScrollView(showsIndicators: true) {
@@ -142,8 +161,10 @@ public struct SongMenuPopoverView: View {
                             .padding(.horizontal, 14)
                             .padding(.vertical, 12)
                     }
-                    
-                case .arrangementSelection:
+                }
+
+            case .arrangementSelection:
+                slidePage {
                     arrangementSubmenuHeader
                     Divider().background(Color(white: 0.18))
                     ScrollView(showsIndicators: true) {
@@ -151,8 +172,10 @@ public struct SongMenuPopoverView: View {
                             .padding(.horizontal, 14)
                             .padding(.vertical, 12)
                     }
-                    
-                case .saveAsNewArrangement:
+                }
+
+            case .saveAsNewArrangement:
+                slidePage {
                     saveAsNewArrangementHeader
                     Divider().background(Color(white: 0.18))
                     ScrollView(showsIndicators: true) {
@@ -160,8 +183,10 @@ public struct SongMenuPopoverView: View {
                             .padding(.horizontal, 14)
                             .padding(.vertical, 12)
                     }
-                    
-                case .keySelection:
+                }
+
+            case .keySelection:
+                slidePage {
                     keySubmenuHeader
                     Divider().background(Color(white: 0.18))
                     ScrollView(showsIndicators: true) {
@@ -169,15 +194,19 @@ public struct SongMenuPopoverView: View {
                             .padding(.horizontal, 14)
                             .padding(.vertical, 12)
                     }
-                    
-                case .tempoSelection:
+                }
+
+            case .tempoSelection:
+                slidePage {
                     tempoSubmenuHeader
                     Divider().background(Color(white: 0.18))
                     tempoSubmenuContent
                         .padding(.horizontal, 14)
                         .padding(.vertical, 12)
-                    
-                case .padSelection:
+                }
+
+            case .padSelection:
+                slidePage {
                     padSubmenuHeader
                     Divider().background(Color(white: 0.18))
                     ScrollView(showsIndicators: true) {
@@ -185,8 +214,10 @@ public struct SongMenuPopoverView: View {
                             .padding(.horizontal, 14)
                             .padding(.vertical, 12)
                     }
+                }
 
-                case .trackSelection:
+            case .trackSelection:
+                slidePage {
                     trackSelectionSubmenuHeader
                     Divider().background(Color(white: 0.18))
                     ScrollView(showsIndicators: true) {
@@ -200,6 +231,7 @@ public struct SongMenuPopoverView: View {
             }
         }
         .frame(width: 325, height: 530)
+        .clipped()
         .cornerRadius(12)
         .overlay(
             RoundedRectangle(cornerRadius: 12)
@@ -373,9 +405,7 @@ public struct SongMenuPopoverView: View {
                 renamingArrangementId = nil
                 renameArrangementError = nil
                 focusedRenameArrangementId = nil
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    currentScreen = .main
-                }
+                navigate(to: .main, forward: false)
             }) {
                 HStack(spacing: 4) {
                     Image(systemName: "chevron.left")
@@ -449,9 +479,7 @@ public struct SongMenuPopoverView: View {
     private var saveAsNewArrangementHeader: some View {
         HStack {
             Button(action: {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    currentScreen = .main
-                }
+                navigate(to: .main, forward: false)
             }) {
                 Text("Cancel")
                     .font(.system(size: 14, weight: .regular))
@@ -487,17 +515,13 @@ public struct SongMenuPopoverView: View {
         let newId = engine.saveAsNewArrangement(name: trimmed, forSongIndex: effectiveSongIndex)
         pendingArrangementId = newId
         newArrangementName = ""
-        withAnimation(.easeInOut(duration: 0.18)) {
-            currentScreen = .main
-        }
+        navigate(to: .main, forward: false)
     }
     
     private var trackSelectionSubmenuHeader: some View {
         HStack {
             Button(action: {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    currentScreen = .main
-                }
+                navigate(to: .main, forward: false)
             }) {
                 HStack(spacing: 4) {
                     Image(systemName: "chevron.left")
@@ -610,9 +634,7 @@ public struct SongMenuPopoverView: View {
     private var keySubmenuHeader: some View {
         HStack {
             Button(action: {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    currentScreen = .main
-                }
+                navigate(to: .main, forward: false)
             }) {
                 HStack(spacing: 4) {
                     Image(systemName: "chevron.left")
@@ -648,9 +670,7 @@ public struct SongMenuPopoverView: View {
         HStack {
             Button(action: {
                 commitTypedTempoInput()
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    currentScreen = .main
-                }
+                navigate(to: .main, forward: false)
             }) {
                 HStack(spacing: 4) {
                     Image(systemName: "chevron.left")
@@ -685,9 +705,7 @@ public struct SongMenuPopoverView: View {
     private var padSubmenuHeader: some View {
         HStack {
             Button(action: {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    currentScreen = .main
-                }
+                navigate(to: .main, forward: false)
             }) {
                 HStack(spacing: 4) {
                     Image(systemName: "chevron.left")
@@ -730,9 +748,7 @@ public struct SongMenuPopoverView: View {
                 VStack(spacing: 0) {
                     // Arrangement row (Opens Arrangement Submenu)
                     Button(action: {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            currentScreen = .arrangementSelection
-                        }
+                        navigate(to: .arrangementSelection, forward: true)
                     }) {
                         HStack {
                             Text("Arrangement")
@@ -809,9 +825,7 @@ public struct SongMenuPopoverView: View {
                     Button(action: {
                         let nextCount = targetSong.savedArrangements.count + 1
                         newArrangementName = "Arrangement \(nextCount)"
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            currentScreen = .saveAsNewArrangement
-                        }
+                        navigate(to: .saveAsNewArrangement, forward: true)
                     }) {
                         HStack {
                             Text("Save As New")
@@ -850,9 +864,7 @@ public struct SongMenuPopoverView: View {
                 
                 VStack(spacing: 0) {
                     Button(action: {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            currentScreen = .trackSelection
-                        }
+                        navigate(to: .trackSelection, forward: true)
                     }) {
                         HStack {
                             Text("Tracks")
@@ -884,9 +896,7 @@ public struct SongMenuPopoverView: View {
                 VStack(spacing: 0) {
                     // Key Row (Opens Key Submenu)
                     Button(action: {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            currentScreen = .keySelection
-                        }
+                        navigate(to: .keySelection, forward: true)
                     }) {
                         HStack {
                             Text("Key")
@@ -918,9 +928,7 @@ public struct SongMenuPopoverView: View {
                     Button(action: {
                         let origBPM = targetSong.originalBPM > 0 ? targetSong.originalBPM : targetSong.bpm
                         tempoInputText = Self.formatBPM(pendingTempoBPM, minDecimals: Song.tempoDecimalPrecision(for: origBPM))
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            currentScreen = .tempoSelection
-                        }
+                        navigate(to: .tempoSelection, forward: true)
                     }) {
                         HStack {
                             Text("Tempo")
@@ -1213,9 +1221,7 @@ public struct SongMenuPopoverView: View {
                     
                     // Choose Pad Sound
                     Button(action: {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            currentScreen = .padSelection
-                        }
+                        navigate(to: .padSelection, forward: true)
                     }) {
                         HStack {
                             Text("Pad Sound")
@@ -1783,9 +1789,7 @@ public struct SongMenuPopoverView: View {
                         pendingTempoBPM = origBPM
                         tempoInputText = Self.formatBPM(origBPM, minDecimals: Song.tempoDecimalPrecision(for: origBPM))
                     }
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        currentScreen = .main
-                    }
+                    navigate(to: .main, forward: false)
                 }) {
                     HStack {
                         Text("Default")
@@ -1903,9 +1907,7 @@ public struct SongMenuPopoverView: View {
                                     tempoInputText = Self.formatBPM(b, minDecimals: Song.tempoDecimalPrecision(for: origBPM))
                                 }
                             }
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                currentScreen = .main
-                            }
+                            navigate(to: .main, forward: false)
                         }) {
                             HStack {
                                 Text(arrangement.name)

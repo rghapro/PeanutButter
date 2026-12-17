@@ -46,6 +46,7 @@ public struct AddMIDICuePopoverView: View {
     @State private var subpageInputText: String = ""
     @State private var disableLoop: Bool
     @State private var cueDescription: String
+    @State private var isNavigatingForward: Bool = true
     
     public init(
         engine: MultitrackAudioEngine,
@@ -92,12 +93,26 @@ public struct AddMIDICuePopoverView: View {
             Divider()
                 .background(Color(white: 0.18))
             
-            if activeSubpage == .none {
-                mainFormContent
-                Spacer(minLength: 0)
-            } else {
-                subpagePickerContent
+            ZStack {
+                if activeSubpage == .none {
+                    VStack(spacing: 0) {
+                        mainFormContent
+                        Spacer(minLength: 0)
+                    }
+                    .popoverSlidePage(
+                        background: Color(red: 0.04, green: 0.04, blue: 0.05),
+                        forward: isNavigatingForward
+                    )
+                } else {
+                    subpagePickerContent
+                        .popoverSlidePage(
+                            background: Color(red: 0.04, green: 0.04, blue: 0.05),
+                            forward: isNavigatingForward
+                        )
+                }
             }
+            .frame(maxHeight: .infinity)
+            .clipped()
         }
         .frame(width: Self.popoverSize.width, height: Self.popoverSize.height, alignment: .top)
         .background(Color(red: 0.04, green: 0.04, blue: 0.05))
@@ -117,7 +132,8 @@ public struct AddMIDICuePopoverView: View {
             } else {
                 Button(action: {
                     applySubpageTypedValueIfValid()
-                    withAnimation(.easeInOut(duration: 0.14)) {
+                    isNavigatingForward = false
+                    withAnimation(PopoverSlideNavigation.animation) {
                         activeSubpage = .none
                     }
                 }) {
@@ -167,7 +183,8 @@ public struct AddMIDICuePopoverView: View {
                 label: "MIDI Bus",
                 valueText: selectedBus.rawValue
             ) {
-                withAnimation(.easeInOut(duration: 0.14)) {
+                isNavigatingForward = true
+                withAnimation(PopoverSlideNavigation.animation) {
                     activeSubpage = .midiBus
                 }
             }
@@ -179,7 +196,8 @@ public struct AddMIDICuePopoverView: View {
                 label: "Message",
                 valueText: selectedMessageType.rawValue
             ) {
-                withAnimation(.easeInOut(duration: 0.14)) {
+                isNavigatingForward = true
+                withAnimation(PopoverSlideNavigation.animation) {
                     activeSubpage = .messageType
                 }
             }
@@ -195,7 +213,8 @@ public struct AddMIDICuePopoverView: View {
                     valueText: MIDICue.noteName(for: primaryValue)
                 ) {
                     subpageInputText = "\(primaryValue)"
-                    withAnimation(.easeInOut(duration: 0.14)) {
+                    isNavigatingForward = true
+                    withAnimation(PopoverSlideNavigation.animation) {
                         activeSubpage = .noteValue
                     }
                 }
@@ -212,7 +231,8 @@ public struct AddMIDICuePopoverView: View {
                     },
                     onOpenMenu: {
                         subpageInputText = "\(max(1, secondaryValue))"
-                        withAnimation(.easeInOut(duration: 0.14)) {
+                        isNavigatingForward = true
+                        withAnimation(PopoverSlideNavigation.animation) {
                             activeSubpage = .noteVelocity
                         }
                     }
@@ -230,7 +250,8 @@ public struct AddMIDICuePopoverView: View {
                     },
                     onOpenMenu: {
                         subpageInputText = "\(primaryValue)"
-                        withAnimation(.easeInOut(duration: 0.14)) {
+                        isNavigatingForward = true
+                        withAnimation(PopoverSlideNavigation.animation) {
                             activeSubpage = .ccNumber
                         }
                     }
@@ -248,7 +269,8 @@ public struct AddMIDICuePopoverView: View {
                     },
                     onOpenMenu: {
                         subpageInputText = "\(secondaryValue)"
-                        withAnimation(.easeInOut(duration: 0.14)) {
+                        isNavigatingForward = true
+                        withAnimation(PopoverSlideNavigation.animation) {
                             activeSubpage = .ccValue
                         }
                     }
@@ -266,7 +288,8 @@ public struct AddMIDICuePopoverView: View {
                     },
                     onOpenMenu: {
                         subpageInputText = "\(primaryValue)"
-                        withAnimation(.easeInOut(duration: 0.14)) {
+                        isNavigatingForward = true
+                        withAnimation(PopoverSlideNavigation.animation) {
                             activeSubpage = .pcValue
                         }
                     }
@@ -383,14 +406,16 @@ public struct AddMIDICuePopoverView: View {
                         .frame(width: 68)
                         .onSubmit {
                             applySubpageTypedValueIfValid()
-                            withAnimation(.easeInOut(duration: 0.14)) {
+                            isNavigatingForward = false
+                            withAnimation(PopoverSlideNavigation.animation) {
                                 activeSubpage = .none
                             }
                         }
                     
                     Button("Apply") {
                         applySubpageTypedValueIfValid()
-                        withAnimation(.easeInOut(duration: 0.14)) {
+                        isNavigatingForward = false
+                        withAnimation(PopoverSlideNavigation.animation) {
                             activeSubpage = .none
                         }
                     }
@@ -419,7 +444,8 @@ public struct AddMIDICuePopoverView: View {
                             isSelected: selectedBus == bus
                         ) {
                             selectedBus = bus
-                            withAnimation(.easeInOut(duration: 0.14)) {
+                            isNavigatingForward = false
+                            withAnimation(PopoverSlideNavigation.animation) {
                                 activeSubpage = .none
                             }
                         }
@@ -446,7 +472,8 @@ public struct AddMIDICuePopoverView: View {
                                     secondaryText = "1"
                                 }
                             }
-                            withAnimation(.easeInOut(duration: 0.14)) {
+                            isNavigatingForward = false
+                            withAnimation(PopoverSlideNavigation.animation) {
                                 activeSubpage = .none
                             }
                         }
@@ -474,7 +501,8 @@ public struct AddMIDICuePopoverView: View {
                                     ) {
                                         primaryValue = note
                                         primaryText = "\(note)"
-                                        withAnimation(.easeInOut(duration: 0.14)) {
+                                        isNavigatingForward = false
+                                        withAnimation(PopoverSlideNavigation.animation) {
                                             activeSubpage = .none
                                         }
                                     }
@@ -491,7 +519,8 @@ public struct AddMIDICuePopoverView: View {
                                     ) {
                                         secondaryValue = vel
                                         secondaryText = "\(vel)"
-                                        withAnimation(.easeInOut(duration: 0.14)) {
+                                        isNavigatingForward = false
+                                        withAnimation(PopoverSlideNavigation.animation) {
                                             activeSubpage = .none
                                         }
                                     }
@@ -508,7 +537,8 @@ public struct AddMIDICuePopoverView: View {
                                     ) {
                                         primaryValue = cc
                                         primaryText = "\(cc)"
-                                        withAnimation(.easeInOut(duration: 0.14)) {
+                                        isNavigatingForward = false
+                                        withAnimation(PopoverSlideNavigation.animation) {
                                             activeSubpage = .none
                                         }
                                     }
@@ -525,7 +555,8 @@ public struct AddMIDICuePopoverView: View {
                                     ) {
                                         secondaryValue = val
                                         secondaryText = "\(val)"
-                                        withAnimation(.easeInOut(duration: 0.14)) {
+                                        isNavigatingForward = false
+                                        withAnimation(PopoverSlideNavigation.animation) {
                                             activeSubpage = .none
                                         }
                                     }
@@ -542,7 +573,8 @@ public struct AddMIDICuePopoverView: View {
                                     ) {
                                         primaryValue = pc
                                         primaryText = "\(pc)"
-                                        withAnimation(.easeInOut(duration: 0.14)) {
+                                        isNavigatingForward = false
+                                        withAnimation(PopoverSlideNavigation.animation) {
                                             activeSubpage = .none
                                         }
                                     }

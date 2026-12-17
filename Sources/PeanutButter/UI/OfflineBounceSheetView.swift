@@ -198,7 +198,7 @@ public struct OfflineBounceSheetView: View {
         .padding(embeddedInPopover ? 16 : (lockMode && mode == .sessionReference ? 16 : 18))
         .frame(
             width: embeddedInPopover ? 325 : (lockMode && mode == .sessionReference ? 380 : 420),
-            height: embeddedInPopover ? 460 : (lockMode && mode == .sessionReference ? 440 : 480)
+            height: embeddedInPopover ? 496 : (lockMode && mode == .sessionReference ? 440 : 480)
         )
         .background(Color(red: 0.12, green: 0.13, blue: 0.15))
         .onChange(of: engine.currentSetlist.songs.map(\.id)) { _, newIds in

@@ -475,8 +475,11 @@ public final class MultitrackAudioEngine: ObservableObject {
     
     // Active / Selected MIDI Cue on Timeline & 16th-Note Nudge State
     @Published public var selectedMIDICueId: UUID? = nil
+    @Published public var selectedMIDICueIds: Set<UUID> = []
+    @Published public var isMultiSelectingMIDICues: Bool = false
     @Published public var isNudgingMIDICue: Bool = false
     @Published public var requestedEditMIDICueId: UUID? = nil
+    @Published public var requestedBatchEditMIDICues: Bool = false
     
     // MIDI Cue Section Clipboard (relative offsets and metadata)
     public struct CopiedMIDICueItem: Sendable {
@@ -546,6 +549,9 @@ public final class MultitrackAudioEngine: ObservableObject {
             isEditKeyboardMappingMode = false
             isEditSMPTEMode = false
             isNudgingMIDICue = false
+            selectedMIDICueIds = []
+            isMultiSelectingMIDICues = false
+            requestedBatchEditMIDICues = false
             isNudgingDirectionalCue = false
             isNudgingAutomation = false
             isNudgingSMPTECue = false
@@ -596,6 +602,9 @@ public final class MultitrackAudioEngine: ObservableObject {
         isEditKeyboardMappingMode = false
         isEditSMPTEMode = false
         isNudgingMIDICue = false
+        selectedMIDICueIds = []
+        isMultiSelectingMIDICues = false
+        requestedBatchEditMIDICues = false
         isNudgingDirectionalCue = false
         isNudgingAutomation = false
         isNudgingSMPTECue = false
@@ -795,6 +804,12 @@ public final class MultitrackAudioEngine: ObservableObject {
     @Published public var referenceBounceProgress: Double = 0.0
     @Published public var referenceBounceStatus: String = ""
     @Published public var referenceBounceError: String? = nil
+
+    // Practice Bundle Export / Publish State & Progress
+    @Published public var isExportingPracticeBundle: Bool = false
+    @Published public var practiceExportProgress: Double = 0.0
+    @Published public var practiceExportStatus: String = ""
+    @Published public var practiceExportError: String? = nil
     
     // In-window pop-out sample managers
     @Published public var isShowingCustomClickSampleManager: Bool = false

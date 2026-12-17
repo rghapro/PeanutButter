@@ -28,6 +28,7 @@ public struct JellyCloudSetlistIndexEntry: Codable, Sendable, Equatable {
     public var songCount: Int
     public var chartedSongCount: Int
     public var updatedAt: Date
+    public var scheduledDate: Date?
     public var fileName: String
 
     public init(
@@ -36,6 +37,7 @@ public struct JellyCloudSetlistIndexEntry: Codable, Sendable, Equatable {
         songCount: Int,
         chartedSongCount: Int,
         updatedAt: Date,
+        scheduledDate: Date? = nil,
         fileName: String
     ) {
         self.setlistId = setlistId
@@ -43,6 +45,7 @@ public struct JellyCloudSetlistIndexEntry: Codable, Sendable, Equatable {
         self.songCount = songCount
         self.chartedSongCount = chartedSongCount
         self.updatedAt = updatedAt
+        self.scheduledDate = scheduledDate
         self.fileName = fileName
     }
 }
@@ -150,13 +153,13 @@ public final class JellyCloudMirror: @unchecked Sendable {
         }
     }
 
-    public func removeSetlistAsync(setlistId: UUID, cloudRoot: URL) {
+    public func removeSetlistAsync(setlistId: UUID?, setlistName: String? = nil, cloudRoot: URL) {
         queue.async { [weak self] in
             guard let self = self else { return }
             do {
-                try self.removeSetlistSync(setlistId: setlistId, cloudRoot: cloudRoot)
+                try self.removeSetlistSync(setlistId: setlistId, setlistName: setlistName, cloudRoot: cloudRoot)
             } catch {
-                PeanutButterLog.storage.warning("Jelly cloud mirror removal failed for setlist \(setlistId.uuidString, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                PeanutButterLog.storage.warning("Jelly cloud mirror removal failed for setlist \(setlistId?.uuidString ?? setlistName ?? "unknown", privacy: .public): \(error.localizedDescription, privacy: .public)")
             }
         }
     }
@@ -193,7 +196,11 @@ public final class JellyCloudMirror: @unchecked Sendable {
                         overrides[song.id] = entry
                     }
                 }
-                try rebuildIndex(at: dirs.jellyRoot, chartMetadataOverrides: overrides)
+                try rebuildIndex(
+                    at: dirs.jellyRoot,
+                    chartMetadataOverrides: overrides,
+                    setlistScheduledDateOverrides: [setlist.id: setlist.scheduledDate ?? setlist.date]
+                )
             }
         }
     }
@@ -218,12 +225,20 @@ public final class JellyCloudMirror: @unchecked Sendable {
         }
     }
 
-    public func removeSetlistSync(setlistId: UUID, cloudRoot: URL) throws {
+    public func removeSetlistSync(setlistId: UUID?, setlistName: String? = nil, cloudRoot: URL) throws {
         try performOnQueue {
             try withSecurityScopedAccess(to: cloudRoot) {
                 let dirs = try ensureJellyDirectories(at: cloudRoot)
                 let fm = FileManager.default
                 let decoder = makeDecoder()
+                let trimmedName = setlistName?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let sanitizedMirrorName = trimmedName.flatMap { $0.isEmpty ? nil : Self.sanitizedSetlistBaseName(from: $0) }
+                var candidatePracticeNames = Set<String>()
+                if let name = trimmedName, !name.isEmpty {
+                    candidatePracticeNames.insert(LibraryBrowserManager.sanitizedPackageFilename(name, ext: "jellypractice").lowercased())
+                    candidatePracticeNames.insert("\(Self.sanitizedSetlistBaseName(from: name)).jellypractice".lowercased())
+                }
+
                 if let files = try? fm.contentsOfDirectory(
                     at: dirs.setlists,
                     includingPropertiesForKeys: nil,
@@ -231,19 +246,54 @@ public final class JellyCloudMirror: @unchecked Sendable {
                 ) {
                     for url in files where url.pathExtension.lowercased() == "jellyset" {
                         let stem = url.deletingPathExtension().lastPathComponent
-                        let matchesUUIDName = stem.caseInsensitiveCompare(setlistId.uuidString) == .orderedSame
-                        let matchesDecodedId: Bool = {
-                            guard let data = try? Data(contentsOf: url),
-                                  let bundle = try? decoder.decode(JellySetlistBundle.self, from: data) else {
-                                return false
-                            }
-                            return bundle.setlistId == setlistId
+                        let decodedBundle: JellySetlistBundle? = {
+                            guard let data = try? Data(contentsOf: url) else { return nil }
+                            return try? decoder.decode(JellySetlistBundle.self, from: data)
                         }()
-                        if matchesUUIDName || matchesDecodedId {
+                        let matchesById: Bool = {
+                            guard let sid = setlistId else { return false }
+                            if stem.caseInsensitiveCompare(sid.uuidString) == .orderedSame { return true }
+                            return decodedBundle?.setlistId == sid
+                        }()
+                        let matchesByNameFallback: Bool = {
+                            guard setlistId == nil, let targetName = trimmedName, !targetName.isEmpty else { return false }
+                            if let san = sanitizedMirrorName, stem.caseInsensitiveCompare(san) == .orderedSame {
+                                return true
+                            }
+                            if stem.caseInsensitiveCompare(targetName) == .orderedSame {
+                                return true
+                            }
+                            if let bundleName = decodedBundle?.setlistName.trimmingCharacters(in: .whitespacesAndNewlines),
+                               bundleName.caseInsensitiveCompare(targetName) == .orderedSame {
+                                return true
+                            }
+                            return false
+                        }()
+                        if matchesById || matchesByNameFallback {
+                            if let bundleName = decodedBundle?.setlistName.trimmingCharacters(in: .whitespacesAndNewlines),
+                               !bundleName.isEmpty {
+                                candidatePracticeNames.insert(LibraryBrowserManager.sanitizedPackageFilename(bundleName, ext: "jellypractice").lowercased())
+                                candidatePracticeNames.insert("\(Self.sanitizedSetlistBaseName(from: bundleName)).jellypractice".lowercased())
+                            }
                             try? fm.removeItem(at: url)
                         }
                     }
                 }
+
+                let practiceDir = dirs.jellyRoot.appendingPathComponent("Practice", isDirectory: true)
+                if !candidatePracticeNames.isEmpty,
+                   let practiceFiles = try? fm.contentsOfDirectory(
+                       at: practiceDir,
+                       includingPropertiesForKeys: nil,
+                       options: [.skipsHiddenFiles]
+                   ) {
+                    for url in practiceFiles where url.pathExtension.lowercased() == "jellypractice" {
+                        if candidatePracticeNames.contains(url.lastPathComponent.lowercased()) {
+                            try? fm.removeItem(at: url)
+                        }
+                    }
+                }
+
                 try rebuildIndex(at: dirs.jellyRoot)
             }
         }
@@ -289,6 +339,7 @@ public final class JellyCloudMirror: @unchecked Sendable {
                 let songsDir = cloudRoot.appendingPathComponent("Songs", isDirectory: true)
 
                 var overrides: [UUID: JellyCloudChartIndexEntry] = [:]
+                var setlistScheduledDates: [UUID: Date] = [:]
                 var mirroredSetlists = 0
                 var skippedOffline = 0
                 let now = Date()
@@ -301,6 +352,7 @@ public final class JellyCloudMirror: @unchecked Sendable {
                             continue
                         }
                         try writeSetlistBundle(loadedSetlist, in: dirs.setlists)
+                        setlistScheduledDates[loadedSetlist.id] = loadedSetlist.scheduledDate ?? loadedSetlist.date
                         mirroredSetlists += 1
 
                         for song in loadedSetlist.songs {
@@ -336,7 +388,11 @@ public final class JellyCloudMirror: @unchecked Sendable {
                     }
                 }
 
-                let index = try rebuildIndex(at: dirs.jellyRoot, chartMetadataOverrides: overrides)
+                let index = try rebuildIndex(
+                    at: dirs.jellyRoot,
+                    chartMetadataOverrides: overrides,
+                    setlistScheduledDateOverrides: setlistScheduledDates
+                )
                 return JellyCloudBackfillResult(
                     setlistCount: index.setlists.count > 0 ? mirroredSetlists : 0,
                     chartCount: index.charts.count,
@@ -561,7 +617,8 @@ public final class JellyCloudMirror: @unchecked Sendable {
     @discardableResult
     private func rebuildIndex(
         at jellyRoot: URL,
-        chartMetadataOverrides: [UUID: JellyCloudChartIndexEntry] = [:]
+        chartMetadataOverrides: [UUID: JellyCloudChartIndexEntry] = [:],
+        setlistScheduledDateOverrides: [UUID: Date] = [:]
     ) throws -> JellyCloudIndex {
         let fm = FileManager.default
         let encoder = makeEncoder()
@@ -569,10 +626,16 @@ public final class JellyCloudMirror: @unchecked Sendable {
 
         let indexURL = jellyRoot.appendingPathComponent("index.json")
         var previousChartsById: [UUID: JellyCloudChartIndexEntry] = [:]
+        var previousScheduledDatesBySetlistId: [UUID: Date] = [:]
         if let existingData = try? Data(contentsOf: indexURL),
            let existingIndex = try? decoder.decode(JellyCloudIndex.self, from: existingData) {
             for entry in existingIndex.charts {
                 previousChartsById[entry.songId] = entry
+            }
+            for entry in existingIndex.setlists {
+                if let scheduled = entry.scheduledDate {
+                    previousScheduledDatesBySetlistId[entry.setlistId] = scheduled
+                }
             }
         }
 
@@ -611,6 +674,7 @@ public final class JellyCloudMirror: @unchecked Sendable {
                     songCount: bundle.songs.count,
                     chartedSongCount: chartedCount,
                     updatedAt: modDate,
+                    scheduledDate: setlistScheduledDateOverrides[bundle.setlistId] ?? previousScheduledDatesBySetlistId[bundle.setlistId],
                     fileName: url.lastPathComponent
                 )
                 let candidateIsConflict = url.lastPathComponent.lowercased().contains("conflicted copy")

@@ -19,6 +19,13 @@ public struct MainView: View {
     @State private var activeInsertSongIndex: Int? = nil
     @State private var isTopLeftMIDICuesMenuOpen: Bool = false
     @State private var isShowingDeleteAllMIDICuesAlert: Bool = false
+    @State private var isShowingBatchDeleteMIDICuesAlert: Bool = false
+    @State private var isShowingSelectMultiMIDICuesModal: Bool = false
+    private enum MIDIBusSelectionScope {
+        case currentSection
+        case allCues
+    }
+    @State private var midiBusSelectionScope: MIDIBusSelectionScope? = nil
     @State private var isTopLeftDirectionalCuesMenuOpen: Bool = false
     @State private var isTopLeftAutomationMenuOpen: Bool = false
     @State private var isTopLeftSMPTEMenuOpen: Bool = false
@@ -318,6 +325,60 @@ public struct MainView: View {
         .frame(minWidth: 1120, minHeight: 700)
         .background(Color(red: 0.11, green: 0.12, blue: 0.13))
         .ignoresSafeArea(.container, edges: .top)
+        .overlay {
+            if isShowingSelectMultiMIDICuesModal {
+                SelectMultipleMIDICuesModal(
+                    onSelectIndividually: {
+                        isShowingSelectMultiMIDICuesModal = false
+                        engine.isMultiSelectingMIDICues = true
+                    },
+                    onSelectInCurrentSection: {
+                        isShowingSelectMultiMIDICuesModal = false
+                        midiBusSelectionScope = .currentSection
+                    },
+                    onSelectAllCues: {
+                        isShowingSelectMultiMIDICuesModal = false
+                        midiBusSelectionScope = .allCues
+                    },
+                    onCancel: {
+                        isShowingSelectMultiMIDICuesModal = false
+                    }
+                )
+            } else if let scope = midiBusSelectionScope {
+                ZStack {
+                    Color.black.opacity(0.35)
+                        .ignoresSafeArea()
+                        .onTapGesture {
+                            midiBusSelectionScope = nil
+                        }
+                    SelectMIDIBusesPopoverView(
+                        onCancel: {
+                            midiBusSelectionScope = nil
+                        },
+                        onConfirm: { selectedBuses in
+                            midiBusSelectionScope = nil
+                            switch scope {
+                            case .currentSection:
+                                engine.selectMIDICuesInCurrentSection(buses: selectedBuses)
+                            case .allCues:
+                                engine.selectAllMIDICues(buses: selectedBuses)
+                            }
+                        }
+                    )
+                }
+            }
+        }
+        .alert(
+            "Delete \(engine.effectiveSelectedMIDICueIds.count) MIDI Cues?",
+            isPresented: $isShowingBatchDeleteMIDICuesAlert
+        ) {
+            Button("Cancel", role: .cancel) { }
+            Button("Delete", role: .destructive) {
+                engine.removeMIDICues(ids: engine.effectiveSelectedMIDICueIds)
+            }
+        } message: {
+            Text("Are you sure you want to delete the selected MIDI cues?")
+        }
         .overlay(alignment: .top) {
             if let banner = engine.audioDeviceBannerMessage {
                 HStack(spacing: 8) {
@@ -677,19 +738,23 @@ public struct MainView: View {
     }
 
     private var midiCuesActionsPopover: some View {
-        let hasSelected = (engine.selectedMIDICue != nil)
+        let selectedIds = engine.effectiveSelectedMIDICueIds
+        let selectedCount = selectedIds.count
+        let hasSelected = selectedCount > 0
         let hasAnyCues = !engine.currentSong.midiCues.isEmpty
         return VStack(alignment: .leading, spacing: 0) {
             Button(action: {
                 isTopLeftMIDICuesMenuOpen = false
-                if let selId = engine.selectedMIDICueId {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                    if selectedCount > 1 {
+                        engine.requestedBatchEditMIDICues = true
+                    } else if let selId = selectedIds.first ?? engine.selectedMIDICueId {
                         engine.requestedEditMIDICueId = selId
                     }
                 }
             }) {
                 HStack {
-                    Text("Edit MIDI Cue")
+                    Text(selectedCount > 1 ? "Edit MIDI Cues" : "Edit MIDI Cue")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundColor(hasSelected ? .white : Color(white: 0.45))
                     Spacer()
@@ -711,7 +776,7 @@ public struct MainView: View {
                 }
             }) {
                 HStack {
-                    Text("Nudge MIDI Cue")
+                    Text(selectedCount > 1 ? "Nudge MIDI Cues" : "Nudge MIDI Cue")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundColor(hasSelected ? .white : Color(white: 0.45))
                     Spacer()
@@ -722,18 +787,44 @@ public struct MainView: View {
             }
             .buttonStyle(.plain)
             .disabled(!hasSelected)
+
+            Divider()
+                .background(Color(white: 0.22))
+
+            Button(action: {
+                isTopLeftMIDICuesMenuOpen = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                    isShowingSelectMultiMIDICuesModal = true
+                }
+            }) {
+                HStack {
+                    Text("Select Multiple MIDI Cues")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(hasAnyCues ? .white : Color(white: 0.45))
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!hasAnyCues)
             
             Divider()
                 .background(Color(white: 0.22))
             
             Button(action: {
                 isTopLeftMIDICuesMenuOpen = false
-                if let selId = engine.selectedMIDICueId {
+                if selectedCount > 1 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                        isShowingBatchDeleteMIDICuesAlert = true
+                    }
+                } else if let selId = selectedIds.first ?? engine.selectedMIDICueId {
                     engine.removeMIDICue(id: selId)
                 }
             }) {
                 HStack {
-                    Text("Delete MIDI Cue")
+                    Text(selectedCount > 1 ? "Delete MIDI Cues" : "Delete MIDI Cue")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundColor(hasSelected ? Color(red: 0.98, green: 0.24, blue: 0.28) : Color(white: 0.45))
                     Spacer()
@@ -767,7 +858,7 @@ public struct MainView: View {
             .buttonStyle(.plain)
             .disabled(!hasAnyCues)
         }
-        .frame(width: 190)
+        .frame(width: 210)
         .background(Color(red: 0.12, green: 0.12, blue: 0.13))
     }
 
@@ -1824,6 +1915,25 @@ public struct MainView: View {
                                         : Color(red: 0.25, green: 0.85, blue: 1.0))
                                     .lineLimit(1)
                                 ProgressView(value: engine.referenceBounceProgress, total: 1.0)
+                                    .progressViewStyle(.linear)
+                                    .frame(width: 155)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color(red: 0.20, green: 0.75, blue: 0.95).opacity(0.16))
+                            .cornerRadius(4)
+                        }
+                        if engine.isExportingPracticeBundle || !engine.practiceExportStatus.isEmpty {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(engine.practiceExportStatus.isEmpty ? "Exporting Practice..." : engine.practiceExportStatus)
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundColor(engine.practiceExportError != nil
+                                        ? Color(red: 0.98, green: 0.35, blue: 0.38)
+                                        : Color(red: 0.25, green: 0.85, blue: 1.0))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                    .frame(maxWidth: 155, alignment: .leading)
+                                ProgressView(value: engine.practiceExportProgress, total: 1.0)
                                     .progressViewStyle(.linear)
                                     .frame(width: 155)
                             }

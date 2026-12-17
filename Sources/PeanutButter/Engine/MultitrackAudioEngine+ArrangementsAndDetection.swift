@@ -207,6 +207,28 @@ extension MultitrackAudioEngine {
         updateMIDICue(cue)
     }
 
+    public func moveMIDICues(ids: Set<UUID>, byDisplayDelta delta: TimeInterval) {
+        let indices = currentSong.midiCues.indices.filter { ids.contains(currentSong.midiCues[$0].id) }
+        guard !indices.isEmpty else { return }
+
+        let maxDisp = currentSongDuration > 0 ? currentSongDuration : max(300.0, currentSong.totalDuration)
+        let baseDisplays = indices.map { ($0, displayTime(forMIDICue: currentSong.midiCues[$0])) }
+        let minDisp = baseDisplays.map(\.1).min() ?? 0.0
+        let maxCurrentDisp = baseDisplays.map(\.1).max() ?? 0.0
+        let clampedDelta = max(-minDisp, min(maxDisp - maxCurrentDisp, delta))
+
+        for (idx, baseDisp) in baseDisplays {
+            let targetDisp = max(0.0, min(maxDisp, baseDisp + clampedDelta))
+            let (rawTime, secId) = rawTimeAndSection(forDisplayTime: targetDisp)
+            currentSong.midiCues[idx].time = rawTime
+            if let secId = secId {
+                currentSong.midiCues[idx].sectionId = secId
+            }
+        }
+        currentSong.midiCues.sort { $0.time < $1.time }
+        syncCurrentSongMIDICuesToSetlist()
+    }
+
     public func moveDirectionalCue(id: UUID, toDisplayTime displayTime: TimeInterval) {
         let snappedDisp = snapTimeToBeatGrid(displayTime)
         let (rawTime, secId) = rawTimeAndSection(forDisplayTime: snappedDisp)

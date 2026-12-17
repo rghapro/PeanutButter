@@ -14,6 +14,7 @@ public struct EditSongSectionPopoverView: View {
     @State private var playSectionCountIn: Bool
     @State private var includeNumberInGuide: Bool
     @State private var isSelectingSectionType: Bool = false
+    @State private var isNavigatingForward: Bool = true
     @State private var customSectionName: String = ""
     
     // Click Section configuration state (4.2)
@@ -52,18 +53,27 @@ public struct EditSongSectionPopoverView: View {
     }
     
     public var body: some View {
-        VStack(spacing: 0) {
+        ZStack {
             if isSelectingSectionType {
                 sectionTypeSelectionView
+                    .popoverSlidePage(
+                        background: Color(red: 0.12, green: 0.13, blue: 0.15),
+                        forward: isNavigatingForward
+                    )
             } else {
                 ScrollView(showsIndicators: false) {
                     mainEditView
                 }
+                .popoverSlidePage(
+                    background: Color(red: 0.12, green: 0.13, blue: 0.15),
+                    forward: isNavigatingForward
+                )
             }
         }
         .frame(width: 325, height: 495, alignment: .top)
         .background(Color(red: 0.12, green: 0.13, blue: 0.15))
         .cornerRadius(12)
+        .clipped()
     }
     
     // MARK: - Main Edit View (Matching Image 1)
@@ -177,7 +187,8 @@ public struct EditSongSectionPopoverView: View {
                 } else {
                     // Section Picker Row
                     Button(action: {
-                        withAnimation(.easeInOut(duration: 0.18)) {
+                        isNavigatingForward = true
+                        withAnimation(PopoverSlideNavigation.animation) {
                             isSelectingSectionType = true
                         }
                     }) {
@@ -373,7 +384,8 @@ public struct EditSongSectionPopoverView: View {
             // Header with Back button
             HStack {
                 Button(action: {
-                    withAnimation(.easeInOut(duration: 0.18)) {
+                    isNavigatingForward = false
+                    withAnimation(PopoverSlideNavigation.animation) {
                         isSelectingSectionType = false
                     }
                 }) {
@@ -483,7 +495,8 @@ public struct EditSongSectionPopoverView: View {
     private func selectName(_ name: String, abbr: String? = nil) {
         sectionName = name
         abbreviation = abbr ?? SongSection.abbreviation(for: name)
-        withAnimation(.easeInOut(duration: 0.18)) {
+        isNavigatingForward = false
+        withAnimation(PopoverSlideNavigation.animation) {
             isSelectingSectionType = false
         }
     }
