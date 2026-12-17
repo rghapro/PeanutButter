@@ -220,6 +220,7 @@ public final class JellyCloudMirror: @unchecked Sendable {
                 ) {
                     overrides[song.id] = entry
                 }
+                try propagateSongChartsToMirroredSetlists(for: song, in: dirs.setlists)
                 try rebuildIndex(at: dirs.jellyRoot, chartMetadataOverrides: overrides)
             }
         }
@@ -505,6 +506,137 @@ public final class JellyCloudMirror: @unchecked Sendable {
         }
         let bundleData = try PlaybackFileManager.shared.encodeJellySetlistBundleData(setlist: setlist)
         try writeDataIfChanged(bundleData, to: targetURL)
+    }
+
+    private func propagateSongChartsToMirroredSetlists(for song: Song, in setlistsDir: URL) throws {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(
+            at: setlistsDir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+
+        let decoder = makeDecoder()
+        let encoder = makeEncoder()
+        let trimmedTitle = song.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let variants = song.resolvedChartVariants
+        let defaultVariant = variants.first(where: { $0.isDefault }) ?? variants.first
+        var defaultChart = defaultVariant?.chart ?? song.chart
+        defaultChart?.refreshRevisionHash()
+
+        let defaultHasPdf = ((defaultVariant?.pdfData ?? song.chartPdfData) != nil && defaultChart?.sourceFormat == .pdf)
+        var newVariantCharts: [String: SongChart] = [:]
+        var newVariantMusicXml: [String: String] = [:]
+        var newVariantSummaries: [ChartVariantSummary] = []
+        for variant in variants {
+            var chartCopy = variant.chart
+            chartCopy.refreshRevisionHash()
+            newVariantCharts[variant.id.uuidString] = chartCopy
+            let hasPdf = (variant.pdfData != nil && chartCopy.sourceFormat == .pdf)
+            let hasMusicXml = (variant.musicXmlData != nil && chartCopy.sourceFormat == .musicXml)
+            if hasMusicXml, let xmlData = variant.musicXmlData, let xmlString = String(data: xmlData, encoding: .utf8) {
+                newVariantMusicXml[variant.id.uuidString] = xmlString
+            }
+            newVariantSummaries.append(
+                ChartVariantSummary(
+                    id: variant.id,
+                    name: variant.name,
+                    instrumentRole: variant.instrumentRole,
+                    sourceFormat: chartCopy.sourceFormat,
+                    revisionHash: chartCopy.revisionHash,
+                    hasPdf: hasPdf,
+                    hasMusicXml: hasMusicXml,
+                    partNames: variant.partNames,
+                    isDefault: variant.isDefault
+                )
+            )
+        }
+
+        for url in files where url.pathExtension.lowercased() == "jellyset" {
+            guard let data = try? Data(contentsOf: url),
+                  let bundle = try? decoder.decode(JellySetlistBundle.self, from: data) else {
+                continue
+            }
+
+            var updatedSongs = bundle.songs
+            var updatedCharts = bundle.charts
+            var updatedVariantCharts = bundle.variantCharts ?? [:]
+            var updatedVariantMusicXml = bundle.variantMusicXml ?? [:]
+            var didModify = false
+
+            for idx in updatedSongs.indices {
+                let summary = updatedSongs[idx]
+                let matchesBySourceOrId: Bool = {
+                    if let src = song.sourceSongId,
+                       (summary.sourceSongId == src || summary.songId == src) {
+                        return true
+                    }
+                    if summary.songId == song.id || summary.sourceSongId == song.id {
+                        return true
+                    }
+                    if !trimmedTitle.isEmpty,
+                       summary.title.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(trimmedTitle) == .orderedSame {
+                        return true
+                    }
+                    return false
+                }()
+                guard matchesBySourceOrId else { continue }
+
+                for oldVariant in summary.chartVariants {
+                    updatedVariantCharts.removeValue(forKey: oldVariant.id.uuidString)
+                    updatedVariantMusicXml.removeValue(forKey: oldVariant.id.uuidString)
+                }
+                if let defChart = defaultChart {
+                    updatedCharts[summary.songId.uuidString] = defChart
+                } else {
+                    updatedCharts.removeValue(forKey: summary.songId.uuidString)
+                }
+                for (vId, vChart) in newVariantCharts {
+                    updatedVariantCharts[vId] = vChart
+                }
+                for (vId, vXml) in newVariantMusicXml {
+                    updatedVariantMusicXml[vId] = vXml
+                }
+
+                updatedSongs[idx] = ChartSetlistSongSummary(
+                    songId: summary.songId,
+                    sourceSongId: summary.sourceSongId,
+                    title: summary.title,
+                    artist: summary.artist,
+                    bpm: summary.bpm,
+                    originalKey: summary.originalKey,
+                    effectiveKey: summary.effectiveKey,
+                    transposeSemitones: summary.transposeSemitones,
+                    timeSignatureNumerator: summary.timeSignatureNumerator,
+                    timeSignatureDenominator: summary.timeSignatureDenominator,
+                    sections: summary.sections,
+                    directionalCues: summary.directionalCues,
+                    chartRevisionHash: defaultChart?.revisionHash,
+                    hasPdf: defaultHasPdf,
+                    skipInCharts: summary.skipInCharts,
+                    transitionType: summary.transitionType,
+                    transitionStartTime: summary.transitionStartTime,
+                    chartVariants: newVariantSummaries
+                )
+                didModify = true
+            }
+
+            if didModify {
+                let patched = JellySetlistBundle(
+                    schemaVersion: bundle.schemaVersion,
+                    setlistId: bundle.setlistId,
+                    setlistName: bundle.setlistName,
+                    exportedAt: Date(),
+                    songs: updatedSongs,
+                    charts: updatedCharts,
+                    variantCharts: updatedVariantCharts.isEmpty ? nil : updatedVariantCharts,
+                    variantMusicXml: updatedVariantMusicXml.isEmpty ? nil : updatedVariantMusicXml
+                )
+                try writeDataIfChanged(try encoder.encode(patched), to: url)
+            }
+        }
     }
 
     private func loadExistingVariantIdsBySong(at jellyRoot: URL) -> [UUID: [UUID]] {

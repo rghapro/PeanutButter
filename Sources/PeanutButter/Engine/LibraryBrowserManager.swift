@@ -2228,8 +2228,13 @@ public final class LibraryBrowserManager: ObservableObject {
 
         func updatePackage(at pkgURL: URL) -> Bool {
             let songJsonURL = pkgURL.appendingPathComponent("song.json")
-            guard fm.fileExists(atPath: songJsonURL.path),
-                  let data = try? Data(contentsOf: songJsonURL),
+            let data: Data? = {
+                if fm.fileExists(atPath: songJsonURL.path), let local = try? Data(contentsOf: songJsonURL) {
+                    return local
+                }
+                return Self.coordinateReadSmallCloudFile(at: songJsonURL, timeout: 5.0)
+            }()
+            guard let data,
                   var meta = try? decoder.decode(SongPackageMetadata.self, from: data) else {
                 return false
             }
@@ -2254,6 +2259,7 @@ public final class LibraryBrowserManager: ObservableObject {
                 )
             }
             meta.skipInJellyCharts = song.skipInJellyCharts ? true : nil
+            meta.chartsUpdatedAt = song.chartsUpdatedAt ?? Date()
 
             do {
                 let encoded = try encoder.encode(meta)

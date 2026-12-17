@@ -374,4 +374,210 @@ struct JellyCloudMirrorTests {
         let index = try makeDecoder().decode(JellyCloudIndex.self, from: Data(contentsOf: root.appendingPathComponent("Jelly/index.json")))
         #expect(!index.setlists.contains(where: { $0.setlistId == setlistId }))
     }
+
+    @MainActor
+    @Test
+    func libraryChartSyncUpdatesOlderSetlistAndPreservesNewerOfflineSetlist() throws {
+        let fm = FileManager.default
+        let cloudSongsDir = try makeTempCloudRoot()
+        let localSongsDir = try makeTempCloudRoot()
+        defer {
+            try? fm.removeItem(at: cloudSongsDir)
+            try? fm.removeItem(at: localSongsDir)
+        }
+
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let t1 = Date(timeIntervalSince1970: 1_700_001_000)
+        let t2 = Date(timeIntervalSince1970: 1_700_002_000)
+
+        var oldChart = SongChart(
+            title: "O Come O Come Emmanuel",
+            artist: "Traditional",
+            baseKey: "Em",
+            sourceFormat: .structured,
+            sections: [
+                ChartSection(
+                    id: UUID(),
+                    name: "Verse 1",
+                    lines: [ChartLine(kind: .lyricAndChords, segments: [ChordLyricSegment(chord: "Em", lyric: "O come O come Emmanuel")])]
+                )
+            ]
+        )
+        oldChart.refreshRevisionHash()
+
+        var fixedChart = SongChart(
+            title: "O Come O Come Emmanuel",
+            artist: "Traditional",
+            baseKey: "Em",
+            sourceFormat: .structured,
+            sections: [
+                ChartSection(
+                    id: UUID(),
+                    name: "Verse 1",
+                    lines: [ChartLine(kind: .lyricAndChords, segments: [ChordLyricSegment(chord: "Em", lyric: "O come, O come, "), ChordLyricSegment(chord: "C", lyric: "Emmanuel")])]
+                )
+            ]
+        )
+        fixedChart.refreshRevisionHash()
+
+        var newerOfflineChart = SongChart(
+            title: "O Come O Come Emmanuel",
+            artist: "Traditional",
+            baseKey: "Em",
+            sourceFormat: .structured,
+            sections: [
+                ChartSection(
+                    id: UUID(),
+                    name: "Verse 1",
+                    lines: [ChartLine(kind: .lyricAndChords, segments: [ChordLyricSegment(chord: "G", lyric: "Offline newer edit")])]
+                )
+            ]
+        )
+        newerOfflineChart.refreshRevisionHash()
+
+        let pkgURL = cloudSongsDir.appendingPathComponent("O Come O Come Emmanuel.pbsong", isDirectory: true)
+        try fm.createDirectory(at: pkgURL, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let initialMeta = SongPackageMetadata(
+            id: UUID(),
+            title: "O Come O Come Emmanuel",
+            artist: "Traditional",
+            bpm: 72,
+            musicalKey: "Em",
+            chart: oldChart,
+            chartsUpdatedAt: t0
+        )
+        try encoder.encode(initialMeta).write(to: pkgURL.appendingPathComponent("song.json"))
+
+        // Persist fixed chart (t1) from Setlist A into the library package
+        var editedFromSetA = Song(
+            title: "O Come O Come Emmanuel",
+            artist: "Traditional",
+            bpm: 72,
+            musicalKey: "Em",
+            chart: fixedChart,
+            chartsUpdatedAt: t1
+        )
+        editedFromSetA.normalizeChartVariants()
+        let updatedLocs = LibraryBrowserManager.shared.persistSongChartsToExistingLibraries(
+            song: editedFromSetA,
+            cloudSongsDirOverride: cloudSongsDir,
+            localSongsDirOverride: localSongsDir
+        )
+        #expect(updatedLocs == ["Cloud"])
+
+        // Opening Setlist B (which still has oldChart @ t0) pulls fixedChart from Cloud library
+        let engine = MultitrackAudioEngine()
+        var setBSong = Song(
+            title: "O Come O Come Emmanuel",
+            artist: "Traditional",
+            bpm: 72,
+            musicalKey: "Em",
+            chart: oldChart,
+            chartsUpdatedAt: t0
+        )
+        setBSong.normalizeChartVariants()
+        engine.currentSetlist = Setlist(name: "Setlist B", songs: [setBSong])
+        engine.currentSongIndex = 0
+        engine.currentSong = setBSong
+
+        engine.syncLibraryArrangementsForCurrentSetlist(
+            cloudSongsDirOverride: cloudSongsDir,
+            localSongsDirOverride: localSongsDir
+        )
+        #expect(engine.currentSetlist.songs[0].chart?.revisionHash == fixedChart.revisionHash)
+        #expect(engine.currentSong.chart?.revisionHash == fixedChart.revisionHash)
+
+        // If Setlist C has a NEWER offline edit (t2 > t1), syncing must NOT downgrade it
+        var setCSong = Song(
+            title: "O Come O Come Emmanuel",
+            artist: "Traditional",
+            bpm: 72,
+            musicalKey: "Em",
+            chart: newerOfflineChart,
+            chartsUpdatedAt: t2
+        )
+        setCSong.normalizeChartVariants()
+        engine.currentSetlist = Setlist(name: "Setlist C", songs: [setCSong])
+        engine.currentSongIndex = 0
+        engine.currentSong = setCSong
+
+        engine.syncLibraryArrangementsForCurrentSetlist(
+            cloudSongsDirOverride: cloudSongsDir,
+            localSongsDirOverride: localSongsDir
+        )
+        #expect(engine.currentSetlist.songs[0].chart?.revisionHash == newerOfflineChart.revisionHash)
+    }
+
+    @Test
+    func mirrorSongSyncPropagatesChartUpdatesToOtherMirroredSetlists() throws {
+        let root = try makeTempCloudRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let sharedSourceId = UUID()
+        var oldChart = SongChart(
+            title: "O Come O Come Emmanuel",
+            artist: "Traditional",
+            baseKey: "Em",
+            sourceFormat: .structured,
+            sections: [
+                ChartSection(
+                    id: UUID(),
+                    name: "Verse 1",
+                    lines: [ChartLine(kind: .lyricAndChords, segments: [ChordLyricSegment(chord: "Em", lyric: "Old chord line")])]
+                )
+            ]
+        )
+        oldChart.refreshRevisionHash()
+
+        var songB = Song(
+            id: UUID(),
+            title: "O Come O Come Emmanuel",
+            artist: "Traditional",
+            bpm: 72,
+            musicalKey: "Em",
+            transposeSemitones: 2,
+            chart: oldChart
+        )
+        songB.sourceSongId = sharedSourceId
+        songB.normalizeChartVariants()
+        let setlistB = Setlist(id: UUID(), name: "Christmas Eve", songs: [songB])
+        try JellyCloudMirror.shared.mirrorSetlistSync(setlistB, cloudRoot: root)
+
+        var fixedChart = SongChart(
+            title: "O Come O Come Emmanuel",
+            artist: "Traditional",
+            baseKey: "Em",
+            sourceFormat: .structured,
+            sections: [
+                ChartSection(
+                    id: UUID(),
+                    name: "Verse 1",
+                    lines: [ChartLine(kind: .lyricAndChords, segments: [ChordLyricSegment(chord: "Em", lyric: "Fixed chord "), ChordLyricSegment(chord: "D", lyric: "line")])]
+                )
+            ]
+        )
+        fixedChart.refreshRevisionHash()
+
+        var songA = Song(
+            id: UUID(),
+            title: "O Come O Come Emmanuel",
+            artist: "Traditional",
+            bpm: 72,
+            musicalKey: "Em",
+            chart: fixedChart
+        )
+        songA.sourceSongId = sharedSourceId
+        songA.normalizeChartVariants()
+
+        try JellyCloudMirror.shared.mirrorSongSync(songA, cloudRoot: root)
+
+        let setlistBURL = root.appendingPathComponent("Jelly/Setlists/Christmas Eve.jellyset")
+        let updatedBundle = try makeDecoder().decode(JellySetlistBundle.self, from: Data(contentsOf: setlistBURL))
+        let summaryB = try #require(updatedBundle.songs.first)
+        #expect(summaryB.chartRevisionHash == fixedChart.revisionHash)
+        #expect(summaryB.transposeSemitones == 2)
+        #expect(updatedBundle.charts[songB.id.uuidString]?.revisionHash == fixedChart.revisionHash)
+    }
 }

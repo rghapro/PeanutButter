@@ -772,6 +772,7 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
     public var chartPdfData: Data? = nil
     public var chartVariants: [SongChartVariant] = []
     public var skipInJellyCharts: Bool = false
+    public var chartsUpdatedAt: Date? = nil
     public var playbackContentKey: String? = nil
 
     /// Returns `chartVariants` if present, or synthesizes a single default variant from legacy `chart` / `chartPdfData`.
@@ -1965,6 +1966,7 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         chartPdfData: Data? = nil,
         chartVariants: [SongChartVariant] = [],
         skipInJellyCharts: Bool = false,
+        chartsUpdatedAt: Date? = nil,
         playbackContentKey: String? = nil
     ) {
         self.id = id
@@ -2045,6 +2047,7 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         self.chartPdfData = chartPdfData
         self.chartVariants = chartVariants
         self.skipInJellyCharts = skipInJellyCharts
+        self.chartsUpdatedAt = chartsUpdatedAt
         self.playbackContentKey = playbackContentKey
         self.normalizeChartVariants()
         
@@ -2055,7 +2058,7 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
     
     enum CodingKeys: String, CodingKey {
         case id, title, artist, bpm, originalBPM, timeSignatureNumerator, timeSignatureDenominator, timeSignatureChanges, tempoEvents, keyChanges, musicalKey, transposeSemitones, preserveVocalFormants, sections, defaultSections, savedArrangements, activeArrangementId, defaultMidiCues, defaultDirectionalCues, defaultAutomationPoints, defaultSmpteCue, stemURLs, beatGrid, midiCues, directionalCues, automationPoints, smpteCue, proPresenterPlaylist, proPresenterPlaylistItem, transitionType, continuePad, continueClick, autoLinkDelaySeconds, autoLinkDelayMeasures, continuePadKeySource, autoLinkClickTempoSource, cueNextSongSection, announceSongEnabled, endFadeOutEnabled, fadeEndSectionEnabled, startPadWithSong, padPresetId, padIntroOutroOnly
-        case clickSource, guideSource, guideVoice, guideFallbackVoice, clickSound, usesDefaultClickSound, usesDefaultGuideVoice, usesDefaultGuideFallback, clickAccentEnabled, clickQuarterEnabled, clickEighthEnabled, clickSixteenthEnabled, clickAccentVolume, clickQuarterVolume, clickEighthVolume, clickSixteenthVolume, guideCountInEnabled, speakDirectionalCuesOnUploadedGuide, guideSectionsVolume, guideSectionsEnabled, guideDirectionsVolume, guideDirectionsEnabled, guideFallbackVolume, guideFallbackEnabled, autoInfiniteLoop, excludesClickAndGuide, chart, chartPdfData, chartVariants, skipInJellyCharts, playbackContentKey, sourceSongId
+        case clickSource, guideSource, guideVoice, guideFallbackVoice, clickSound, usesDefaultClickSound, usesDefaultGuideVoice, usesDefaultGuideFallback, clickAccentEnabled, clickQuarterEnabled, clickEighthEnabled, clickSixteenthEnabled, clickAccentVolume, clickQuarterVolume, clickEighthVolume, clickSixteenthVolume, guideCountInEnabled, speakDirectionalCuesOnUploadedGuide, guideSectionsVolume, guideSectionsEnabled, guideDirectionsVolume, guideDirectionsEnabled, guideFallbackVolume, guideFallbackEnabled, autoInfiniteLoop, excludesClickAndGuide, chart, chartPdfData, chartVariants, skipInJellyCharts, chartsUpdatedAt, playbackContentKey, sourceSongId
     }
     
     public init(from decoder: Decoder) throws {
@@ -2144,6 +2147,7 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         self.chartPdfData = try container.decodeIfPresent(Data.self, forKey: .chartPdfData)
         self.chartVariants = try container.decodeIfPresent([SongChartVariant].self, forKey: .chartVariants) ?? []
         self.skipInJellyCharts = try container.decodeIfPresent(Bool.self, forKey: .skipInJellyCharts) ?? false
+        self.chartsUpdatedAt = try container.decodeIfPresent(Date.self, forKey: .chartsUpdatedAt)
         self.playbackContentKey = try container.decodeIfPresent(String.self, forKey: .playbackContentKey)
         self.sourceSongId = try container.decodeIfPresent(UUID.self, forKey: .sourceSongId)
         self.normalizeChartVariants()

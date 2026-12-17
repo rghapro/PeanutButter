@@ -2105,13 +2105,19 @@ extension MultitrackAudioEngine {
         }
 
         let jsonURL = pkgURL.appendingPathComponent("song.json")
-        guard FileManager.default.isReadableFile(atPath: jsonURL.path),
-              let data = try? Data(contentsOf: jsonURL),
+        let data: Data? = {
+            if FileManager.default.isReadableFile(atPath: jsonURL.path),
+               let localData = try? Data(contentsOf: jsonURL) {
+                return localData
+            }
+            return LibraryBrowserManager.coordinateReadSmallCloudFile(at: jsonURL, timeout: 4.0)
+        }()
+        guard let data,
               let meta = try? JSONDecoder().decode(SongPackageMetadata.self, from: data) else {
             return
         }
         let hasLibCharts = meta.chart != nil || !(meta.chartVariants ?? []).isEmpty
-        guard !meta.savedArrangements.isEmpty || (hasLibCharts && song.resolvedChartVariants.isEmpty && song.chart == nil) else {
+        guard !meta.savedArrangements.isEmpty || hasLibCharts else {
             return
         }
 
@@ -2129,6 +2135,7 @@ extension MultitrackAudioEngine {
         )
 
         var changed = false
+        var chartsChanged = false
         for rawLibArr in meta.savedArrangements where !rawLibArr.sections.isEmpty {
             let normName = rawLibArr.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let libArr = PlaybackImporter.remapArrangementTrackIDs(
@@ -2221,18 +2228,61 @@ extension MultitrackAudioEngine {
             }
         }
 
-        if song.resolvedChartVariants.isEmpty && song.chart == nil,
-           (meta.chart != nil || !(meta.chartVariants ?? []).isEmpty) {
-            let libVariants = PlaybackFileManager.shared.readChartVariantSidecars(meta: meta, from: pkgURL)
-            if !libVariants.isEmpty {
-                song.chartVariants = libVariants
-                song.normalizeChartVariants()
-                changed = true
-            } else if let libChart = meta.chart {
-                song.chart = libChart
-                song.chartPdfData = meta.chartPdfData
-                song.normalizeChartVariants()
-                changed = true
+        if hasLibCharts {
+            let songVariants = song.resolvedChartVariants
+            let songHasNoCharts = songVariants.isEmpty && song.chart == nil
+            let libSig: String = {
+                if let vMetas = meta.chartVariants, !vMetas.isEmpty {
+                    return vMetas.map { "\($0.id.uuidString):\($0.name):\($0.isDefault):\($0.revisionHash)" }.joined(separator: "|")
+                } else if var c = meta.chart {
+                    c.refreshRevisionHash()
+                    let defaultName = c.sourceFormat == .pdf ? "PDF Chart" : (c.sourceFormat == .musicXml ? "MusicXML Score" : "Chord Chart")
+                    return "\(c.id.uuidString):\(defaultName):true:\(c.revisionHash)"
+                }
+                return ""
+            }()
+            let songSig: String = songVariants.map { v in
+                var c = v.chart
+                if c.revisionHash.isEmpty {
+                    c.refreshRevisionHash()
+                }
+                return "\(v.id.uuidString):\(v.name):\(v.isDefault):\(c.revisionHash)"
+            }.joined(separator: "|")
+
+            let libTimestamp: Date? = meta.chartsUpdatedAt
+                ?? (try? FileManager.default.attributesOfItem(atPath: jsonURL.path)[.modificationDate] as? Date)
+            let songTimestamp = song.chartsUpdatedAt
+
+            let shouldPullLibraryCharts: Bool = {
+                if songHasNoCharts { return true }
+                guard !libSig.isEmpty && libSig != songSig else { return false }
+                if let songTs = songTimestamp {
+                    if let libTs = libTimestamp {
+                        return libTs >= songTs
+                    }
+                    return false
+                }
+                return true
+            }()
+
+            if shouldPullLibraryCharts {
+                let libVariants = PlaybackFileManager.shared.readChartVariantSidecars(meta: meta, from: pkgURL)
+                if !libVariants.isEmpty {
+                    song.chartVariants = libVariants
+                    song.chartsUpdatedAt = libTimestamp ?? Date()
+                    song.normalizeChartVariants()
+                    _ = ChartWorkflowAssistant.propagateSectionBindingsAcrossArrangements(in: &song)
+                    chartsChanged = true
+                    changed = true
+                } else if let libChart = meta.chart {
+                    song.chart = libChart
+                    song.chartPdfData = meta.chartPdfData
+                    song.chartsUpdatedAt = libTimestamp ?? Date()
+                    song.normalizeChartVariants()
+                    _ = ChartWorkflowAssistant.propagateSectionBindingsAcrossArrangements(in: &song)
+                    chartsChanged = true
+                    changed = true
+                }
             }
         }
 
@@ -2241,11 +2291,16 @@ extension MultitrackAudioEngine {
             currentSetlist.songs[idx].chart = song.chart
             currentSetlist.songs[idx].chartPdfData = song.chartPdfData
             currentSetlist.songs[idx].chartVariants = song.chartVariants
+            currentSetlist.songs[idx].chartsUpdatedAt = song.chartsUpdatedAt
             if idx == currentSongIndex {
                 currentSong.savedArrangements = song.savedArrangements
                 currentSong.chart = song.chart
                 currentSong.chartPdfData = song.chartPdfData
                 currentSong.chartVariants = song.chartVariants
+                currentSong.chartsUpdatedAt = song.chartsUpdatedAt
+            }
+            if chartsChanged {
+                remoteServer.broadcastChartsSetlistUpdated()
             }
             objectWillChange.send()
         }
@@ -2262,10 +2317,10 @@ extension MultitrackAudioEngine {
 
         if cloudSongsDirOverride == nil && localSongsDirOverride == nil, !rawTitle.isEmpty {
             let librarySongs = LibraryBrowserManager.shared.songs
-            if let cloudMatch = librarySongs.first(where: { $0.source == .cloud && $0.title.caseInsensitiveCompare(rawTitle) == .orderedSame && $0.isDownloaded }) {
+            if let cloudMatch = librarySongs.first(where: { $0.source == .cloud && $0.title.caseInsensitiveCompare(rawTitle) == .orderedSame }) {
                 return cloudMatch.url
             }
-            if let localMatch = librarySongs.first(where: { $0.source == .local && $0.title.caseInsensitiveCompare(rawTitle) == .orderedSame && $0.isDownloaded }) {
+            if let localMatch = librarySongs.first(where: { $0.source == .local && $0.title.caseInsensitiveCompare(rawTitle) == .orderedSame }) {
                 return localMatch.url
             }
         }
@@ -2274,7 +2329,9 @@ extension MultitrackAudioEngine {
         let fileName = LibraryBrowserManager.sanitizedPackageFilename(rawTitle, ext: "pbsong")
         if let cloudDir = cloudSongsDirOverride ?? LibraryBrowserManager.shared.cloudSongsDirectory {
             let candidate = cloudDir.appendingPathComponent(fileName)
-            if fm.fileExists(atPath: candidate.appendingPathComponent("song.json").path) {
+            let songJson = candidate.appendingPathComponent("song.json")
+            let placeholder = candidate.appendingPathComponent(".song.json.icloud")
+            if fm.fileExists(atPath: songJson.path) || fm.fileExists(atPath: placeholder.path) {
                 return candidate
             }
         }

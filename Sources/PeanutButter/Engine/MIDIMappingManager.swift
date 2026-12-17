@@ -381,7 +381,13 @@ public final class MIDIMappingManager: ObservableObject {
             if targetId.hasPrefix("song_card_") {
                 let indexStr = targetId.replacingOccurrences(of: "song_card_", with: "")
                 if let idx = Int(indexStr), idx >= 0, idx < eng.currentSetlist.songs.count {
-                    eng.selectSongInSetlist(at: idx)
+                    if idx == eng.currentSongIndex {
+                        if eng.playbackState != .playing {
+                            eng.returnToZero()
+                        }
+                    } else {
+                        eng.selectSongInSetlist(at: idx)
+                    }
                 }
             } else if targetId.hasPrefix("track_fader_") {
                 let idStr = targetId.replacingOccurrences(of: "track_fader_", with: "")

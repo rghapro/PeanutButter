@@ -1878,12 +1878,14 @@ public struct SongChartEditorSheetView: View {
             (variant.chart.sourceFormat == .musicXml && variant.musicXmlData != nil)
         }
 
+        let now = Date()
         if let idx = resolvedSongIndex {
             engine.currentSetlist.songs[idx].chartVariants = nonEmptyVariants
             if nonEmptyVariants.isEmpty {
                 engine.currentSetlist.songs[idx].chart = nil
                 engine.currentSetlist.songs[idx].chartPdfData = nil
             }
+            engine.currentSetlist.songs[idx].chartsUpdatedAt = now
             engine.currentSetlist.songs[idx].normalizeChartVariants()
             _ = ChartWorkflowAssistant.propagateSectionBindingsAcrossArrangements(in: &engine.currentSetlist.songs[idx])
         }
@@ -1893,6 +1895,7 @@ public struct SongChartEditorSheetView: View {
                 engine.currentSong.chart = nil
                 engine.currentSong.chartPdfData = nil
             }
+            engine.currentSong.chartsUpdatedAt = now
             engine.currentSong.normalizeChartVariants()
             _ = ChartWorkflowAssistant.propagateSectionBindingsAcrossArrangements(in: &engine.currentSong)
         }

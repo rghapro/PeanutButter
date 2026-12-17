@@ -300,6 +300,7 @@ public struct SongPackageMetadata: Codable, Sendable {
     public var chartPdfData: Data? = nil
     public var chartVariants: [SongChartVariantMetadata]? = nil
     public var skipInJellyCharts: Bool? = nil
+    public var chartsUpdatedAt: Date? = nil
     public var playbackContentKey: String? = nil
     
     public init(
@@ -379,6 +380,7 @@ public struct SongPackageMetadata: Codable, Sendable {
         chartPdfData: Data? = nil,
         chartVariants: [SongChartVariantMetadata]? = nil,
         skipInJellyCharts: Bool? = nil,
+        chartsUpdatedAt: Date? = nil,
         playbackContentKey: String? = nil
     ) {
         self.version = version
@@ -457,6 +459,7 @@ public struct SongPackageMetadata: Codable, Sendable {
         self.chartPdfData = chartPdfData
         self.chartVariants = chartVariants
         self.skipInJellyCharts = skipInJellyCharts
+        self.chartsUpdatedAt = chartsUpdatedAt
         self.playbackContentKey = playbackContentKey
     }
     
@@ -469,7 +472,7 @@ public struct SongPackageMetadata: Codable, Sendable {
         case clickSource, guideSource, guideVoice, guideFallbackVoice, clickSound, usesDefaultClickSound, usesDefaultGuideVoice, usesDefaultGuideFallback
         case clickAccentEnabled, clickQuarterEnabled, clickEighthEnabled, clickSixteenthEnabled
         case clickAccentVolume, clickQuarterVolume, clickEighthVolume, clickSixteenthVolume
-        case guideCountInEnabled, speakDirectionalCuesOnUploadedGuide, guideSectionsVolume, guideSectionsEnabled, guideDirectionsVolume, guideDirectionsEnabled, guideFallbackVolume, guideFallbackEnabled, autoInfiniteLoop, excludesClickAndGuide, chart, chartPdfData, chartVariants, skipInJellyCharts, playbackContentKey
+        case guideCountInEnabled, speakDirectionalCuesOnUploadedGuide, guideSectionsVolume, guideSectionsEnabled, guideDirectionsVolume, guideDirectionsEnabled, guideFallbackVolume, guideFallbackEnabled, autoInfiniteLoop, excludesClickAndGuide, chart, chartPdfData, chartVariants, skipInJellyCharts, chartsUpdatedAt, playbackContentKey
     }
     
     public init(from decoder: Decoder) throws {
@@ -552,6 +555,7 @@ public struct SongPackageMetadata: Codable, Sendable {
         self.chartPdfData = try container.decodeIfPresent(Data.self, forKey: .chartPdfData)
         self.chartVariants = try container.decodeIfPresent([SongChartVariantMetadata].self, forKey: .chartVariants)
         self.skipInJellyCharts = try container.decodeIfPresent(Bool.self, forKey: .skipInJellyCharts)
+        self.chartsUpdatedAt = try container.decodeIfPresent(Date.self, forKey: .chartsUpdatedAt)
         self.playbackContentKey = try container.decodeIfPresent(String.self, forKey: .playbackContentKey)
     }
 }
@@ -3428,6 +3432,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
                 chartPdfData: songEntry.chartPdfData,
                 chartVariants: readChartVariantSidecars(meta: songEntry, from: songDir),
                 skipInJellyCharts: songEntry.skipInJellyCharts ?? false,
+                chartsUpdatedAt: songEntry.chartsUpdatedAt,
                 playbackContentKey: songEntry.playbackContentKey
             )
             song.timeSignatureChanges = songEntry.timeSignatureChanges
@@ -4189,6 +4194,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
             chartPdfData: songEntry.chartPdfData,
             chartVariants: chartVariantsOverride,
             skipInJellyCharts: songEntry.skipInJellyCharts ?? false,
+            chartsUpdatedAt: songEntry.chartsUpdatedAt,
             playbackContentKey: songEntry.playbackContentKey
         )
     }
@@ -4291,6 +4297,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
                 )
             },
             skipInJellyCharts: song.skipInJellyCharts ? true : nil,
+            chartsUpdatedAt: song.chartsUpdatedAt,
             playbackContentKey: song.playbackContentKey
         )
     }
