@@ -2823,7 +2823,7 @@ extension MultitrackAudioEngine {
         addSectionAt(time: playbackOffsetSeconds, name: name)
     }
     
-    public func addSectionAt(time: TimeInterval, name: String) {
+    public func addSectionAt(time: TimeInterval, name: String, deferAudioRebuildDuringPlayback: Bool = false) {
         let masterDuration = tracks.map { $0.duration }.max() ?? currentSongDuration
         let songDuration = max(masterDuration, currentSongDuration, 1.0)
         let t = max(0.0, min(songDuration - 0.1, time))
@@ -2931,14 +2931,74 @@ extension MultitrackAudioEngine {
             currentSetlist.songs[currentSongIndex].defaultSections = currentSong.defaultSections
         }
         updateArrangementWaveform()
-        regenerateGuideTrack()
-        regenerateClickTrack()
-        
-        if playbackState == .playing {
-            seek(to: playbackOffsetSeconds)
+        if deferAudioRebuildDuringPlayback && playbackState == .playing {
+            hasDeferredGuideClickRegeneration = true
+            let liveSec = transportPosition.currentTime
+            if let playingSec = currentSong.sections.first(where: { liveSec >= $0.startTime && liveSec < $0.endTime }) {
+                currentPlayingSectionId = playingSec.id
+            }
+        } else {
+            regenerateGuideTrack()
+            regenerateClickTrack()
+            if playbackState == .playing {
+                seek(to: playbackOffsetSeconds)
+            }
         }
         markSessionChanged()
         objectWillChange.send()
+    }
+
+    public func flushDeferredGuideClickRegenerationIfNeeded() {
+        guard hasDeferredGuideClickRegeneration else { return }
+        hasDeferredGuideClickRegeneration = false
+        regenerateGuideTrack()
+        regenerateClickTrack()
+    }
+
+    public func resolveNextLiveSectionName(for preset: LiveSectionTapPreset, at snappedTime: TimeInterval) -> String {
+        guard preset.autoNumber else { return preset.baseName }
+
+        let existingAtTime = currentSong.sections.first(where: { abs($0.startTime - snappedTime) <= 0.05 })
+        let lowerBase = preset.baseName.lowercased()
+        if let existing = existingAtTime {
+            let existingLower = existing.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if existingLower == lowerBase || existingLower.hasPrefix("\(lowerBase) ") {
+                return existing.name
+            }
+        }
+
+        var maxNum = 0
+        for sec in currentSong.sections where abs(sec.startTime - snappedTime) > 0.05 {
+            let trimmed = sec.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let secLower = trimmed.lowercased()
+            if secLower == lowerBase {
+                maxNum = max(maxNum, 1)
+            } else if secLower.hasPrefix("\(lowerBase) ") {
+                let suffix = secLower.dropFirst(lowerBase.count).trimmingCharacters(in: .whitespaces)
+                if let n = Int(suffix), n > 0 {
+                    maxNum = max(maxNum, n)
+                }
+            }
+        }
+        return "\(preset.baseName) \(maxNum + 1)"
+    }
+
+    @discardableResult
+    public func stampLiveSection(
+        preset: LiveSectionTapPreset,
+        at overrideTime: TimeInterval? = nil,
+        snapMode overrideSnapMode: SectionTapSnapMode? = nil
+    ) -> (section: SongSection, wasRelabeled: Bool)? {
+        let rawTime = overrideTime ?? (playbackState == .playing ? transportPosition.currentTime : playbackOffsetSeconds)
+        let snappedTime = snapTimeToBarDownbeat(rawTime, mode: overrideSnapMode)
+        let wasRelabeled = currentSong.sections.contains(where: { abs($0.startTime - snappedTime) <= 0.05 })
+        let resolvedName = resolveNextLiveSectionName(for: preset, at: snappedTime)
+        addSectionAt(time: snappedTime, name: resolvedName, deferAudioRebuildDuringPlayback: true)
+        guard let matched = currentSong.sections.first(where: { abs($0.startTime - snappedTime) <= 0.05 })
+            ?? currentSong.sections.min(by: { abs($0.startTime - snappedTime) < abs($1.startTime - snappedTime) }) else {
+            return nil
+        }
+        return (matched, wasRelabeled)
     }
     
     

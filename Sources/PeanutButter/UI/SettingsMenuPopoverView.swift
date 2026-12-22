@@ -231,6 +231,15 @@ public struct SettingsMenuPopoverView: View {
                                     Text("\(remoteServer.connectedClientCount) connected")
                                         .font(.system(size: 10.5))
                                         .foregroundColor(Color(white: 0.58))
+                                    if remoteServer.isUsingFallbackInterface {
+                                        Text("Fallback: Automatic (\(remoteServer.preferredInterfaceFallbackLabel) unplugged)")
+                                            .font(.system(size: 10))
+                                            .foregroundColor(.orange)
+                                    } else if let bound = remoteServer.activeBoundInterfaceLabel {
+                                        Text("Interface: \(bound)")
+                                            .font(.system(size: 10))
+                                            .foregroundColor(Color(white: 0.55))
+                                    }
                                 }
                             }
 
@@ -324,6 +333,15 @@ public struct SettingsMenuPopoverView: View {
                                 Text("\(remoteServer.connectedChartsClientCount) connected")
                                     .font(.system(size: 10.5))
                                     .foregroundColor(Color(white: 0.58))
+                                if remoteServer.isUsingFallbackInterface {
+                                    Text("Fallback: Automatic (\(remoteServer.preferredInterfaceFallbackLabel) unplugged)")
+                                        .font(.system(size: 10))
+                                        .foregroundColor(.orange)
+                                } else if let bound = remoteServer.activeBoundInterfaceLabel {
+                                    Text("Interface: \(bound)")
+                                        .font(.system(size: 10))
+                                        .foregroundColor(Color(white: 0.55))
+                                }
                             }
 
                             Toggle("Require Sync Password", isOn: $remoteServer.isChartsPasscodeRequired)

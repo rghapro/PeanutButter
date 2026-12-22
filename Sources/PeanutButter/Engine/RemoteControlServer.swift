@@ -8,6 +8,7 @@ import JellyChartKit
 import ImageIO
 import CoreGraphics
 import UniformTypeIdentifiers
+import SystemConfiguration
 
 // MARK: - Bi-Directional JSON Protocol
 
@@ -192,6 +193,21 @@ public struct RemoteCommand: Codable, Sendable {
     public let delayMeasures: Int?
 }
 
+// MARK: - Network Interface Model
+
+public struct RemoteNetworkInterface: Identifiable, Hashable, Sendable {
+    public var id: String { bsdName }
+    public let bsdName: String          // e.g. "en0", "en19", "utun3"
+    public let displayName: String      // e.g. "Wi-Fi", "USB 10/100/1000 LAN", "VPN / Tunnel"
+    public let ipv4Address: String      // e.g. "192.168.12.71"
+    public let isPhysical: Bool         // true for physical Ethernet / Wi-Fi (en*), false for virtual/bridge/utun
+    public let isWiFi: Bool             // true for IEEE80211 / Wi-Fi
+
+    public var menuLabel: String {
+        "\(displayName) (\(bsdName)) - \(ipv4Address)"
+    }
+}
+
 // MARK: - PeanutButter Remote Server (Network.framework + Bonjour + WebSocket + HTTP)
 
 /// Hosts a local HTTP + WebSocket server advertised via Bonjour (`_peanutbutter._tcp`)
@@ -207,6 +223,8 @@ public final class RemoteControlServer: ObservableObject {
     private static let chartsPasscodeHashDefaultsKey = "Playback_ChartsPasscodeHash"
     private static let chartsPasscodeKDFDefaultsKey = "Playback_ChartsPasscodeKDF"
     private static let hostPeerUUIDDefaultsKey = "Playback_HostPeerUUID"
+    private static let preferredInterfaceDefaultsKey = "Playback_RemotePreferredInterface"
+    private static let preferredInterfaceDisplayNameDefaultsKey = "Playback_RemotePreferredInterfaceDisplayName"
     private static let pbkdf2Identifier = "pbkdf2-sha256-100000"
     private nonisolated static let pbkdf2Rounds: UInt32 = 100_000
     private static let passwordDebounceNanoseconds: UInt64 = 300_000_000
@@ -230,6 +248,42 @@ public final class RemoteControlServer: ObservableObject {
     @Published public private(set) var lastError: String? = nil
     @Published public private(set) var hasConfiguredPassword: Bool = false
     @Published public private(set) var hasConfiguredChartsPasscode: Bool = false
+    @Published public private(set) var availableInterfaces: [RemoteNetworkInterface] = []
+    @Published public private(set) var activeBoundInterfaceName: String? = nil
+    @Published public private(set) var activeBoundIPv4: String? = nil
+    @Published public private(set) var isUsingFallbackInterface: Bool = false
+    @Published public var preferredInterfaceName: String {
+        didSet {
+            guard !isInitializing else { return }
+            let trimmed = preferredInterfaceName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed != preferredInterfaceName {
+                preferredInterfaceName = trimmed
+                return
+            }
+            userDefaults.set(trimmed, forKey: Self.preferredInterfaceDefaultsKey)
+            if trimmed.isEmpty {
+                userDefaults.removeObject(forKey: Self.preferredInterfaceDisplayNameDefaultsKey)
+            } else if let matched = availableInterfaces.first(where: { $0.bsdName == trimmed }) {
+                userDefaults.set(matched.displayName, forKey: Self.preferredInterfaceDisplayNameDefaultsKey)
+            }
+            handlePreferredInterfaceSelectionChanged()
+        }
+    }
+    public var preferredInterfaceFallbackLabel: String {
+        if let savedName = userDefaults.string(forKey: Self.preferredInterfaceDisplayNameDefaultsKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !savedName.isEmpty {
+            return "\(savedName) (\(preferredInterfaceName))"
+        }
+        return preferredInterfaceName
+    }
+    public var activeBoundInterfaceLabel: String? {
+        guard let bsd = activeBoundInterfaceName else { return nil }
+        if let matched = availableInterfaces.first(where: { $0.bsdName == bsd }) {
+            return "\(matched.displayName) (\(matched.bsdName))"
+        }
+        return bsd
+    }
     public private(set) var pbkdf2DerivationCountForTesting: Int = 0
     public let hostPeerUUID: String
 
@@ -322,6 +376,13 @@ public final class RemoteControlServer: ObservableObject {
     private var hasUncommittedChartsPasscodeDraft: Bool = false
     private var chartsPasscodeCommitTask: Task<Void, Never>?
     private var listener: NWListener?
+    private var shouldBeRunning: Bool = false
+    private var desiredPort: UInt16 = 8085
+    private var activeBoundHasNWInterface: Bool = false
+    private var latestNWInterfacesByName: [String: NWInterface] = [:]
+    private nonisolated(unsafe) var pathMonitor: NWPathMonitor?
+    private var topologyDebounceTask: Task<Void, Never>?
+    private let interfaceProvider: () -> [RemoteNetworkInterface]
     private var webSocketClients: [ObjectIdentifier: WebSocketClient] = [:]
     private var authFailuresByIP: [String: AuthFailureRecord] = [:]
     private var inFlightAuthVerifications: Int = 0
@@ -355,11 +416,15 @@ public final class RemoteControlServer: ObservableObject {
     public init(
         engine: MultitrackAudioEngine? = nil,
         userDefaults: UserDefaults = .standard,
-        padLibrary: PadLibraryManager = .shared
+        padLibrary: PadLibraryManager = .shared,
+        interfaceProvider: (() -> [RemoteNetworkInterface])? = nil,
+        enablePathMonitor: Bool = true
     ) {
         self.engine = engine
         self.userDefaults = userDefaults
         self.padLibrary = padLibrary
+        let resolvedProvider = interfaceProvider ?? Self.enumerateNetworkInterfaces
+        self.interfaceProvider = resolvedProvider
         if let existingPeerUUID = userDefaults.string(forKey: Self.hostPeerUUIDDefaultsKey), !existingPeerUUID.isEmpty {
             self.hostPeerUUID = existingPeerUUID
         } else {
@@ -367,6 +432,8 @@ public final class RemoteControlServer: ObservableObject {
             userDefaults.set(newPeerUUID, forKey: Self.hostPeerUUIDDefaultsKey)
             self.hostPeerUUID = newPeerUUID
         }
+        self.preferredInterfaceName = userDefaults.string(forKey: Self.preferredInterfaceDefaultsKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.availableInterfaces = resolvedProvider()
         self.isPasswordRequired = userDefaults.bool(forKey: Self.passwordRequiredDefaultsKey)
         self.remotePassword = ""
         self.isChartsPasscodeRequired = userDefaults.bool(forKey: Self.chartsPasscodeRequiredDefaultsKey)
@@ -381,6 +448,14 @@ public final class RemoteControlServer: ObservableObject {
         self.hasConfiguredPassword = Self.hasStoredHash(in: userDefaults, saltKey: Self.passwordSaltDefaultsKey, hashKey: Self.passwordHashDefaultsKey)
         self.hasConfiguredChartsPasscode = Self.hasStoredHash(in: userDefaults, saltKey: Self.chartsPasscodeSaltDefaultsKey, hashKey: Self.chartsPasscodeHashDefaultsKey)
         self.isInitializing = false
+
+        if enablePathMonitor {
+            startNetworkPathMonitor()
+        }
+    }
+
+    deinit {
+        pathMonitor?.cancel()
     }
 
     private var requiresAuthCheck: Bool {
@@ -916,9 +991,16 @@ public final class RemoteControlServer: ObservableObject {
     }
 
     public func start(preferredPort: UInt16 = 8085) {
-        guard !isRunning else { return }
+        guard !shouldBeRunning else { return }
+        shouldBeRunning = true
+        desiredPort = preferredPort
         lastError = nil
-        startListener(on: preferredPort, allowEphemeralFallback: preferredPort != 0)
+        availableInterfaces = interfaceProvider()
+        if !preferredInterfaceName.isEmpty,
+           let matched = availableInterfaces.first(where: { $0.bsdName == preferredInterfaceName }) {
+            userDefaults.set(matched.displayName, forKey: Self.preferredInterfaceDisplayNameDefaultsKey)
+        }
+        startListener(on: preferredPort, allowEphemeralFallback: preferredPort != 0, allowStrictBind: true)
     }
 
     private func makeListenerService() -> NWListener.Service {
@@ -937,7 +1019,13 @@ public final class RemoteControlServer: ObservableObject {
         listener?.service = makeListenerService()
     }
 
-    private func startListener(on requestedPort: UInt16, allowEphemeralFallback: Bool) {
+    private func startListener(on requestedPort: UInt16, allowEphemeralFallback: Bool, allowStrictBind: Bool) {
+        let strictTarget: RemoteNetworkInterface? = {
+            guard allowStrictBind, !preferredInterfaceName.isEmpty else { return nil }
+            return availableInterfaces.first(where: { $0.bsdName == preferredInterfaceName })
+        }()
+        let matchedNWIf: NWInterface? = strictTarget.flatMap { latestNWInterfacesByName[$0.bsdName] }
+
         do {
             let tcpOptions = NWProtocolTCP.Options()
             tcpOptions.noDelay = true
@@ -948,7 +1036,16 @@ public final class RemoteControlServer: ObservableObject {
             let params = NWParameters(tls: nil, tcp: tcpOptions)
             params.allowLocalEndpointReuse = true
             let newListener: NWListener
-            if requestedPort == 0 {
+            if let strictTarget {
+                let targetPort: NWEndpoint.Port = (requestedPort == 0)
+                    ? .any
+                    : (NWEndpoint.Port(rawValue: requestedPort) ?? 8085)
+                params.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(strictTarget.ipv4Address), port: targetPort)
+                if let matchedNWIf {
+                    params.requiredInterface = matchedNWIf
+                }
+                newListener = try NWListener(using: params)
+            } else if requestedPort == 0 {
                 newListener = try NWListener(using: params)
             } else {
                 let nwPort = NWEndpoint.Port(rawValue: requestedPort) ?? 8085
@@ -959,22 +1056,31 @@ public final class RemoteControlServer: ObservableObject {
 
             newListener.stateUpdateHandler = { [weak self] state in
                 Task { @MainActor [weak self] in
-                    guard let self = self else { return }
+                    guard let self = self, self.listener === newListener else { return }
                     switch state {
                     case .ready:
                         self.isRunning = true
+                        self.lastError = nil
                         if let boundPort = newListener.port?.rawValue {
                             self.port = boundPort
                         } else {
                             self.port = requestedPort
                         }
+                        self.activeBoundInterfaceName = strictTarget?.bsdName
+                        self.activeBoundIPv4 = strictTarget?.ipv4Address
+                        self.activeBoundHasNWInterface = (strictTarget != nil && matchedNWIf != nil)
+                        self.isUsingFallbackInterface = (!self.preferredInterfaceName.isEmpty && strictTarget == nil)
                         self.localURLString = self.computeLocalURL(port: self.port)
                         self.startBroadcastTimer()
                     case .failed(let error):
-                        if allowEphemeralFallback {
+                        if strictTarget != nil {
                             newListener.cancel()
                             self.listener = nil
-                            self.startListener(on: 0, allowEphemeralFallback: false)
+                            self.startListener(on: requestedPort, allowEphemeralFallback: allowEphemeralFallback, allowStrictBind: false)
+                        } else if allowEphemeralFallback {
+                            newListener.cancel()
+                            self.listener = nil
+                            self.startListener(on: 0, allowEphemeralFallback: false, allowStrictBind: false)
                         } else {
                             self.lastError = error.localizedDescription
                             self.stop()
@@ -996,8 +1102,10 @@ public final class RemoteControlServer: ObservableObject {
             self.listener = newListener
             newListener.start(queue: serverQueue)
         } catch {
-            if allowEphemeralFallback {
-                startListener(on: 0, allowEphemeralFallback: false)
+            if strictTarget != nil {
+                startListener(on: requestedPort, allowEphemeralFallback: allowEphemeralFallback, allowStrictBind: false)
+            } else if allowEphemeralFallback {
+                startListener(on: 0, allowEphemeralFallback: false, allowStrictBind: false)
             } else {
                 lastError = error.localizedDescription
                 isRunning = false
@@ -1005,7 +1113,110 @@ public final class RemoteControlServer: ObservableObject {
         }
     }
 
+    private func restartListenerForInterfaceChange() {
+        guard shouldBeRunning else { return }
+        let oldListener = listener
+        listener = nil
+        oldListener?.cancel()
+
+        for client in webSocketClients.values {
+            client.close()
+        }
+        webSocketClients.removeAll()
+        updateClientCounts()
+
+        lastError = nil
+        isRunning = false
+        startListener(on: desiredPort, allowEphemeralFallback: desiredPort != 0, allowStrictBind: true)
+    }
+
+    private func handlePreferredInterfaceSelectionChanged() {
+        guard shouldBeRunning else {
+            isUsingFallbackInterface = false
+            return
+        }
+        availableInterfaces = interfaceProvider()
+        restartListenerForInterfaceChange()
+    }
+
+    private func startNetworkPathMonitor() {
+        let monitor = NWPathMonitor()
+        self.pathMonitor = monitor
+        monitor.pathUpdateHandler = { [weak self] path in
+            var map: [String: NWInterface] = [:]
+            for iface in path.availableInterfaces where map[iface.name] == nil {
+                map[iface.name] = iface
+            }
+            Task { @MainActor [weak self] in
+                self?.handlePathMonitorUpdate(nwInterfaces: map)
+            }
+        }
+        monitor.start(queue: serverQueue)
+    }
+
+    private func handlePathMonitorUpdate(nwInterfaces: [String: NWInterface]) {
+        self.latestNWInterfacesByName = nwInterfaces
+        topologyDebounceTask?.cancel()
+        topologyDebounceTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: 300_000_000)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            self?.evaluateNetworkTopologyChange()
+        }
+    }
+
+    public func refreshAvailableInterfaces() {
+        availableInterfaces = interfaceProvider()
+        evaluateNetworkTopologyChange()
+    }
+
+    public func evaluateNetworkTopologyChange() {
+        let latest = interfaceProvider()
+        self.availableInterfaces = latest
+        if !preferredInterfaceName.isEmpty,
+           let matched = latest.first(where: { $0.bsdName == preferredInterfaceName }) {
+            userDefaults.set(matched.displayName, forKey: Self.preferredInterfaceDisplayNameDefaultsKey)
+        }
+
+        guard shouldBeRunning else {
+            isUsingFallbackInterface = false
+            return
+        }
+
+        if preferredInterfaceName.isEmpty {
+            if activeBoundInterfaceName != nil || isUsingFallbackInterface {
+                restartListenerForInterfaceChange()
+            } else if isRunning {
+                localURLString = computeLocalURL(port: port)
+            }
+            return
+        }
+
+        if let matched = latest.first(where: { $0.bsdName == preferredInterfaceName }) {
+            let needsRebind = isUsingFallbackInterface
+                || activeBoundInterfaceName != matched.bsdName
+                || activeBoundIPv4 != matched.ipv4Address
+                || (!activeBoundHasNWInterface && latestNWInterfacesByName[matched.bsdName] != nil)
+            if needsRebind {
+                restartListenerForInterfaceChange()
+            }
+        } else {
+            if !isUsingFallbackInterface || activeBoundInterfaceName != nil {
+                restartListenerForInterfaceChange()
+            } else if isRunning {
+                localURLString = computeLocalURL(port: port)
+            }
+        }
+    }
+
     public func stop() {
+        shouldBeRunning = false
+        topologyDebounceTask?.cancel()
+        topologyDebounceTask = nil
+
         broadcastTimer?.invalidate()
         broadcastTimer = nil
         meterTimer?.invalidate()
@@ -1014,8 +1225,9 @@ public final class RemoteControlServer: ObservableObject {
         chartsSyncTimer = nil
         lastMetersWereNonZero = false
 
-        listener?.cancel()
+        let oldListener = listener
         listener = nil
+        oldListener?.cancel()
 
         for client in webSocketClients.values {
             client.close()
@@ -1023,6 +1235,10 @@ public final class RemoteControlServer: ObservableObject {
         webSocketClients.removeAll()
         connectedClientCount = 0
         connectedChartsClientCount = 0
+        activeBoundInterfaceName = nil
+        activeBoundIPv4 = nil
+        activeBoundHasNWInterface = false
+        isUsingFallbackInterface = false
         isRunning = false
         localURLString = ""
     }
@@ -2318,29 +2534,118 @@ public final class RemoteControlServer: ObservableObject {
         }
     }
 
-    private func computeLocalURL(port: UInt16) -> String {
-        var address = "localhost"
+    public nonisolated static func sortNetworkInterfaces(_ interfaces: [RemoteNetworkInterface]) -> [RemoteNetworkInterface] {
+        func priorityTier(for iface: RemoteNetworkInterface) -> Int {
+            if iface.isPhysical && !iface.isWiFi { return 0 }
+            if iface.isPhysical && iface.isWiFi { return 1 }
+            return 2
+        }
+        return interfaces.sorted { lhs, rhs in
+            let lt = priorityTier(for: lhs)
+            let rt = priorityTier(for: rhs)
+            if lt != rt {
+                return lt < rt
+            }
+            return lhs.bsdName.localizedStandardCompare(rhs.bsdName) == .orderedAscending
+        }
+    }
+
+    public nonisolated static func enumerateNetworkInterfaces() -> [RemoteNetworkInterface] {
+        var scMetadata: [String: (displayName: String, isWiFi: Bool, isPhysicalHardware: Bool)] = [:]
+        if let scList = SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] {
+            for scIf in scList {
+                guard let bsd = SCNetworkInterfaceGetBSDName(scIf) as String?, !bsd.isEmpty else { continue }
+                let displayName = (SCNetworkInterfaceGetLocalizedDisplayName(scIf) as String?)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let ifaceType = SCNetworkInterfaceGetInterfaceType(scIf)
+                let isWiFi = (ifaceType == kSCNetworkInterfaceTypeIEEE80211)
+                let isPhysicalHardware: Bool = (ifaceType == kSCNetworkInterfaceTypeIEEE80211
+                    || ifaceType == kSCNetworkInterfaceTypeEthernet
+                    || ifaceType == kSCNetworkInterfaceTypeFireWire)
+                scMetadata[bsd] = (displayName: displayName, isWiFi: isWiFi, isPhysicalHardware: isPhysicalHardware)
+            }
+        }
+
+        let skippedPrefixes = ["lo", "awdl", "llw", "anpi", "ap"]
+        var seenBSDNames: Set<String> = []
+        var collected: [RemoteNetworkInterface] = []
+
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         if getifaddrs(&ifaddr) == 0, let firstAddr = ifaddr {
             defer { freeifaddrs(ifaddr) }
             var ptr: UnsafeMutablePointer<ifaddrs>? = firstAddr
             while let current = ptr {
                 let flags = Int32(current.pointee.ifa_flags)
-                let addr = current.pointee.ifa_addr.pointee
                 if (flags & (IFF_UP | IFF_RUNNING | IFF_LOOPBACK)) == (IFF_UP | IFF_RUNNING),
-                   addr.sa_family == UInt8(AF_INET) {
-                    var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-                    if getnameinfo(current.pointee.ifa_addr, socklen_t(addr.sa_len), &hostname, socklen_t(hostname.count), nil, 0, NI_NUMERICHOST) == 0 {
-                        let ip = String(cString: hostname)
-                        if !ip.hasPrefix("169.254.") {
-                            address = ip
-                            break
+                   let sa = current.pointee.ifa_addr,
+                   sa.pointee.sa_family == UInt8(AF_INET) {
+                    let bsdName = String(cString: current.pointee.ifa_name)
+                    if !seenBSDNames.contains(bsdName),
+                       !skippedPrefixes.contains(where: { bsdName.hasPrefix($0) }) {
+                        var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                        if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &hostname, socklen_t(hostname.count), nil, 0, NI_NUMERICHOST) == 0 {
+                            let ip = String(cString: hostname)
+                            if !ip.isEmpty && !ip.hasPrefix("169.254.") {
+                                seenBSDNames.insert(bsdName)
+                                let displayName: String
+                                let isWiFi: Bool
+                                let isPhysical: Bool
+                                if let meta = scMetadata[bsdName] {
+                                    isWiFi = meta.isWiFi
+                                    isPhysical = meta.isPhysicalHardware
+                                    if !meta.displayName.isEmpty {
+                                        displayName = meta.displayName
+                                    } else if isWiFi {
+                                        displayName = "Wi-Fi"
+                                    } else if isPhysical {
+                                        displayName = "Ethernet"
+                                    } else {
+                                        displayName = bsdName
+                                    }
+                                } else if bsdName.hasPrefix("utun") {
+                                    displayName = "VPN / Tunnel"
+                                    isWiFi = false
+                                    isPhysical = false
+                                } else if bsdName.hasPrefix("bridge") {
+                                    displayName = "Bridge"
+                                    isWiFi = false
+                                    isPhysical = false
+                                } else if bsdName.hasPrefix("en") {
+                                    displayName = "Ethernet"
+                                    isWiFi = false
+                                    isPhysical = true
+                                } else {
+                                    displayName = bsdName
+                                    isWiFi = false
+                                    isPhysical = false
+                                }
+                                collected.append(RemoteNetworkInterface(
+                                    bsdName: bsdName,
+                                    displayName: displayName,
+                                    ipv4Address: ip,
+                                    isPhysical: isPhysical,
+                                    isWiFi: isWiFi
+                                ))
+                            }
                         }
                     }
                 }
                 ptr = current.pointee.ifa_next
             }
         }
+        return sortNetworkInterfaces(collected)
+    }
+
+    public nonisolated static func resolveAutomaticURLHost(from interfaces: [RemoteNetworkInterface]) -> String {
+        sortNetworkInterfaces(interfaces).first?.ipv4Address ?? "localhost"
+    }
+
+    private func computeLocalURL(port: UInt16) -> String {
+        if let boundIP = activeBoundIPv4, !boundIP.isEmpty {
+            return "http://\(boundIP):\(port)"
+        }
+        let interfaces = availableInterfaces.isEmpty ? interfaceProvider() : availableInterfaces
+        let address = Self.resolveAutomaticURLHost(from: interfaces)
         return "http://\(address):\(port)"
     }
 

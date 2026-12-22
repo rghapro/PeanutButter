@@ -1106,6 +1106,7 @@ extension MultitrackAudioEngine {
         stopTransportClock()
         MIDICueEngine.shared.stopMIDIClock()
         resetPeakLevels()
+        flushDeferredGuideClickRegenerationIfNeeded()
         updatePlaybackActivityAssertion()
     }
     
@@ -1170,6 +1171,7 @@ extension MultitrackAudioEngine {
                 regenerateGuideTrack()
             }
         }
+        flushDeferredGuideClickRegenerationIfNeeded()
         updatePlaybackActivityAssertion()
     }
     

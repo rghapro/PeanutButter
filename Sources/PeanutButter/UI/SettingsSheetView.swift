@@ -869,6 +869,76 @@ public struct SettingsSheetView: View {
             sectionTitle("Remote & Jelly Charts Sync")
 
             settingsCard {
+                HStack(spacing: 8) {
+                    Image(systemName: "network")
+                        .font(.system(size: 12))
+                        .foregroundColor(
+                            remoteServer.isUsingFallbackInterface
+                                ? .orange
+                                : (!remoteServer.preferredInterfaceName.isEmpty && remoteServer.activeBoundInterfaceName != nil
+                                    ? .cyan
+                                    : Color(white: 0.70))
+                        )
+                        .frame(width: 20)
+                    Text("Network Interface")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(.white)
+                    Spacer()
+                    Picker("", selection: $remoteServer.preferredInterfaceName) {
+                        Text("Automatic (All Interfaces)").tag("")
+                        if !remoteServer.availableInterfaces.isEmpty {
+                            Divider()
+                        }
+                        ForEach(remoteServer.availableInterfaces) { iface in
+                            Text(iface.menuLabel).tag(iface.bsdName)
+                        }
+                        if !remoteServer.preferredInterfaceName.isEmpty &&
+                            !remoteServer.availableInterfaces.contains(where: { $0.bsdName == remoteServer.preferredInterfaceName }) {
+                            Divider()
+                            Text("\(remoteServer.preferredInterfaceFallbackLabel) - Disconnected")
+                                .tag(remoteServer.preferredInterfaceName)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(maxWidth: 270)
+
+                    Button(action: {
+                        remoteServer.refreshAvailableInterfaces()
+                    }) {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .controlSize(.small)
+                    .help("Refresh network interfaces")
+                }
+
+                if remoteServer.isUsingFallbackInterface {
+                    HStack(spacing: 5) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(.orange)
+                        Text("Selected adapter (\(remoteServer.preferredInterfaceFallbackLabel)) is disconnected. Using Automatic until it reconnects.")
+                            .font(.system(size: 11))
+                            .foregroundColor(.orange)
+                    }
+                } else if !remoteServer.preferredInterfaceName.isEmpty {
+                    if remoteServer.isRunning, let boundLabel = remoteServer.activeBoundInterfaceLabel {
+                        Text("Strictly bound to \(boundLabel) for Remote and Jelly Charts Sync.")
+                            .font(.system(size: 11))
+                            .foregroundColor(Color(red: 0.25, green: 0.90, blue: 0.45))
+                    } else {
+                        Text("Remote and Jelly Charts Sync will bind strictly to \(remoteServer.preferredInterfaceFallbackLabel) when enabled.")
+                            .font(.system(size: 11))
+                            .foregroundColor(Color(white: 0.58))
+                    }
+                } else {
+                    Text("Shared by PeanutButter Remote and Jelly Charts Sync. Automatic listens on all adapters and prefers Ethernet or Wi-Fi.")
+                        .font(.system(size: 11))
+                        .foregroundColor(Color(white: 0.58))
+                }
+            }
+
+            settingsCard {
                 HStack {
                     Image(systemName: "wifi")
                         .font(.system(size: 12))
@@ -1109,6 +1179,9 @@ public struct SettingsSheetView: View {
                     .frame(height: 26)
                 }
             }
+        }
+        .onAppear {
+            remoteServer.refreshAvailableInterfaces()
         }
     }
 

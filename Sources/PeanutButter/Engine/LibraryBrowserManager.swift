@@ -2018,6 +2018,32 @@ public final class LibraryBrowserManager: ObservableObject {
         return base.lowercased().hasSuffix(".\(ext)") ? base : "\(base).\(ext)"
     }
 
+    /// Resolves a unique `.pbsession` destination URL in Cloud or Local setlists, falling back to Local when Cloud is unavailable.
+    public nonisolated static func resolveNewSetlistDestinationURL(
+        name: String,
+        saveToCloud: Bool,
+        cloudSetlistsDirectory: URL?,
+        localSetlistsDirectory: URL
+    ) -> (url: URL, isCloud: Bool) {
+        let isCloud = saveToCloud && cloudSetlistsDirectory != nil
+        let targetDir = (isCloud ? cloudSetlistsDirectory : nil) ?? localSetlistsDirectory
+        let fm = FileManager.default
+        let primary = sanitizedPackageFilename(name, ext: "pbsession")
+        let primaryURL = targetDir.appendingPathComponent(primary)
+        if !fm.fileExists(atPath: primaryURL.path) {
+            return (primaryURL, isCloud)
+        }
+        let stem = URL(fileURLWithPath: primary).deletingPathExtension().lastPathComponent
+        var counter = 2
+        while true {
+            let candidate = targetDir.appendingPathComponent("\(stem) (\(counter)).pbsession")
+            if !fm.fileExists(atPath: candidate.path) {
+                return (candidate, isCloud)
+            }
+            counter += 1
+        }
+    }
+
     // MARK: - Direct Song Library Save & Import Helpers
 
     /// Exports a song from `engine` directly into the Local Song Library (`~/Library/Application Support/PeanutButter/Songs`) and refreshes the library list.

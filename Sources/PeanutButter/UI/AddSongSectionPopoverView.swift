@@ -339,6 +339,22 @@ public struct AddSongSectionPopoverView: View {
                                         .foregroundColor(.white)
                                     
                                     Spacer()
+
+                                    if isSongSectionsMode,
+                                       let hotkey = LiveSectionTapPreset.hotkeyBadge(forStandardSectionName: item.name) {
+                                        Text(hotkey)
+                                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                            .foregroundColor(Color(white: 0.65))
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1.5)
+                                            .frame(minWidth: 20)
+                                            .background(Color.white.opacity(0.06))
+                                            .cornerRadius(4)
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 4)
+                                                    .stroke(Color.white.opacity(0.14), lineWidth: 1)
+                                            )
+                                    }
                                 }
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 7)
@@ -445,7 +461,7 @@ public struct AddSongSectionPopoverView: View {
             "Bridge", "Bridge 1", "Bridge 2", "Bridge 3", "Bridge 4", "Bridge 5",
             "Turnaround", "Instrumental", "Interlude", "Passage", "Solo",
             "Vamp", "Tag", "Breakdown", "Refrain", "Acapella", "Rap", "Exhortation",
-            "Outro", "Ending"
+            "Outro", "Ending", "Marker"
         ]
         
         for name in standardNames {

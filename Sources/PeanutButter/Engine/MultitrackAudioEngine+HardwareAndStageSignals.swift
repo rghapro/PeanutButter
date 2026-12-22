@@ -395,6 +395,60 @@ extension MultitrackAudioEngine {
             return max(0.0, min(maxTime, idx * eighthSec))
         }
     }
+
+    /// Snaps `rawTime` to a bar downbeat using the song's tempo and meter grid.
+    /// `.nearestBar` rounds to the closest downbeat; `.nextBar` snaps forward for Guide count-ins (keeping downbeats already within 80 ms).
+    public func snapTimeToBarDownbeat(_ rawTime: TimeInterval, mode: SectionTapSnapMode? = nil) -> TimeInterval {
+        let activeMode = mode ?? sectionTapSnapMode
+        let isEdit = isEditingArrangement
+        let masterMax = tracks.map { $0.duration }.max() ?? currentSongDuration
+        let baseMax = max(masterMax, currentSongDuration, currentSong.totalDuration)
+        let maxTime = isEdit ? max(baseMax, displaySections.map { $0.endTime }.max() ?? baseMax) : baseMax
+        let upperClamp = maxTime > 0.2 ? max(0.0, maxTime - 0.1) : max(0.0, maxTime)
+        let clamped = max(0.0, min(maxTime, rawTime))
+
+        let downbeats = timelineBeatGrid(forEditMode: isEdit, totalDuration: maxTime).downbeats
+        let snapped: TimeInterval
+        if !downbeats.isEmpty {
+            var low = 0
+            var high = downbeats.count
+            while low < high {
+                let mid = (low + high) / 2
+                if downbeats[mid].time < clamped {
+                    low = mid + 1
+                } else {
+                    high = mid
+                }
+            }
+            if low == 0 {
+                snapped = downbeats[0].time
+            } else if low >= downbeats.count {
+                snapped = downbeats[downbeats.count - 1].time
+            } else {
+                let prev = downbeats[low - 1].time
+                let next = downbeats[low].time
+                switch activeMode {
+                case .nearestBar:
+                    snapped = abs(clamped - prev) <= abs(clamped - next) ? prev : next
+                case .nextBar:
+                    snapped = (clamped - prev) <= 0.08 ? prev : next
+                }
+            }
+        } else {
+            let activeBPM = max(20.0, currentSong.bpm)
+            let secPerBeat = (60.0 / activeBPM) * (4.0 / Double(max(1, currentSong.timeSignatureDenominator)))
+            let secPerMeasure = secPerBeat * Double(max(1, currentSong.timeSignatureNumerator))
+            switch activeMode {
+            case .nearestBar:
+                snapped = round(clamped / secPerMeasure) * secPerMeasure
+            case .nextBar:
+                let pos = clamped / secPerMeasure
+                let frac = pos - floor(pos)
+                snapped = (frac < 0.04 ? floor(pos) : ceil(pos)) * secPerMeasure
+            }
+        }
+        return max(0.0, min(upperClamp, snapped))
+    }
     
     @discardableResult
     public func addSMPTECue(at time: TimeInterval, snapToGrid: Bool = true) -> SMPTECue {

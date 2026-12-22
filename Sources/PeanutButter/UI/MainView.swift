@@ -38,6 +38,10 @@ public struct MainView: View {
     @State private var previousSongIndexBeforeNewSong: Int? = nil
     @State private var pendingFolderImportForBuilder: SongFolderScanResult? = nil
     @State private var isSettingsSheetPresented: Bool = false
+    @State private var isKeyboardShortcutsSheetPresented: Bool = false
+    @State private var isSectionTapTipsPresented: Bool = false
+    @State private var isSectionTapBarCollapsed: Bool = false
+    @State private var lastFlashedSectionHotkey: String? = nil
     @State private var selectedSettingsTab: SettingsSheetView.SettingsTab = .playback
     @State private var isFileImporterPresented: Bool = false
     @State private var statusMessage: String?
@@ -72,6 +76,7 @@ public struct MainView: View {
         isOfflineBouncePresented ||
         isPlaybackImportWizardPresented ||
         isSettingsSheetPresented ||
+        isKeyboardShortcutsSheetPresented ||
         isFileImporterPresented ||
         activeTransitionSongIndex != nil ||
         isTopLeftMIDICuesMenuOpen ||
@@ -281,13 +286,19 @@ public struct MainView: View {
                     if engine.isEditDrawerOpen {
                         Group {
                             if !engine.isEditDrawerCollapsed {
-                                editBottomDrawerView
-                                    .padding(.trailing, 10)
-                                    .padding(.bottom, 8)
-                                    .transition(.asymmetric(
-                                        insertion: .move(edge: .trailing).combined(with: .opacity),
-                                        removal: .move(edge: .trailing).combined(with: .opacity)
-                                    ))
+                                VStack(alignment: .trailing, spacing: 6) {
+                                    if engine.isSongSectionsEditModeActive {
+                                        liveSongSectionsTapBarView
+                                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                                    }
+                                    editBottomDrawerView
+                                }
+                                .padding(.trailing, 10)
+                                .padding(.bottom, 8)
+                                .transition(.asymmetric(
+                                    insertion: .move(edge: .trailing).combined(with: .opacity),
+                                    removal: .move(edge: .trailing).combined(with: .opacity)
+                                ))
                             } else {
                                 Button(action: {
                                     withAnimation(.spring(response: 0.35, dampingFraction: 0.82)) {
@@ -608,6 +619,12 @@ public struct MainView: View {
             isSettingsMenuOpen = false
             selectedSettingsTab = .playback
             isSettingsSheetPresented = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("PeanutButter.OpenKeyboardShortcuts"))) { _ in
+            isKeyboardShortcutsSheetPresented = true
+        }
+        .sheet(isPresented: $isKeyboardShortcutsSheetPresented) {
+            KeyboardShortcutsSheetView()
         }
         .sheet(isPresented: $isOfflineBouncePresented) {
             OfflineBounceSheetView(engine: engine) {
@@ -2844,6 +2861,288 @@ public struct MainView: View {
         MultitrackAudioEngine.EditDrawerItem.allCases
     }
 
+    private var liveSongSectionsTapBarView: some View {
+        HStack(spacing: 6) {
+            Button(action: {
+                withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
+                    isSectionTapBarCollapsed.toggle()
+                    if isSectionTapBarCollapsed {
+                        isSectionTapTipsPresented = false
+                    }
+                }
+            }) {
+                Image(systemName: isSectionTapBarCollapsed ? "chevron.left" : "chevron.right")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(Color(white: 0.85))
+                    .frame(width: 22, height: 31)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(isSectionTapBarCollapsed ? "Show Section Hotkeys Bar" : "Hide Section Hotkeys Bar (hotkeys stay active)")
+
+            if isSectionTapBarCollapsed {
+                Button(action: {
+                    withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
+                        isSectionTapBarCollapsed = false
+                    }
+                }) {
+                    Text("Section Hotkeys")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(Color(white: 0.92))
+                        .padding(.horizontal, 11)
+                        .frame(height: 29)
+                        .background(Color(white: 0.16))
+                        .cornerRadius(5)
+                }
+                .buttonStyle(.plain)
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    liveSongSectionsTapChipsRow
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        liveSongSectionsTapChipsRow
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Rectangle()
+                    .fill(Color.white.opacity(0.12))
+                    .frame(width: 1, height: 18)
+                    .padding(.horizontal, 2)
+
+                let isNext = (engine.sectionTapSnapMode == .nextBar)
+                Button(action: {
+                    engine.sectionTapSnapMode = isNext ? .nearestBar : .nextBar
+                }) {
+                    HStack(spacing: 4) {
+                        Text("Snap:")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(Color(white: 0.62))
+                        Text(isNext ? "Next" : "Nearest")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(.white)
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 31)
+                    .background(Color(white: 0.16))
+                    .cornerRadius(5)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 5)
+                            .stroke(isNext ? Color.white.opacity(0.55) : Color.clear, lineWidth: 1.2)
+                    )
+                }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+                .help("Click to toggle between Nearest Bar and Next Bar snapping")
+
+                Button(action: {
+                    isSectionTapTipsPresented.toggle()
+                }) {
+                    Text("?")
+                        .font(.system(size: 12.5, weight: .bold))
+                        .foregroundColor(isSectionTapTipsPresented ? .white : Color(white: 0.85))
+                        .frame(width: 31, height: 31)
+                        .background(isSectionTapTipsPresented ? Color(white: 0.19) : Color(white: 0.16))
+                        .cornerRadius(5)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 5)
+                                .stroke(isSectionTapTipsPresented ? Color.white.opacity(0.85) : Color.clear, lineWidth: 1.2)
+                        )
+                }
+                .buttonStyle(.plain)
+                .help("Song Section hotkeys & snap tips")
+                .popover(isPresented: $isSectionTapTipsPresented, arrowEdge: .top) {
+                    VStack(spacing: 0) {
+                        VStack(alignment: .leading, spacing: 9) {
+                            HStack {
+                                Text("Live Section Tap-Along")
+                                    .font(.system(size: 12.5, weight: .bold))
+                                    .foregroundColor(.white)
+                                Spacer()
+                                Text("Song Sections")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundColor(Color(white: 0.56))
+                            }
+                            Text("Press Play (Space) and tap any letter key as you listen. Edit Mode stays open and splits sections silently without interrupting audio.")
+                                .font(.system(size: 11.5))
+                                .foregroundColor(Color(white: 0.68))
+                                .fixedSize(horizontal: false, vertical: true)
+
+                            Divider().background(Color(white: 0.22))
+
+                            VStack(spacing: 5) {
+                                HStack {
+                                    Text("Nearest Bar")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundColor(.white)
+                                    Spacer()
+                                    Text("Closest downbeat")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(Color(white: 0.62))
+                                }
+                                HStack {
+                                    Text("Next Bar")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundColor(.white)
+                                    Spacer()
+                                    Text("Forward for Guide count-ins")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(Color(white: 0.62))
+                                }
+                                HStack {
+                                    Text("Auto-numbering")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundColor(.white)
+                                    Spacer()
+                                    Text("Verse, Chorus, Bridge, Marker")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(Color(white: 0.62))
+                                }
+                                HStack {
+                                    Text("Undo last stamp")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(Color(white: 0.85))
+                                    Spacer()
+                                    Text("⌘Z")
+                                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                        .foregroundColor(Color(white: 0.94))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1.5)
+                                        .background(Color(white: 0.11))
+                                        .cornerRadius(4)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 4)
+                                                .stroke(Color(white: 0.24), lineWidth: 1)
+                                        )
+                                }
+                                HStack {
+                                    Text("Return to zero")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(Color(white: 0.85))
+                                    Spacer()
+                                    Text("R")
+                                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                        .foregroundColor(Color(white: 0.94))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1.5)
+                                        .background(Color(white: 0.11))
+                                        .cornerRadius(4)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 4)
+                                                .stroke(Color(white: 0.24), lineWidth: 1)
+                                        )
+                                }
+                            }
+                        }
+                        .padding(13)
+
+                        Divider().background(Color(white: 0.22))
+
+                        Button(action: {
+                            isSectionTapTipsPresented = false
+                            isKeyboardShortcutsSheetPresented = true
+                        }) {
+                            Text("Open All Keyboard Shortcuts (⌘/)")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(Color(red: 0.25, green: 0.65, blue: 1.0))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(Color(red: 0.11, green: 0.12, blue: 0.13))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .frame(width: 300)
+                    .background(Color(red: 0.11, green: 0.12, blue: 0.13))
+                }
+            }
+        }
+        .padding(.horizontal, isSectionTapBarCollapsed ? 8 : 12)
+        .padding(.vertical, isSectionTapBarCollapsed ? 6 : 7)
+        .background(Color(red: 0.04, green: 0.05, blue: 0.06).opacity(0.96))
+        .cornerRadius(8)
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.black.opacity(0.8), lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(0.65), radius: 8, x: 0, y: 2)
+    }
+
+    private var liveSongSectionsTapChipsRow: some View {
+        HStack(spacing: 6) {
+            ForEach(LiveSectionTapPreset.allPresets) { preset in
+                liveSectionTapChip(preset)
+            }
+        }
+    }
+
+    private func liveSectionTapChip(_ preset: LiveSectionTapPreset) -> some View {
+        let isFlashed = lastFlashedSectionHotkey == preset.hotkey
+        let strokeStyle = preset.isMarker ? StrokeStyle(lineWidth: 1.5, dash: [3, 2]) : StrokeStyle(lineWidth: 1.5)
+        let ringColor = preset.color
+        return Button(action: {
+            stampLiveSectionFromUI(preset)
+        }) {
+            HStack(spacing: 5) {
+                ZStack {
+                    Circle()
+                        .fill(isFlashed ? ringColor : Color.clear)
+                        .frame(width: 19, height: 19)
+                    Circle()
+                        .strokeBorder(ringColor, style: strokeStyle)
+                        .frame(width: 19, height: 19)
+                    Text(preset.abbreviation)
+                        .font(.system(size: 7.5, weight: .black))
+                        .foregroundColor(isFlashed ? .black : .white)
+                }
+                Text(preset.shortChipLabel)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                Text(preset.hotkey)
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .foregroundColor(Color(white: 0.82))
+                    .frame(minWidth: 18, minHeight: 18)
+                    .padding(.horizontal, 2)
+                    .background(Color(white: 0.11))
+                    .cornerRadius(3.5)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 3.5)
+                            .stroke(Color(white: 0.24), lineWidth: 1)
+                    )
+            }
+            .padding(.leading, 6)
+            .padding(.trailing, 5)
+            .frame(height: 31)
+            .background(isFlashed ? Color(white: 0.19) : Color(white: 0.16))
+            .cornerRadius(5)
+            .overlay(
+                RoundedRectangle(cornerRadius: 5)
+                    .stroke(isFlashed ? Color.white.opacity(0.85) : Color.clear, lineWidth: 1.2)
+            )
+            .scaleEffect(isFlashed ? 0.96 : 1.0)
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
+        .help("Stamp \(preset.baseName) (\(preset.hotkey))")
+    }
+
+    private func stampLiveSectionFromUI(_ preset: LiveSectionTapPreset) {
+        if let result = engine.stampLiveSection(preset: preset) {
+            let verb = result.wasRelabeled ? "Relabeled" : "Added"
+            showStatus("\(verb) \(result.section.name) (Bar \(result.section.startMeasure))")
+        }
+        let hotkey = preset.hotkey
+        withAnimation(.easeOut(duration: 0.08)) {
+            lastFlashedSectionHotkey = hotkey
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+            if lastFlashedSectionHotkey == hotkey {
+                withAnimation(.easeOut(duration: 0.14)) {
+                    lastFlashedSectionHotkey = nil
+                }
+            }
+        }
+    }
+
     private var editBottomDrawerView: some View {
         let items = visibleEditDrawerItems
         let pillHPad: CGFloat = items.count >= 9 ? 11 : 14
@@ -3580,6 +3879,9 @@ public struct MainView: View {
                 case "-":
                     engine.waveformZoomScale = max(0.4, engine.waveformZoomScale - 0.25)
                     return nil
+                case "/":
+                    isKeyboardShortcutsSheetPresented.toggle()
+                    return nil
                 default:
                     return event
                 }
@@ -3602,6 +3904,13 @@ public struct MainView: View {
                 return nil
             }
             if let chars = chars {
+                if !event.modifierFlags.contains(.option),
+                   !event.modifierFlags.contains(.control),
+                   engine.isSongSectionsEditModeActive,
+                   let preset = LiveSectionTapPreset.preset(forKey: chars) {
+                    stampLiveSectionFromUI(preset)
+                    return nil
+                }
                 switch chars {
                 case "n":
                     if !event.modifierFlags.contains(.option) && !event.modifierFlags.contains(.control),

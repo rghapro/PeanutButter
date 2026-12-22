@@ -117,6 +117,12 @@ struct PeanutButterApp: App {
                 }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
             }
+            CommandGroup(replacing: .help) {
+                Button("Keyboard Shortcuts...") {
+                    NotificationCenter.default.post(name: Notification.Name("PeanutButter.OpenKeyboardShortcuts"), object: nil)
+                }
+                .keyboardShortcut("/", modifiers: .command)
+            }
         }
     }
 }

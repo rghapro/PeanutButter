@@ -155,7 +155,10 @@ public struct SongSection: Identifiable, Hashable, Sendable, Codable {
             return digits.isEmpty ? "I" : "I\(digits)"
         }
         
-        if lower.starts(with: "turnaround") || lower.starts(with: "turn around") || lower == "ta" || lower.starts(with: "ta") {
+        if lower.starts(with: "tag") || lower == "tg" || lower.starts(with: "tg") {
+            return digits.isEmpty ? "Tg" : "Tg\(digits)"
+        }
+        if lower.starts(with: "turnaround") || lower.starts(with: "turn around") || lower == "ta" || (lower.starts(with: "ta") && !lower.starts(with: "tag")) {
             return digits.isEmpty ? "Ta" : "Ta\(digits)"
         }
         if lower.starts(with: "interlude") || lower == "int" || (lower.starts(with: "int") && !lower.starts(with: "intro")) || lower == "it" || lower.starts(with: "it") {
@@ -166,9 +169,6 @@ public struct SongSection: Identifiable, Hashable, Sendable, Codable {
         }
         if lower.starts(with: "vamp") || lower == "vmp" || lower.starts(with: "vmp") || lower == "vp" || lower.starts(with: "vp") {
             return digits.isEmpty ? "Vp" : "Vp\(digits)"
-        }
-        if lower.starts(with: "tag") || lower == "tg" || lower.starts(with: "tg") {
-            return digits.isEmpty ? "Tg" : "Tg\(digits)"
         }
         if lower.starts(with: "outro") || lower == "out" || lower.starts(with: "out") || lower == "o" {
             return digits.isEmpty ? "O" : "O\(digits)"
@@ -200,6 +200,9 @@ public struct SongSection: Identifiable, Hashable, Sendable, Codable {
         }
         if lower.starts(with: "passage") || lower == "pa" || lower.starts(with: "pa") {
             return digits.isEmpty ? "Pa" : "Pa\(digits)"
+        }
+        if lower.starts(with: "marker") || lower == "m" || (lower.starts(with: "m") && !digits.isEmpty && trimmed.count <= 3) {
+            return digits.isEmpty ? "M" : "M\(digits)"
         }
         
         // Exact 2-letter tokens like V1, C1, Ta, It, Is, Tg, Vp
@@ -568,5 +571,68 @@ public final class SongArrangement: ObservableObject, @unchecked Sendable {
             SongSection(name: "Bridge", abbreviation: "B", startTime: secPerMeasure * 58, duration: secPerMeasure * 8, startMeasure: 59, measureCount: 8),
             SongSection(name: "Outro", abbreviation: "O", startTime: secPerMeasure * 66, duration: secPerMeasure * 4, startMeasure: 67, measureCount: 4)
         ]
+    }
+}
+
+// MARK: - Live Song Sections Tap-Along Models
+
+public enum SectionTapSnapMode: String, CaseIterable, Identifiable, Sendable {
+    case nearestBar
+    case nextBar
+
+    public var id: String { rawValue }
+    public var shortLabel: String {
+        switch self {
+        case .nearestBar: return "Nearest Bar"
+        case .nextBar: return "Next Bar"
+        }
+    }
+}
+
+public struct LiveSectionTapPreset: Identifiable, Hashable, Sendable {
+    public var id: String { hotkey }
+    public let hotkey: String          // Uppercase keycap label: "I", "V", "P", "C", "B", "T", "G", "N", "O", "E", "M"
+    public let baseName: String        // Canonical section base name: "Intro", "Verse", "Pre-Chorus", ...
+    public let shortChipLabel: String  // Compact chip label: "Intro", "Verse", "Pre", ...
+    public let autoNumber: Bool        // true for Verse, Chorus, Bridge, Marker
+
+    public var isMarker: Bool { baseName == "Marker" }
+
+    public var abbreviation: String {
+        SongSection.abbreviation(for: baseName)
+    }
+
+    public var color: Color {
+        SongSection(
+            name: baseName,
+            abbreviation: SongSection.abbreviation(for: baseName),
+            startTime: 0,
+            duration: 1
+        ).color
+    }
+
+    public static let allPresets: [LiveSectionTapPreset] = [
+        LiveSectionTapPreset(hotkey: "I", baseName: "Intro",        shortChipLabel: "Intro",  autoNumber: false),
+        LiveSectionTapPreset(hotkey: "V", baseName: "Verse",        shortChipLabel: "Verse",  autoNumber: true),
+        LiveSectionTapPreset(hotkey: "P", baseName: "Pre-Chorus",   shortChipLabel: "Pre",    autoNumber: false),
+        LiveSectionTapPreset(hotkey: "C", baseName: "Chorus",       shortChipLabel: "Chorus", autoNumber: true),
+        LiveSectionTapPreset(hotkey: "B", baseName: "Bridge",       shortChipLabel: "Bridge", autoNumber: true),
+        LiveSectionTapPreset(hotkey: "T", baseName: "Turnaround",   shortChipLabel: "Turn",   autoNumber: false),
+        LiveSectionTapPreset(hotkey: "G", baseName: "Tag",          shortChipLabel: "Tag",    autoNumber: false),
+        LiveSectionTapPreset(hotkey: "N", baseName: "Instrumental", shortChipLabel: "Inst",   autoNumber: false),
+        LiveSectionTapPreset(hotkey: "O", baseName: "Outro",        shortChipLabel: "Outro",  autoNumber: false),
+        LiveSectionTapPreset(hotkey: "E", baseName: "Ending",       shortChipLabel: "Ending", autoNumber: false),
+        LiveSectionTapPreset(hotkey: "M", baseName: "Marker",       shortChipLabel: "Marker", autoNumber: true)
+    ]
+
+    public static func preset(forKey key: String) -> LiveSectionTapPreset? {
+        let upper = key.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        return allPresets.first { $0.hotkey == upper }
+    }
+
+    /// Returns the hotkey badge for exact canonical base names in AddSongSectionPopoverView (e.g. "Verse" -> "V", "Verse 1" -> nil).
+    public static func hotkeyBadge(forStandardSectionName name: String) -> String? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return allPresets.first { $0.baseName.caseInsensitiveCompare(trimmed) == .orderedSame }?.hotkey
     }
 }

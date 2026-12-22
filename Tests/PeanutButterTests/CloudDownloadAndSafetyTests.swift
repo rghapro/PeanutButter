@@ -1375,4 +1375,67 @@ struct CloudDownloadAndSafetyTests {
         #expect(fm.fileExists(atPath: sharedLocalCachedStem.path))
         #expect(contentCache.hasCachedStem(forCacheKey: sharedLocalDesc.cacheKey))
     }
+
+    @Test
+    @MainActor
+    func testNewSetlistDestinationResolutionAndInitialSave() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("PBNewSetlistDestTest_\(UUID().uuidString)", isDirectory: true)
+        let localDir = root.appendingPathComponent("Local/Setlists", isDirectory: true)
+        let cloudRoot = root.appendingPathComponent("Cloud", isDirectory: true)
+        let cloudDir = cloudRoot.appendingPathComponent("Setlists", isDirectory: true)
+        try fm.createDirectory(at: localDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: cloudDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        // 1. Cloud selected with connected cloud directory
+        let cloudDest = LibraryBrowserManager.resolveNewSetlistDestinationURL(
+            name: "Sunday Service",
+            saveToCloud: true,
+            cloudSetlistsDirectory: cloudDir,
+            localSetlistsDirectory: localDir
+        )
+        #expect(cloudDest.isCloud == true)
+        #expect(cloudDest.url.deletingLastPathComponent().standardizedFileURL == cloudDir.standardizedFileURL)
+        #expect(cloudDest.url.lastPathComponent == "Sunday Service.pbsession")
+
+        let engine = MultitrackAudioEngine()
+        engine.newSession(name: "Sunday Service", date: Date(), serviceType: "Sunday", serviceTime: "9:00 AM")
+        try await engine.saveSessionAsync(to: cloudDest.url, recordAsLastSession: false, changeDescription: "Created setlist")
+        #expect(fm.fileExists(atPath: cloudDest.url.path))
+        #expect(MultitrackAudioEngine.sessionStorageLocation(for: cloudDest.url, cloudRootURL: cloudRoot) == .cloud)
+
+        // 2. Duplicate name increments cleanly without overwriting
+        let dupDest = LibraryBrowserManager.resolveNewSetlistDestinationURL(
+            name: "Sunday Service",
+            saveToCloud: true,
+            cloudSetlistsDirectory: cloudDir,
+            localSetlistsDirectory: localDir
+        )
+        #expect(dupDest.isCloud == true)
+        #expect(dupDest.url.lastPathComponent == "Sunday Service (2).pbsession")
+
+        // 3. Local selected targets local directory
+        let localDest = LibraryBrowserManager.resolveNewSetlistDestinationURL(
+            name: "Rehearsal",
+            saveToCloud: false,
+            cloudSetlistsDirectory: cloudDir,
+            localSetlistsDirectory: localDir
+        )
+        #expect(localDest.isCloud == false)
+        #expect(localDest.url.deletingLastPathComponent().standardizedFileURL == localDir.standardizedFileURL)
+        try await engine.saveSessionAsync(to: localDest.url, recordAsLastSession: false)
+        #expect(fm.fileExists(atPath: localDest.url.path))
+        #expect(MultitrackAudioEngine.sessionStorageLocation(for: localDest.url, cloudRootURL: cloudRoot) == .local)
+
+        // 4. Cloud requested when cloud is disconnected safely falls back to Local
+        let fallbackDest = LibraryBrowserManager.resolveNewSetlistDestinationURL(
+            name: "Offline Set",
+            saveToCloud: true,
+            cloudSetlistsDirectory: nil,
+            localSetlistsDirectory: localDir
+        )
+        #expect(fallbackDest.isCloud == false)
+        #expect(fallbackDest.url.deletingLastPathComponent().standardizedFileURL == localDir.standardizedFileURL)
+    }
 }

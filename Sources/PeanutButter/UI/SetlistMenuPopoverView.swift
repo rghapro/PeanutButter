@@ -49,11 +49,13 @@ public struct SetlistMenuPopoverView: View {
     @State private var setlistSortAscending: Bool = true
     
     // New Setlist form state (Photo 1)
+    private static let newSetlistDefaultCloudKey = "PB_NewSetlist_DefaultToCloud"
     @State private var newSetlistName: String = ""
     @State private var saveAsNewName: String = ""
     @State private var saveAsNewNotes: String = ""
     @State private var newSetlistDate: Date = Date()
     @State private var newSetlistServiceType: String = ""
+    @State private var newSetlistSaveToCloud: Bool = true
     @State private var newSetlistTime: Date = {
         var comp = Calendar.current.dateComponents([.year, .month, .day], from: Date())
         comp.hour = 9
@@ -314,6 +316,15 @@ public struct SetlistMenuPopoverView: View {
                             newSetlistName = ""
                             newSetlistDate = Date()
                             newSetlistServiceType = ""
+                            if library.isCloudConnected {
+                                if UserDefaults.standard.object(forKey: Self.newSetlistDefaultCloudKey) != nil {
+                                    newSetlistSaveToCloud = UserDefaults.standard.bool(forKey: Self.newSetlistDefaultCloudKey)
+                                } else {
+                                    newSetlistSaveToCloud = true
+                                }
+                            } else {
+                                newSetlistSaveToCloud = false
+                            }
                             navigate(to: .newSetlist, forward: true)
                         }
                         
@@ -802,6 +813,77 @@ public struct SetlistMenuPopoverView: View {
                     }
                     .background(Color(red: 0.16, green: 0.17, blue: 0.18))
                     .padding(.top, 16)
+
+                    // Location Card (Cloud / Local)
+                    VStack(spacing: 0) {
+                        HStack {
+                            Text("Location")
+                                .font(.system(size: 13.5))
+                                .foregroundColor(.white)
+
+                            Spacer()
+
+                            HStack(spacing: 2) {
+                                let isCloudSelected = newSetlistSaveToCloud && library.isCloudConnected
+                                Button(action: {
+                                    newSetlistSaveToCloud = true
+                                }) {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "icloud.fill")
+                                            .font(.system(size: 11))
+                                        Text("Cloud")
+                                            .font(.system(size: 12, weight: .semibold))
+                                    }
+                                    .foregroundColor(isCloudSelected ? .white : Color(white: 0.65))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(isCloudSelected ? Color(red: 0.16, green: 0.42, blue: 0.68) : Color.clear)
+                                    .cornerRadius(5)
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(!library.isCloudConnected)
+                                .opacity(library.isCloudConnected ? 1.0 : 0.38)
+
+                                let isLocalSelected = !newSetlistSaveToCloud || !library.isCloudConnected
+                                Button(action: {
+                                    newSetlistSaveToCloud = false
+                                }) {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "internaldrive")
+                                            .font(.system(size: 11))
+                                        Text("Local")
+                                            .font(.system(size: 12, weight: .semibold))
+                                    }
+                                    .foregroundColor(isLocalSelected ? .white : Color(white: 0.65))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(isLocalSelected ? Color(white: 0.28) : Color.clear)
+                                    .cornerRadius(5)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(2)
+                            .background(Color(white: 0.10))
+                            .cornerRadius(6)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 9)
+                    }
+                    .background(Color(red: 0.16, green: 0.17, blue: 0.18))
+                    .padding(.top, 16)
+
+                    Text(
+                        !library.isCloudConnected
+                            ? "Connect Cloud Library in Settings to create Cloud setlists."
+                            : (newSetlistSaveToCloud
+                                ? "Saves to Cloud Setlists and syncs across your connected devices."
+                                : "Saves locally on this Mac only.")
+                    )
+                    .font(.system(size: 11))
+                    .foregroundColor(Color(white: 0.52))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 6)
                 }
             }
         }
@@ -822,6 +904,11 @@ public struct SetlistMenuPopoverView: View {
         let tf = DateFormatter()
         tf.dateFormat = "h:mm a"
         let timeString = tf.string(from: newSetlistTime)
+
+        let saveToCloud = newSetlistSaveToCloud && library.isCloudConnected && library.cloudSetlistsDirectory != nil
+        if library.isCloudConnected {
+            UserDefaults.standard.set(saveToCloud, forKey: Self.newSetlistDefaultCloudKey)
+        }
         
         engine.newSession(
             name: name,
@@ -829,7 +916,36 @@ public struct SetlistMenuPopoverView: View {
             serviceType: newSetlistServiceType.isEmpty ? nil : newSetlistServiceType,
             serviceTime: timeString
         )
+
+        let destination = LibraryBrowserManager.resolveNewSetlistDestinationURL(
+            name: name,
+            saveToCloud: saveToCloud,
+            cloudSetlistsDirectory: library.cloudSetlistsDirectory,
+            localSetlistsDirectory: library.setlistsDirectory
+        )
+        let targetDir = destination.url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+
+        let revisionId = UUID()
+        engine.currentSessionURL = destination.url
+        engine.clearSaveAndCloudUpdateIndicators(revisionId: revisionId, targetURLs: [destination.url])
         onDismiss()
+
+        Task { @MainActor in
+            do {
+                try await engine.saveSessionAsync(
+                    to: destination.url,
+                    changeDescription: destination.isCloud ? "Created setlist" : nil,
+                    revisionId: revisionId
+                )
+                library.refreshSetlists()
+            } catch {
+                if engine.currentSessionURL == destination.url {
+                    engine.currentSessionURL = nil
+                }
+                print("Create setlist save error: \(error.localizedDescription)")
+            }
+        }
     }
 
     // MARK: - 2b. Edit Setlist Info View

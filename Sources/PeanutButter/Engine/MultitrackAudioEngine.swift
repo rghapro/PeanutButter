@@ -509,9 +509,24 @@ public final class MultitrackAudioEngine: ObservableObject {
     public var isMIDICuesEditModeActive: Bool {
         isEditMIDICuesMode && isEditDrawerOpen && selectedEditDrawerItem == .midiCues
     }
-    public var isCueTapAlongEditModeActive: Bool {
-        isMIDICuesEditModeActive
+    public var isSongSectionsEditModeActive: Bool {
+        isEditDrawerOpen && selectedEditDrawerItem == .songSections && !isEditingTempoCurve
     }
+    public var isCueTapAlongEditModeActive: Bool {
+        isMIDICuesEditModeActive || isSongSectionsEditModeActive
+    }
+    @Published public var sectionTapSnapMode: SectionTapSnapMode = {
+        if let raw = UserDefaults.standard.string(forKey: "PB_SongSections_tapSnapMode"),
+           let saved = SectionTapSnapMode(rawValue: raw) {
+            return saved
+        }
+        return .nearestBar
+    }() {
+        didSet {
+            UserDefaults.standard.set(sectionTapSnapMode.rawValue, forKey: "PB_SongSections_tapSnapMode")
+        }
+    }
+    var hasDeferredGuideClickRegeneration: Bool = false
     var recentlyLiveFiredMIDICueIds: Set<UUID> = []
     @Published public var midiTapAlongBus: MIDIBus = {
         if let raw = UserDefaults.standard.string(forKey: "PB_MIDI_tapAlongBus"),
@@ -603,6 +618,7 @@ public final class MultitrackAudioEngine: ObservableObject {
                 restoreBaseMixSnapshot()
             }
             trimmingSection = nil
+            flushDeferredGuideClickRegenerationIfNeeded()
             updateArrangementWaveform()
         }
     }
