@@ -5317,7 +5317,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
 
             let xmlURL = chartsDir.appendingPathComponent("\(vm.id.uuidString).musicxml")
             var xmlData: Data? = nil
-            if (vm.hasMusicXml || chart.sourceFormat == .musicXml) {
+            if vm.hasMusicXml || chart.sourceFormat == .musicXml {
                 xmlData = readSidecarData(xmlURL)
             }
 
