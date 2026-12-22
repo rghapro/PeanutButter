@@ -518,4 +518,147 @@ struct ChartWorkflowAssistantTests {
         #expect(syncedVariants.first(where: { $0.name == "Lead Sheet (PDF)" })?.pdfData == pdfBytes)
         #expect(engineB.currentSong.chart?.sections.first?.lines.first?.plainLyrics == "Fixed chord chart")
     }
+
+    @MainActor
+    @Test func syncLibraryChartsAcrossSetlistsWorksForSetlistOnlySongsViaJellyCloudCharts() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("SetlistOnlyJellyChartSync-\(UUID().uuidString)", isDirectory: true)
+        let cloudSongsDir = tempRoot.appendingPathComponent("Songs", isDirectory: true)
+        let localSongsDir = tempRoot.appendingPathComponent("LocalSongs", isDirectory: true)
+        try fm.createDirectory(at: cloudSongsDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: localSongsDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        // Song exists ONLY in Setlist A & Setlist B (no .pbsong in Songs/)
+        let sharedSongId = UUID()
+        let secVerse = SongSection(name: "Verse 1", startTime: 0.0, audioStartTime: 0.0, duration: 16.0)
+        var chordProChart = ChordProParser.parse("{title: Christmas Eve Opener}\n{key: D}\n{c: Verse 1}\n[D]Joy to the world\n", defaultTitle: "Christmas Eve Opener", defaultKey: "D")
+        chordProChart.refreshRevisionHash()
+        let pdfBytes = Data("%PDF-1.4\n%%EOF\n".utf8)
+        let vChordPro = SongChartVariant(name: "ChordPro", instrumentRole: .chordChart, chart: chordProChart, isDefault: true)
+        let vPdf = SongChartVariant(
+            name: "Lead Sheet (PDF)",
+            instrumentRole: .vocals,
+            chart: SongChart(title: "Christmas Eve Opener", baseKey: "D", sourceFormat: .pdf, sections: []),
+            pdfData: pdfBytes,
+            isDefault: false
+        )
+
+        var setASong = Song(
+            id: sharedSongId,
+            title: "Christmas Eve Opener",
+            artist: "",
+            bpm: 120.0,
+            musicalKey: "D",
+            sections: [secVerse],
+            chartVariants: [vChordPro, vPdf],
+            chartsUpdatedAt: Date(timeIntervalSince1970: 1_700_001_000)
+        )
+        setASong.normalizeChartVariants()
+
+        let updatedLocs = LibraryBrowserManager.shared.persistSongChartsToExistingLibraries(
+            song: setASong,
+            cloudSongsDirOverride: cloudSongsDir,
+            localSongsDirOverride: localSongsDir,
+            cloudRootOverride: tempRoot
+        )
+        #expect(updatedLocs == ["Cloud"])
+
+        // Set B has the same setlist-only song with no chart yet
+        let setBSong = Song(
+            id: sharedSongId,
+            title: "Christmas Eve Opener",
+            artist: "",
+            bpm: 120.0,
+            musicalKey: "D",
+            sections: [secVerse]
+        )
+
+        let engineB = MultitrackAudioEngine()
+        engineB.currentSetlist = Setlist(name: "Christmas Eve 2026 - Hutto", songs: [setBSong])
+        engineB.currentSongIndex = 0
+        engineB.currentSong = setBSong
+
+        engineB.syncLibraryArrangementsForCurrentSetlist(
+            cloudSongsDirOverride: cloudSongsDir,
+            localSongsDirOverride: localSongsDir,
+            cloudRootOverride: tempRoot
+        )
+
+        let syncedVariants = engineB.currentSetlist.songs[0].resolvedChartVariants
+        #expect(syncedVariants.count == 2)
+        #expect(syncedVariants.first(where: { $0.isDefault })?.chart.sections.first?.lines.first?.plainLyrics == "Joy to the world")
+        #expect(syncedVariants.first(where: { $0.name == "Lead Sheet (PDF)" })?.pdfData == pdfBytes)
+        #expect(engineB.currentSong.chart?.sections.first?.lines.first?.plainLyrics == "Joy to the world")
+    }
+
+    @MainActor
+    @Test func syncLibraryChartsPullsLegacySingleFileJellyCloudChartWithoutVariantsManifest() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("LegacyJellyChartSync-\(UUID().uuidString)", isDirectory: true)
+        let cloudSongsDir = tempRoot.appendingPathComponent("Songs", isDirectory: true)
+        let localSongsDir = tempRoot.appendingPathComponent("LocalSongs", isDirectory: true)
+        let chartsDir = tempRoot.appendingPathComponent("Jelly/Charts", isDirectory: true)
+        try fm.createDirectory(at: cloudSongsDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: localSongsDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: chartsDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let sharedSongId = UUID()
+        let secVerse = SongSection(name: "Verse 1", startTime: 0.0, audioStartTime: 0.0, duration: 16.0)
+        var pdfChart = SongChart(title: "Silent Night, Holy Night", baseKey: "A", sourceFormat: .pdf, sections: [])
+        pdfChart.refreshRevisionHash()
+        let pdfBytes = Data("%PDF-1.4\n%SilentNight\n%%EOF\n".utf8)
+
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        enc.dateEncodingStrategy = .iso8601
+        try enc.encode(pdfChart).write(to: chartsDir.appendingPathComponent("\(sharedSongId.uuidString).jellychart"))
+        try pdfBytes.write(to: chartsDir.appendingPathComponent("\(sharedSongId.uuidString).pdf"))
+
+        let index = JellyCloudIndex(
+            charts: [
+                JellyCloudChartIndexEntry(
+                    songId: sharedSongId,
+                    sourceSongId: nil,
+                    title: "Silent Night, Holy Night",
+                    artist: "",
+                    baseKey: "A",
+                    bpm: 75.0,
+                    timeSignatureNumerator: 6,
+                    timeSignatureDenominator: 8,
+                    hasPdf: true,
+                    revisionHash: pdfChart.revisionHash,
+                    updatedAt: Date(timeIntervalSince1970: 1_700_002_000)
+                )
+            ]
+        )
+        try enc.encode(index).write(to: tempRoot.appendingPathComponent("Jelly/index.json"))
+
+        let setBSong = Song(
+            id: sharedSongId,
+            title: "Silent Night, Holy Night",
+            artist: "",
+            bpm: 75.0,
+            musicalKey: "A",
+            sections: [secVerse]
+        )
+
+        let engineB = MultitrackAudioEngine()
+        engineB.currentSetlist = Setlist(name: "Christmas Eve 2026 - Hutto", songs: [setBSong])
+        engineB.currentSongIndex = 0
+        engineB.currentSong = setBSong
+
+        engineB.syncLibraryArrangementsForCurrentSetlist(
+            cloudSongsDirOverride: cloudSongsDir,
+            localSongsDirOverride: localSongsDir,
+            cloudRootOverride: tempRoot
+        )
+
+        let syncedVariants = engineB.currentSetlist.songs[0].resolvedChartVariants
+        #expect(syncedVariants.count == 1)
+        #expect(syncedVariants[0].chart.sourceFormat == .pdf)
+        #expect(syncedVariants[0].pdfData == pdfBytes)
+        #expect(engineB.currentSong.chartPdfData == pdfBytes)
+    }
 }

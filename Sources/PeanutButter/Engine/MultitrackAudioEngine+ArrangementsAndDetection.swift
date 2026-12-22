@@ -2075,13 +2075,15 @@ extension MultitrackAudioEngine {
     @MainActor
     public func syncLibraryArrangementsForCurrentSetlist(
         cloudSongsDirOverride: URL? = nil,
-        localSongsDirOverride: URL? = nil
+        localSongsDirOverride: URL? = nil,
+        cloudRootOverride: URL? = nil
     ) {
         for idx in currentSetlist.songs.indices {
             syncLibraryArrangements(
                 forSongIndex: idx,
                 cloudSongsDirOverride: cloudSongsDirOverride,
-                localSongsDirOverride: localSongsDirOverride
+                localSongsDirOverride: localSongsDirOverride,
+                cloudRootOverride: cloudRootOverride
             )
         }
     }
@@ -2090,201 +2092,247 @@ extension MultitrackAudioEngine {
     public func syncLibraryArrangements(
         forSongIndex targetIndex: Int? = nil,
         cloudSongsDirOverride: URL? = nil,
-        localSongsDirOverride: URL? = nil
+        localSongsDirOverride: URL? = nil,
+        cloudRootOverride: URL? = nil
     ) {
         let idx = targetIndex ?? currentSongIndex
         guard idx >= 0 && idx < currentSetlist.songs.count else { return }
         var song = currentSetlist.songs[idx]
 
-        guard let pkgURL = resolveLibrarySongPackageURL(
+        var changed = false
+        var chartsChanged = false
+        var foundSongPackage = false
+
+        if let pkgURL = resolveLibrarySongPackageURL(
             for: song,
             cloudSongsDirOverride: cloudSongsDirOverride,
             localSongsDirOverride: localSongsDirOverride
-        ) else {
-            return
-        }
-
-        let jsonURL = pkgURL.appendingPathComponent("song.json")
-        let data: Data? = {
-            let isCloud = LibraryBrowserManager.isCloudStorageURL(jsonURL)
-            if (!isCloud || LibraryBrowserManager.checkIsDownloaded(at: jsonURL)),
-               FileManager.default.isReadableFile(atPath: jsonURL.path),
-               let localData = try? Data(contentsOf: jsonURL) {
-                return localData
-            }
-            return LibraryBrowserManager.coordinateReadSmallCloudFile(at: jsonURL, timeout: 5.0)
-        }()
-        guard let data,
-              let meta = try? JSONDecoder().decode(SongPackageMetadata.self, from: data) else {
-            return
-        }
-        let hasLibCharts = meta.chart != nil || !(meta.chartVariants ?? []).isEmpty
-        guard !meta.savedArrangements.isEmpty || hasLibCharts else {
-            return
-        }
-
-        let targetTracks: [(id: UUID, name: String, role: TrackRole)]
-        if idx == currentSongIndex && !tracks.isEmpty {
-            targetTracks = tracks.map { (id: $0.id, name: $0.name, role: $0.role) }
-        } else if let cached = songBuffersCache[song.id], !cached.isEmpty {
-            targetTracks = cached.map { (id: $0.track.id, name: $0.track.name, role: $0.track.role) }
-        } else {
-            targetTracks = []
-        }
-        let sourceTrackNamesById = Dictionary(
-            meta.tracks.map { ($0.id, $0.name) },
-            uniquingKeysWith: { first, _ in first }
-        )
-
-        var changed = false
-        var chartsChanged = false
-        for rawLibArr in meta.savedArrangements where !rawLibArr.sections.isEmpty {
-            let normName = rawLibArr.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let libArr = PlaybackImporter.remapArrangementTrackIDs(
-                rawLibArr,
-                sourceTrackNamesById: sourceTrackNamesById,
-                targetTracks: targetTracks
-            )
-
-            if let existingIdx = song.savedArrangements.firstIndex(where: {
-                $0.id == libArr.id || (!normName.isEmpty && $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normName)
-            }) {
-                let trimmedLibName = libArr.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                if song.savedArrangements[existingIdx].id == libArr.id,
-                   !trimmedLibName.isEmpty,
-                   song.savedArrangements[existingIdx].name != trimmedLibName {
-                    song.savedArrangements[existingIdx].name = trimmedLibName
-                    changed = true
+        ) {
+            let jsonURL = pkgURL.appendingPathComponent("song.json")
+            let data: Data? = {
+                let isCloud = LibraryBrowserManager.isCloudStorageURL(jsonURL)
+                if (!isCloud || LibraryBrowserManager.checkIsDownloaded(at: jsonURL)),
+                   FileManager.default.isReadableFile(atPath: jsonURL.path),
+                   let localData = try? Data(contentsOf: jsonURL) {
+                    return localData
                 }
-                if (song.savedArrangements[existingIdx].trackMixStates ?? []).isEmpty,
-                   let mix = libArr.trackMixStates, !mix.isEmpty {
-                    song.savedArrangements[existingIdx].trackMixStates = mix
-                    changed = true
-                }
-                if song.savedArrangements[existingIdx].automationPoints.isEmpty,
-                   !libArr.automationPoints.isEmpty {
-                    song.savedArrangements[existingIdx].automationPoints = libArr.automationPoints
-                    changed = true
-                }
-                if song.savedArrangements[existingIdx].clickGuideState == nil,
-                   let cg = libArr.clickGuideState {
-                    song.savedArrangements[existingIdx].clickGuideState = cg
-                    changed = true
-                }
-                if song.savedArrangements[existingIdx].padTransitionState == nil,
-                   let pt = libArr.padTransitionState {
-                    song.savedArrangements[existingIdx].padTransitionState = pt
-                    changed = true
-                }
-                if !libArr.midiCues.isEmpty {
-                    let targetSections = song.savedArrangements[existingIdx].sections
-                    var addedMidi = false
-                    for cue in libArr.midiCues {
-                        let alreadyPresent = song.savedArrangements[existingIdx].midiCues.contains { ex in
-                            abs(ex.time - cue.time) < 0.05 &&
-                            ex.bus == cue.bus &&
-                            ex.primaryValue == cue.primaryValue &&
-                            ex.secondaryValue == cue.secondaryValue
-                        }
-                        guard !alreadyPresent else { continue }
-                        let secId = targetSections.first(where: {
-                            cue.time >= $0.startTime - 0.015 && cue.time < $0.endTime - 0.015
-                        })?.id ?? targetSections.last(where: { cue.time >= $0.startTime - 0.015 })?.id
-                        song.savedArrangements[existingIdx].midiCues.append(MIDICue(
-                            id: UUID(),
-                            time: cue.time,
-                            sectionId: secId,
-                            bus: cue.bus,
-                            messageType: cue.messageType,
-                            primaryValue: cue.primaryValue,
-                            secondaryValue: cue.secondaryValue,
-                            disableLoop: cue.disableLoop,
-                            cueDescription: cue.cueDescription
-                        ))
-                        addedMidi = true
+                return LibraryBrowserManager.coordinateReadSmallCloudFile(at: jsonURL, timeout: 5.0)
+            }()
+            if let data,
+               let meta = try? JSONDecoder().decode(SongPackageMetadata.self, from: data) {
+                foundSongPackage = true
+                let hasLibCharts = meta.chart != nil || !(meta.chartVariants ?? []).isEmpty
+                if !meta.savedArrangements.isEmpty || hasLibCharts {
+                    let targetTracks: [(id: UUID, name: String, role: TrackRole)]
+                    if idx == currentSongIndex && !tracks.isEmpty {
+                        targetTracks = tracks.map { (id: $0.id, name: $0.name, role: $0.role) }
+                    } else if let cached = songBuffersCache[song.id], !cached.isEmpty {
+                        targetTracks = cached.map { (id: $0.track.id, name: $0.track.name, role: $0.track.role) }
+                    } else {
+                        targetTracks = []
                     }
-                    if addedMidi {
-                        song.savedArrangements[existingIdx].midiCues.sort { $0.time < $1.time }
-                        if libArr.usesCustomMIDICues {
-                            song.savedArrangements[existingIdx].hasCustomMIDICues = true
-                        }
-                        changed = true
-                    }
-                }
-                if !(libArr.trackMixStates ?? []).isEmpty &&
-                   libArr.sections.count == song.savedArrangements[existingIdx].sections.count {
-                    for sIdx in song.savedArrangements[existingIdx].sections.indices {
-                        let srcSec = libArr.sections[sIdx]
-                        let exSec = song.savedArrangements[existingIdx].sections[sIdx]
-                        if abs(srcSec.baseAudioStartTime - exSec.baseAudioStartTime) < 0.1 &&
-                           srcSec.name.caseInsensitiveCompare(exSec.name) != .orderedSame {
-                            song.savedArrangements[existingIdx].sections[sIdx].name = srcSec.name
-                            song.savedArrangements[existingIdx].sections[sIdx].abbreviation = srcSec.abbreviation
+                    let sourceTrackNamesById = Dictionary(
+                        meta.tracks.map { ($0.id, $0.name) },
+                        uniquingKeysWith: { first, _ in first }
+                    )
+
+                    for rawLibArr in meta.savedArrangements where !rawLibArr.sections.isEmpty {
+                        let normName = rawLibArr.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        let libArr = PlaybackImporter.remapArrangementTrackIDs(
+                            rawLibArr,
+                            sourceTrackNamesById: sourceTrackNamesById,
+                            targetTracks: targetTracks
+                        )
+
+                        if let existingIdx = song.savedArrangements.firstIndex(where: {
+                            $0.id == libArr.id || (!normName.isEmpty && $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normName)
+                        }) {
+                            let trimmedLibName = libArr.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if song.savedArrangements[existingIdx].id == libArr.id,
+                               !trimmedLibName.isEmpty,
+                               song.savedArrangements[existingIdx].name != trimmedLibName {
+                                song.savedArrangements[existingIdx].name = trimmedLibName
+                                changed = true
+                            }
+                            if (song.savedArrangements[existingIdx].trackMixStates ?? []).isEmpty,
+                               let mix = libArr.trackMixStates, !mix.isEmpty {
+                                song.savedArrangements[existingIdx].trackMixStates = mix
+                                changed = true
+                            }
+                            if song.savedArrangements[existingIdx].automationPoints.isEmpty,
+                               !libArr.automationPoints.isEmpty {
+                                song.savedArrangements[existingIdx].automationPoints = libArr.automationPoints
+                                changed = true
+                            }
+                            if song.savedArrangements[existingIdx].clickGuideState == nil,
+                               let cg = libArr.clickGuideState {
+                                song.savedArrangements[existingIdx].clickGuideState = cg
+                                changed = true
+                            }
+                            if song.savedArrangements[existingIdx].padTransitionState == nil,
+                               let pt = libArr.padTransitionState {
+                                song.savedArrangements[existingIdx].padTransitionState = pt
+                                changed = true
+                            }
+                            if !libArr.midiCues.isEmpty {
+                                let targetSections = song.savedArrangements[existingIdx].sections
+                                var addedMidi = false
+                                for cue in libArr.midiCues {
+                                    let alreadyPresent = song.savedArrangements[existingIdx].midiCues.contains { ex in
+                                        abs(ex.time - cue.time) < 0.05 &&
+                                        ex.bus == cue.bus &&
+                                        ex.primaryValue == cue.primaryValue &&
+                                        ex.secondaryValue == cue.secondaryValue
+                                    }
+                                    guard !alreadyPresent else { continue }
+                                    let secId = targetSections.first(where: {
+                                        cue.time >= $0.startTime - 0.015 && cue.time < $0.endTime - 0.015
+                                    })?.id ?? targetSections.last(where: { cue.time >= $0.startTime - 0.015 })?.id
+                                    song.savedArrangements[existingIdx].midiCues.append(MIDICue(
+                                        id: UUID(),
+                                        time: cue.time,
+                                        sectionId: secId,
+                                        bus: cue.bus,
+                                        messageType: cue.messageType,
+                                        primaryValue: cue.primaryValue,
+                                        secondaryValue: cue.secondaryValue,
+                                        disableLoop: cue.disableLoop,
+                                        cueDescription: cue.cueDescription
+                                    ))
+                                    addedMidi = true
+                                }
+                                if addedMidi {
+                                    song.savedArrangements[existingIdx].midiCues.sort { $0.time < $1.time }
+                                    if libArr.usesCustomMIDICues {
+                                        song.savedArrangements[existingIdx].hasCustomMIDICues = true
+                                    }
+                                    changed = true
+                                }
+                            }
+                            if !(libArr.trackMixStates ?? []).isEmpty &&
+                               libArr.sections.count == song.savedArrangements[existingIdx].sections.count {
+                                for sIdx in song.savedArrangements[existingIdx].sections.indices {
+                                    let srcSec = libArr.sections[sIdx]
+                                    let exSec = song.savedArrangements[existingIdx].sections[sIdx]
+                                    if abs(srcSec.baseAudioStartTime - exSec.baseAudioStartTime) < 0.1 &&
+                                       srcSec.name.caseInsensitiveCompare(exSec.name) != .orderedSame {
+                                        song.savedArrangements[existingIdx].sections[sIdx].name = srcSec.name
+                                        song.savedArrangements[existingIdx].sections[sIdx].abbreviation = srcSec.abbreviation
+                                        changed = true
+                                    }
+                                }
+                            }
+                        } else {
+                            song.savedArrangements.append(libArr)
                             changed = true
                         }
                     }
+
+                    if hasLibCharts {
+                        let songVariants = song.resolvedChartVariants
+                        let songHasNoCharts = songVariants.isEmpty && song.chart == nil
+                        let libSig: String = {
+                            if let vMetas = meta.chartVariants, !vMetas.isEmpty {
+                                return vMetas.map { "\($0.id.uuidString):\($0.name):\($0.isDefault):\($0.revisionHash)" }.joined(separator: "|")
+                            } else if var c = meta.chart {
+                                c.refreshRevisionHash()
+                                let defaultName = c.sourceFormat == .pdf ? "PDF Chart" : (c.sourceFormat == .musicXml ? "MusicXML Score" : "Chord Chart")
+                                return "\(c.id.uuidString):\(defaultName):true:\(c.revisionHash)"
+                            }
+                            return ""
+                        }()
+                        let songSig: String = songVariants.map { v in
+                            var c = v.chart
+                            if c.revisionHash.isEmpty {
+                                c.refreshRevisionHash()
+                            }
+                            return "\(v.id.uuidString):\(v.name):\(v.isDefault):\(c.revisionHash)"
+                        }.joined(separator: "|")
+
+                        let libTimestamp: Date? = meta.chartsUpdatedAt
+                            ?? (try? FileManager.default.attributesOfItem(atPath: jsonURL.path)[.modificationDate] as? Date)
+                        let songTimestamp = song.chartsUpdatedAt
+
+                        let shouldPullLibraryCharts: Bool = {
+                            if songHasNoCharts { return true }
+                            guard !libSig.isEmpty && libSig != songSig else { return false }
+                            if let songTs = songTimestamp {
+                                if let libTs = libTimestamp {
+                                    return libTs >= songTs
+                                }
+                                return false
+                            }
+                            return true
+                        }()
+
+                        if shouldPullLibraryCharts {
+                            let libVariants = PlaybackFileManager.shared.readChartVariantSidecars(meta: meta, from: pkgURL)
+                            if !libVariants.isEmpty {
+                                song.chartVariants = libVariants
+                                song.chartsUpdatedAt = libTimestamp ?? Date()
+                                song.normalizeChartVariants()
+                                _ = ChartWorkflowAssistant.propagateSectionBindingsAcrossArrangements(in: &song)
+                                chartsChanged = true
+                                changed = true
+                            } else if let libChart = meta.chart {
+                                song.chart = libChart
+                                song.chartPdfData = meta.chartPdfData
+                                song.chartsUpdatedAt = libTimestamp ?? Date()
+                                song.normalizeChartVariants()
+                                _ = ChartWorkflowAssistant.propagateSectionBindingsAcrossArrangements(in: &song)
+                                chartsChanged = true
+                                changed = true
+                            }
+                        }
+                    }
                 }
-            } else {
-                song.savedArrangements.append(libArr)
-                changed = true
             }
         }
 
-        if hasLibCharts {
+        // Canonical Cloud Jelly Charts fallback (covers setlist-only & Click/Pad songs not saved in Songs/*.pbsong)
+        if let effectiveCloudRoot = cloudRootOverride ?? (cloudSongsDirOverride == nil ? LibraryBrowserManager.shared.cloudRootURL : nil),
+           let jellyResult = JellyCloudMirror.loadCanonicalCloudChart(for: song, cloudRoot: effectiveCloudRoot) {
             let songVariants = song.resolvedChartVariants
             let songHasNoCharts = songVariants.isEmpty && song.chart == nil
-            let libSig: String = {
-                if let vMetas = meta.chartVariants, !vMetas.isEmpty {
-                    return vMetas.map { "\($0.id.uuidString):\($0.name):\($0.isDefault):\($0.revisionHash)" }.joined(separator: "|")
-                } else if var c = meta.chart {
-                    c.refreshRevisionHash()
-                    let defaultName = c.sourceFormat == .pdf ? "PDF Chart" : (c.sourceFormat == .musicXml ? "MusicXML Score" : "Chord Chart")
-                    return "\(c.id.uuidString):\(defaultName):true:\(c.revisionHash)"
-                }
-                return ""
-            }()
-            let songSig: String = songVariants.map { v in
+
+            let jellySig = jellyResult.variants.map { v in
                 var c = v.chart
-                if c.revisionHash.isEmpty {
-                    c.refreshRevisionHash()
-                }
-                return "\(v.id.uuidString):\(v.name):\(v.isDefault):\(c.revisionHash)"
+                if c.revisionHash.isEmpty { c.refreshRevisionHash() }
+                return "\(v.id.uuidString):\(v.name):\(v.isDefault):\(c.revisionHash):\(v.pdfData != nil):\(v.musicXmlData != nil)"
+            }.joined(separator: "|")
+            let songSig = songVariants.map { v in
+                var c = v.chart
+                if c.revisionHash.isEmpty { c.refreshRevisionHash() }
+                return "\(v.id.uuidString):\(v.name):\(v.isDefault):\(c.revisionHash):\(v.pdfData != nil):\(v.musicXmlData != nil)"
             }.joined(separator: "|")
 
-            let libTimestamp: Date? = meta.chartsUpdatedAt
-                ?? (try? FileManager.default.attributesOfItem(atPath: jsonURL.path)[.modificationDate] as? Date)
-            let songTimestamp = song.chartsUpdatedAt
+            let contentMatchesSingleVariant: Bool = {
+                guard jellyResult.variants.count == 1 && songVariants.count == 1 else { return false }
+                var jChart = jellyResult.variants[0].chart
+                if jChart.revisionHash.isEmpty { jChart.refreshRevisionHash() }
+                var sChart = songVariants[0].chart
+                if sChart.revisionHash.isEmpty { sChart.refreshRevisionHash() }
+                return jChart.revisionHash == sChart.revisionHash &&
+                    (jellyResult.variants[0].pdfData != nil) == (songVariants[0].pdfData != nil) &&
+                    (jellyResult.variants[0].musicXmlData != nil) == (songVariants[0].musicXmlData != nil)
+            }()
 
-            let shouldPullLibraryCharts: Bool = {
+            let shouldPullJellyCharts: Bool = {
                 if songHasNoCharts { return true }
-                guard !libSig.isEmpty && libSig != songSig else { return false }
-                if let songTs = songTimestamp {
-                    if let libTs = libTimestamp {
-                        return libTs >= songTs
-                    }
-                    return false
+                guard !jellySig.isEmpty && jellySig != songSig && !contentMatchesSingleVariant else { return false }
+                if let songTs = song.chartsUpdatedAt {
+                    return foundSongPackage ? (jellyResult.updatedAt > songTs + 0.5) : (jellyResult.updatedAt >= songTs)
                 }
                 return true
             }()
 
-            if shouldPullLibraryCharts {
-                let libVariants = PlaybackFileManager.shared.readChartVariantSidecars(meta: meta, from: pkgURL)
-                if !libVariants.isEmpty {
-                    song.chartVariants = libVariants
-                    song.chartsUpdatedAt = libTimestamp ?? Date()
-                    song.normalizeChartVariants()
-                    _ = ChartWorkflowAssistant.propagateSectionBindingsAcrossArrangements(in: &song)
-                    chartsChanged = true
-                    changed = true
-                } else if let libChart = meta.chart {
-                    song.chart = libChart
-                    song.chartPdfData = meta.chartPdfData
-                    song.chartsUpdatedAt = libTimestamp ?? Date()
-                    song.normalizeChartVariants()
-                    _ = ChartWorkflowAssistant.propagateSectionBindingsAcrossArrangements(in: &song)
-                    chartsChanged = true
-                    changed = true
-                }
+            if shouldPullJellyCharts {
+                song.chartVariants = jellyResult.variants
+                song.chartsUpdatedAt = jellyResult.updatedAt
+                song.normalizeChartVariants()
+                _ = ChartWorkflowAssistant.propagateSectionBindingsAcrossArrangements(in: &song)
+                chartsChanged = true
+                changed = true
             }
         }
 
