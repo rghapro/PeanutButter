@@ -716,6 +716,7 @@ public final class MultitrackAudioEngine: ObservableObject {
     var isApplyingUndoRedo: Bool = false
     var undoRecentOrphanBuffers: [(trackId: UUID, buffer: AVAudioPCMBuffer)] = []
     var cloudSetlistsCancellable: AnyCancellable? = nil
+    var cloudSongsRevisionCancellable: AnyCancellable? = nil
     private var activeCloudSetlistWatchCancellable: AnyCancellable? = nil
 
     @Published public var currentSongIndex: Int = 0
@@ -1181,6 +1182,15 @@ public final class MultitrackAudioEngine: ObservableObject {
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] items in
                     self?.updateCloudSetlistUpdateFlag(from: items)
+                }
+            self?.cloudSongsRevisionCancellable = LibraryBrowserManager.shared.$cloudSongsRevision
+                .dropFirst()
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in
+                    guard let self = self,
+                          self.playbackState != .playing,
+                          !self.currentSetlist.songs.isEmpty else { return }
+                    self.syncLibraryArrangementsForCurrentSetlist()
                 }
             self?.activeCloudSetlistWatchCancellable = self?.$currentSessionURL
                 .map { $0?.standardizedFileURL }

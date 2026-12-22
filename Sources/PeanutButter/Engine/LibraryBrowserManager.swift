@@ -27,6 +27,35 @@ public struct SongLibraryItem: Identifiable {
     public let modifiedDate: Date
     public let source: LibrarySource
     public let isDownloaded: Bool
+    public let songId: UUID?
+
+    public init(
+        id: URL,
+        url: URL,
+        title: String,
+        artist: String,
+        bpm: Double,
+        musicalKey: String,
+        duration: TimeInterval,
+        artwork: NSImage?,
+        modifiedDate: Date,
+        source: LibrarySource,
+        isDownloaded: Bool,
+        songId: UUID? = nil
+    ) {
+        self.id = id
+        self.url = url
+        self.title = title
+        self.artist = artist
+        self.bpm = bpm
+        self.musicalKey = musicalKey
+        self.duration = duration
+        self.artwork = artwork
+        self.modifiedDate = modifiedDate
+        self.source = source
+        self.isDownloaded = isDownloaded
+        self.songId = songId
+    }
 
     public var formattedDuration: String {
         let total = max(0, Int(duration.rounded()))
@@ -129,9 +158,10 @@ public final class LibraryBrowserManager: ObservableObject {
     @Published public private(set) var cloudSyncWarning: String? = nil
     @Published public private(set) var isSyncingJellyFolder: Bool = false
     @Published public private(set) var jellySyncStatusMessage: String? = nil
+    @Published public private(set) var cloudSongsRevision: UInt64 = 0
 
     private var activeSecurityScopedCloudURL: URL? = nil
-    private var cloudSongsWatcher: DispatchSourceFileSystemObject?
+    private var cloudSongsFSEventWatcher: RecursiveDirectoryFSEventWatcher?
     private var cloudSetlistsFSEventWatcher: RecursiveDirectoryFSEventWatcher?
     private var watcherDebounceWorkItem: DispatchWorkItem?
     private var cloudSetlistPollTimer: Timer?
@@ -460,7 +490,16 @@ public final class LibraryBrowserManager: ObservableObject {
     private func startCloudWatchers() {
         stopCloudWatchers()
         if let songsDir = cloudSongsDirectory {
-            cloudSongsWatcher = makeWatcher(for: songsDir)
+            cloudSongsFSEventWatcher = RecursiveDirectoryFSEventWatcher(rootURL: songsDir) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self = self else { return }
+                    if self.isPlaybackActive {
+                        self.needsDeferredSetlistRefresh = true
+                        return
+                    }
+                    self.scheduleCloudRefresh(bumpCloudSongsRevision: true)
+                }
+            }
         }
         if let setlistsDir = cloudSetlistsDirectory {
             cloudSetlistsFSEventWatcher = RecursiveDirectoryFSEventWatcher(rootURL: setlistsDir) { [weak self] changedPaths in
@@ -494,17 +533,21 @@ public final class LibraryBrowserManager: ObservableObject {
                         }
                         return
                     }
-                    guard !self.isSetlistScanInFlight else { return }
-                    self.needsDeferredSetlistRefresh = false
-                    self.refreshSetlists()
+                    if !self.isSetlistScanInFlight {
+                        self.needsDeferredSetlistRefresh = false
+                        self.refreshSetlists()
+                    }
+                    if !self.isSongScanInFlight {
+                        self.refreshSongs()
+                    }
                 }
             }
         }
     }
 
     private func stopCloudWatchers() {
-        cloudSongsWatcher?.cancel()
-        cloudSongsWatcher = nil
+        cloudSongsFSEventWatcher?.stop()
+        cloudSongsFSEventWatcher = nil
         cloudSetlistsFSEventWatcher?.stop()
         cloudSetlistsFSEventWatcher = nil
         watcherDebounceWorkItem?.cancel()
@@ -520,28 +563,13 @@ public final class LibraryBrowserManager: ObservableObject {
         cloudSetlistPollTimer = nil
     }
 
-    private func makeWatcher(for directory: URL) -> DispatchSourceFileSystemObject? {
-        let fd = open(directory.path, O_EVTONLY)
-        guard fd >= 0 else { return nil }
-        let source = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: fd,
-            eventMask: [.write, .rename, .delete, .extend],
-            queue: DispatchQueue.main
-        )
-        source.setEventHandler { [weak self] in
-            self?.scheduleCloudRefresh()
-        }
-        source.setCancelHandler {
-            close(fd)
-        }
-        source.resume()
-        return source
-    }
-
-    private func scheduleCloudRefresh() {
+    private func scheduleCloudRefresh(bumpCloudSongsRevision: Bool = false) {
         watcherDebounceWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
             self?.refreshSongs()
+            if bumpCloudSongsRevision {
+                self?.cloudSongsRevision &+= 1
+            }
             self?.refreshSetlists()
             PadLibraryManager.shared.reloadPacks()
         }
@@ -675,6 +703,9 @@ public final class LibraryBrowserManager: ObservableObject {
             await MainActor.run {
                 if Self.hasMeaningfulSongChanges(old: self.songs, new: finalItems) {
                     self.songs = finalItems
+                    if cloudDir != nil {
+                        self.cloudSongsRevision &+= 1
+                    }
                 }
                 self.isSongScanInFlight = false
                 if self.isScanningSongs {
@@ -1523,7 +1554,8 @@ public final class LibraryBrowserManager: ObservableObject {
                 artwork: artwork,
                 modifiedDate: modDate,
                 source: source,
-                isDownloaded: stemsDownloaded
+                isDownloaded: stemsDownloaded,
+                songId: meta.id
             )
         }
 
@@ -2229,6 +2261,9 @@ public final class LibraryBrowserManager: ObservableObject {
         func updatePackage(at pkgURL: URL) -> Bool {
             let songJsonURL = pkgURL.appendingPathComponent("song.json")
             let data: Data? = {
+                if Self.isCloudStorageURL(songJsonURL) && !Self.checkIsDownloaded(at: songJsonURL) {
+                    return Self.coordinateReadSmallCloudFile(at: songJsonURL, timeout: 5.0)
+                }
                 if fm.fileExists(atPath: songJsonURL.path), let local = try? Data(contentsOf: songJsonURL) {
                     return local
                 }
@@ -2273,9 +2308,17 @@ public final class LibraryBrowserManager: ObservableObject {
 
         let localDir = localSongsDirOverride ?? songsDirectory
         let localMatch: URL = {
-            if localSongsDirOverride == nil,
-               let match = songs.first(where: { $0.source == .local && $0.title.caseInsensitiveCompare(rawTitle) == .orderedSame }) {
-                return match.url
+            if localSongsDirOverride == nil {
+                if let idMatch = songs.first(where: {
+                    $0.source == .local && ($0.songId == song.sourceSongId || $0.songId == song.id)
+                }) {
+                    return idMatch.url
+                }
+                if let titleMatch = songs.first(where: {
+                    $0.source == .local && $0.title.caseInsensitiveCompare(rawTitle) == .orderedSame
+                }) {
+                    return titleMatch.url
+                }
             }
             return localDir.appendingPathComponent(fileName)
         }()
@@ -2285,9 +2328,17 @@ public final class LibraryBrowserManager: ObservableObject {
 
         if let cloudDir = cloudSongsDirOverride ?? cloudSongsDirectory {
             let cloudMatch: URL = {
-                if cloudSongsDirOverride == nil,
-                   let match = songs.first(where: { $0.source == .cloud && $0.title.caseInsensitiveCompare(rawTitle) == .orderedSame }) {
-                    return match.url
+                if cloudSongsDirOverride == nil {
+                    if let idMatch = songs.first(where: {
+                        $0.source == .cloud && ($0.songId == song.sourceSongId || $0.songId == song.id)
+                    }) {
+                        return idMatch.url
+                    }
+                    if let titleMatch = songs.first(where: {
+                        $0.source == .cloud && $0.title.caseInsensitiveCompare(rawTitle) == .orderedSame
+                    }) {
+                        return titleMatch.url
+                    }
                 }
                 return cloudDir.appendingPathComponent(fileName)
             }()

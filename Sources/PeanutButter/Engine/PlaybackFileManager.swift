@@ -4356,12 +4356,27 @@ public final class PlaybackFileManager: @unchecked Sendable {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
 
+        func readSidecarData(_ url: URL) -> Data? {
+            if !LibraryBrowserManager.isCloudStorageURL(url) {
+                guard fm.fileExists(atPath: url.path) else { return nil }
+                return try? Data(contentsOf: url)
+            }
+            let placeholder = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).icloud")
+            guard fm.fileExists(atPath: url.path) || fm.fileExists(atPath: placeholder.path) else {
+                return nil
+            }
+            if fm.fileExists(atPath: url.path), LibraryBrowserManager.checkIsDownloaded(at: url),
+               let local = try? Data(contentsOf: url) {
+                return local
+            }
+            return LibraryBrowserManager.coordinateReadSmallCloudFile(at: url, timeout: 6.0)
+        }
+
         var loaded: [SongChartVariant] = []
         for vm in variantMetas {
             let chartURL = chartsDir.appendingPathComponent("\(vm.id.uuidString).jellychart")
             var decodedChart: SongChart?
-            if fm.fileExists(atPath: chartURL.path),
-               let data = try? Data(contentsOf: chartURL) {
+            if let data = readSidecarData(chartURL) {
                 decodedChart = try? decoder.decode(SongChart.self, from: data)
             }
             if decodedChart == nil, vm.isDefault, let legacy = meta.chart {
@@ -4373,8 +4388,8 @@ public final class PlaybackFileManager: @unchecked Sendable {
             let pdfURL = chartsDir.appendingPathComponent("\(vm.id.uuidString).pdf")
             var pdfData: Data? = nil
             if vm.hasPdf || chart.sourceFormat == .pdf {
-                if fm.fileExists(atPath: pdfURL.path) {
-                    pdfData = try? Data(contentsOf: pdfURL)
+                if let data = readSidecarData(pdfURL) {
+                    pdfData = data
                 } else if vm.isDefault {
                     pdfData = meta.chartPdfData
                 }
@@ -4382,8 +4397,8 @@ public final class PlaybackFileManager: @unchecked Sendable {
 
             let xmlURL = chartsDir.appendingPathComponent("\(vm.id.uuidString).musicxml")
             var xmlData: Data? = nil
-            if (vm.hasMusicXml || chart.sourceFormat == .musicXml), fm.fileExists(atPath: xmlURL.path) {
-                xmlData = try? Data(contentsOf: xmlURL)
+            if vm.hasMusicXml || chart.sourceFormat == .musicXml {
+                xmlData = readSidecarData(xmlURL)
             }
 
             loaded.append(

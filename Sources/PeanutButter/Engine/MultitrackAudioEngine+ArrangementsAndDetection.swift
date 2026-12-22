@@ -2106,11 +2106,13 @@ extension MultitrackAudioEngine {
 
         let jsonURL = pkgURL.appendingPathComponent("song.json")
         let data: Data? = {
-            if FileManager.default.isReadableFile(atPath: jsonURL.path),
+            let isCloud = LibraryBrowserManager.isCloudStorageURL(jsonURL)
+            if (!isCloud || LibraryBrowserManager.checkIsDownloaded(at: jsonURL)),
+               FileManager.default.isReadableFile(atPath: jsonURL.path),
                let localData = try? Data(contentsOf: jsonURL) {
                 return localData
             }
-            return LibraryBrowserManager.coordinateReadSmallCloudFile(at: jsonURL, timeout: 4.0)
+            return LibraryBrowserManager.coordinateReadSmallCloudFile(at: jsonURL, timeout: 5.0)
         }()
         guard let data,
               let meta = try? JSONDecoder().decode(SongPackageMetadata.self, from: data) else {
@@ -2315,14 +2317,39 @@ extension MultitrackAudioEngine {
         let fm = FileManager.default
         let rawTitle = song.title.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        if cloudSongsDirOverride == nil && localSongsDirOverride == nil, !rawTitle.isEmpty {
+        if cloudSongsDirOverride == nil && localSongsDirOverride == nil {
             let librarySongs = LibraryBrowserManager.shared.songs
-            if let cloudMatch = librarySongs.first(where: { $0.source == .cloud && $0.title.caseInsensitiveCompare(rawTitle) == .orderedSame }) {
-                return cloudMatch.url
+            if let cloudIdMatch = librarySongs.first(where: {
+                $0.source == .cloud && ($0.songId == song.sourceSongId || $0.songId == song.id)
+            }) {
+                return cloudIdMatch.url
             }
-            if let localMatch = librarySongs.first(where: { $0.source == .local && $0.title.caseInsensitiveCompare(rawTitle) == .orderedSame }) {
-                return localMatch.url
+            if !rawTitle.isEmpty,
+               let cloudTitleMatch = librarySongs.first(where: {
+                   $0.source == .cloud && $0.title.caseInsensitiveCompare(rawTitle) == .orderedSame
+               }) {
+                return cloudTitleMatch.url
             }
+            if let localIdMatch = librarySongs.first(where: {
+                $0.source == .local && ($0.songId == song.sourceSongId || $0.songId == song.id)
+            }) {
+                return localIdMatch.url
+            }
+            if !rawTitle.isEmpty,
+               let localTitleMatch = librarySongs.first(where: {
+                   $0.source == .local && $0.title.caseInsensitiveCompare(rawTitle) == .orderedSame
+               }) {
+                return localTitleMatch.url
+            }
+        }
+
+        if let cloudDir = cloudSongsDirOverride ?? LibraryBrowserManager.shared.cloudSongsDirectory,
+           let matchedById = findSongPackageURL(matching: song, in: cloudDir) {
+            return matchedById
+        }
+        let localDir = localSongsDirOverride ?? LibraryBrowserManager.shared.songsDirectory
+        if let matchedById = findSongPackageURL(matching: song, in: localDir) {
+            return matchedById
         }
 
         guard !rawTitle.isEmpty else { return nil }
@@ -2335,10 +2362,36 @@ extension MultitrackAudioEngine {
                 return candidate
             }
         }
-        let localDir = localSongsDirOverride ?? LibraryBrowserManager.shared.songsDirectory
         let localCandidate = localDir.appendingPathComponent(fileName)
         if fm.fileExists(atPath: localCandidate.appendingPathComponent("song.json").path) {
             return localCandidate
+        }
+        return nil
+    }
+
+    private func findSongPackageURL(matching song: Song, in directory: URL) -> URL? {
+        let fm = FileManager.default
+        let targetIds = Set([song.sourceSongId, song.id].compactMap { $0 })
+        guard !targetIds.isEmpty,
+              let entries = try? fm.contentsOfDirectory(
+                  at: directory,
+                  includingPropertiesForKeys: [.isDirectoryKey],
+                  options: [.skipsHiddenFiles]
+              ) else {
+            return nil
+        }
+        for pkgURL in entries where pkgURL.pathExtension.lowercased() == "pbsong" {
+            let songJson = pkgURL.appendingPathComponent("song.json")
+            let isCloud = LibraryBrowserManager.isCloudStorageURL(songJson)
+            guard !isCloud || LibraryBrowserManager.checkIsDownloaded(at: songJson),
+                  fm.fileExists(atPath: songJson.path),
+                  let data = try? Data(contentsOf: songJson),
+                  let meta = try? JSONDecoder().decode(SongPackageMetadata.self, from: data) else {
+                continue
+            }
+            if targetIds.contains(meta.id) {
+                return pkgURL
+            }
         }
         return nil
     }
