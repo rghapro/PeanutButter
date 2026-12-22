@@ -2,6 +2,10 @@ import Testing
 import Foundation
 import AVFoundation
 import CoreAudio
+import CoreGraphics
+import ImageIO
+import UniformTypeIdentifiers
+import JavaScriptCore
 @testable import PeanutButter
 
 @Suite("Continue Click & Remote Tests", .serialized)
@@ -391,10 +395,12 @@ struct ContinueClickAndRemoteTests {
         let html = RemoteControlServer.remoteWebClientHTML
         #expect(!html.contains("tapTempoBtn"))
         #expect(!html.contains("TAP TEMPO"))
-        #expect(html.contains("id=\"prevSongBtn\" class=\"span2\""))
-        #expect(html.contains("id=\"nextSongBtn\" class=\"span2\""))
-        #expect(html.contains("id=\"loop1xBtn\" class=\"span2\""))
-        #expect(html.contains("id=\"loopInfBtn\" class=\"span2\""))
+        #expect(html.contains("id=\"clearSolosBtn\""))
+        #expect(html.contains("id=\"muteMidiBtn\""))
+        #expect(html.contains("id=\"busesBtn\""))
+        #expect(html.contains("id=\"padPlayerBtn\""))
+        #expect(html.contains("id=\"loop1xBtn\""))
+        #expect(html.contains("id=\"loopInfBtn\""))
 
         // 2. Remote command dispatch + snapshot state
         let padLib = PadLibraryManager(customPadsDirectoryOverride: padsRoot)
@@ -427,6 +433,541 @@ struct ContinueClickAndRemoteTests {
         let snapInf = try #require(server.buildStateSnapshot())
         #expect(snapInf.isLoopActive)
         #expect(snapInf.loopMode == "infinite")
+    }
+
+    @Test
+    @MainActor
+    func remoteConsoleParityFieldsCommandsAndArtworkPipeline() throws {
+        let fm = FileManager.default
+        let padsRoot = fm.temporaryDirectory.appendingPathComponent("pb_remote_parity_pads_\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: padsRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: padsRoot) }
+
+        let suiteName = "com.peanutbutter.tests.remoteparity.\(UUID().uuidString)"
+        let isolatedDefaults = try #require(UserDefaults(suiteName: suiteName))
+        let lastSessionBackup = UserDefaults.standard.object(forKey: "Playback_LastSessionPath")
+        UserDefaults.standard.removeObject(forKey: "Playback_LastSessionPath")
+        defer {
+            isolatedDefaults.removePersistentDomain(forName: suiteName)
+            if let v = lastSessionBackup {
+                UserDefaults.standard.set(v, forKey: "Playback_LastSessionPath")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "Playback_LastSessionPath")
+            }
+        }
+
+        // Synthesize a small valid PNG image for artwork thumbnail testing
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let ctx = try #require(CGContext(
+            data: nil,
+            width: 320,
+            height: 180,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.setFillColor(CGColor(red: 0.25, green: 0.85, blue: 0.45, alpha: 1.0))
+        ctx.fill(CGRect(x: 0, y: 0, width: 320, height: 180))
+        let cgImg = try #require(ctx.makeImage())
+        let pngData = NSMutableData()
+        let pngDest = try #require(CGImageDestinationCreateWithData(pngData, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(pngDest, cgImg, nil)
+        #expect(CGImageDestinationFinalize(pngDest))
+
+        let padLib = PadLibraryManager(customPadsDirectoryOverride: padsRoot)
+        let engine = MultitrackAudioEngine()
+        engine.cancelAllSessionBackgroundTasks()
+        defer { engine.clearAllTracks() }
+
+        let chorus = SongSection(name: "Chorus", startTime: 0.0, duration: 8.0)
+        var song = Song(
+            title: "Parity Song",
+            artist: "Band",
+            bpm: 120.0,
+            timeSignatureNumerator: 6,
+            timeSignatureDenominator: 8,
+            musicalKey: "G",
+            sections: [chorus]
+        )
+        song.artworkData = pngData as Data
+        engine.currentSetlist = Setlist(name: "Sunday Morning", songs: [song])
+        engine.currentSongIndex = 0
+        engine.loadSong(song)
+        engine.loopedSection = chorus
+        engine.isLoopActive = true
+        engine.isFadedOut = true
+        engine.isMIDIMuted = false
+
+        let track = StemTrack(name: "Keys", role: .stem, isSoloed: true, isSoloSafe: true, isIncluded: true)
+        engine.addTrack(track, with: try makeTestPCMBuffer(), recalculateWaveform: false)
+
+        let server = RemoteControlServer(engine: engine, userDefaults: isolatedDefaults, padLibrary: padLib)
+        server.attach(to: engine)
+
+        let snap = try #require(server.buildStateSnapshot())
+        #expect(snap.setlistName == "Sunday Morning")
+        #expect(snap.timeSignatureNumerator == 6)
+        #expect(snap.timeSignatureDenominator == 8)
+        #expect(snap.currentBar >= 1)
+        #expect(snap.currentBeat >= 1)
+        #expect(snap.isFadedOut)
+        #expect(!snap.isMIDIMuted)
+        #expect(snap.hasAnySolo)
+        #expect(snap.loopedSectionId == chorus.id.uuidString)
+
+        let songInfo = try #require(snap.setlist.first)
+        #expect(songInfo.timeSignature == "6/8")
+        #expect(songInfo.hasArtwork)
+        #expect(!songInfo.artworkKey.isEmpty)
+
+        let trackInfo = try #require(snap.tracks.first(where: { $0.id == track.id.uuidString }))
+        #expect(trackInfo.isSoloSafe)
+
+        // Commands: clearAllSolos & toggleMuteMIDI
+        let clearCmd = try JSONDecoder().decode(RemoteCommand.self, from: Data("{\"type\":\"clearAllSolos\"}".utf8))
+        server.applyCommand(clearCmd)
+        #expect(!engine.hasAnySolo)
+
+        let muteMidiCmd = try JSONDecoder().decode(RemoteCommand.self, from: Data("{\"type\":\"toggleMuteMIDI\"}".utf8))
+        server.applyCommand(muteMidiCmd)
+        #expect(engine.isMIDIMuted)
+
+        // Command: fade toggles between faded-out and faded-in
+        let fadeCmd = try JSONDecoder().decode(RemoteCommand.self, from: Data("{\"type\":\"fade\"}".utf8))
+        #expect(engine.isFadedOut)
+        server.applyCommand(fadeCmd)
+        #expect(!engine.isFadedOut)
+        server.applyCommand(fadeCmd)
+        #expect(engine.isFadedOut)
+
+        let snap2 = try #require(server.buildStateSnapshot())
+        #expect(!snap2.hasAnySolo)
+        #expect(snap2.isMIDIMuted)
+
+        // Section abbreviation parity
+        let secInfo = try #require(snap.sections.first)
+        #expect(secInfo.abbreviation == chorus.displayAbbreviation.trimmingCharacters(in: .whitespacesAndNewlines))
+
+        // Higher-resolution default waveform packet (1400 buckets) while preserving explicit 360 override
+        engine.aggregateWaveform = Array(repeating: Float(0.5), count: 2000)
+        let defaultWaveform = try #require(server.buildWaveformPacket())
+        #expect(defaultWaveform.peaks.count == 1400)
+        let explicitWaveform = try #require(server.buildWaveformPacket(targetBuckets: 360))
+        #expect(explicitWaveform.peaks.count == 360)
+
+        // Console, Classic, and Simple views preserve security invariants & viewModeSelect switcher
+        let consoleHTML = RemoteControlServer.buildRemoteWebClientHTML(cspNonce: "consoleNonce")
+        let classicHTML = RemoteControlServer.buildClassicRemoteWebClientHTML(cspNonce: "classicNonce")
+        let simpleHTML = RemoteControlServer.buildSimpleRemoteWebClientHTML(cspNonce: "simpleNonce")
+        let inlineEventRegex = try NSRegularExpression(
+            pattern: "\\son(click|input|change|keydown|pointerdown|pointerup|pointercancel|dblclick)\\s*=",
+            options: [.caseInsensitive]
+        )
+        for (label, html, nonce) in [
+            ("console", consoleHTML, "consoleNonce"),
+            ("classic", classicHTML, "classicNonce"),
+            ("simple", simpleHTML, "simpleNonce")
+        ] {
+            #expect(html.contains("<script nonce=\"\(nonce)\">"), "\(label) missing CSP nonce")
+            #expect(!html.contains(".innerHTML"), "\(label) must not use .innerHTML")
+            #expect(!html.contains("type=\"range\""), "\(label) must not use range inputs")
+            #expect(html.contains("id=\"viewModeSelect\""), "\(label) missing viewModeSelect")
+            #expect(html.contains("value=\"simple\""), "\(label) missing simple layout option")
+            let range = NSRange(location: 0, length: (html as NSString).length)
+            #expect(inlineEventRegex.firstMatch(in: html, options: [], range: range) == nil, "\(label) has inline event handler")
+
+            let scriptOpen = "<script nonce=\"\(nonce)\">"
+            let openRange = try #require(html.range(of: scriptOpen), "\(label) missing script open tag")
+            let closeRange = try #require(html.range(of: "</script>", range: openRange.upperBound..<html.endIndex), "\(label) missing script close tag")
+            let jsSource = String(html[openRange.upperBound..<closeRange.lowerBound])
+            let jsContext = try #require(JSContext())
+            let jsScript = try #require(JSStringCreateWithUTF8CString(jsSource))
+            defer { JSStringRelease(jsScript) }
+            var syntaxException: JSValueRef? = nil
+            let isValidJS = JSCheckScriptSyntax(jsContext.jsGlobalContextRef, jsScript, nil, 0, &syntaxException)
+            let exceptionDetail: String = {
+                guard let ex = syntaxException, let val = JSValue(jsValueRef: ex, in: jsContext) else { return "" }
+                return val.toString() ?? ""
+            }()
+            #expect(isValidJS && syntaxException == nil, "\(label) JS syntax error: \(exceptionDetail)")
+        }
+        #expect(consoleHTML.contains("id=\"barBeatReadout\""))
+        #expect(consoleHTML.contains("value=\"waveform-full\""))
+        #expect(consoleHTML.contains("id=\"progressBarSections\""), "console missing progressBarSections")
+        let mobSelRange = try #require(consoleHTML.range(of: "id=\"mobViewModeSelect\""))
+        let mobSelEnd = try #require(consoleHTML.range(of: "</select>", range: mobSelRange.upperBound..<consoleHTML.endIndex))
+        let mobSelBlock = String(consoleHTML[mobSelRange.lowerBound..<mobSelEnd.upperBound])
+        #expect(mobSelBlock.contains("value=\"simple\""), "console mobile switcher missing simple option")
+
+        // Classic collapsible controls, hidden mixer scrollbars, single-row alphabetical pad grid, section progress bar & loop buttons
+        for marker in [
+            "id=\"setlistCollapsedRail\"",
+            "id=\"mixerCollapsedRail\"",
+            "id=\"timelineSummaryPill\"",
+            "id=\"padSummaryPill\"",
+            "pb_remote_classic_collapsed",
+            "id=\"loop1xBtn\"",
+            "id=\"loopInfBtn\"",
+            ".console-scroll::-webkit-scrollbar { display: none; }",
+            "#mixerBody::-webkit-scrollbar { display: none; }",
+            ".keys-grid { grid-template-columns: repeat(12, 1fr);",
+            "[\"A\", \"Bb\", \"B\", \"C\", \"Db\", \"D\", \"Eb\", \"E\", \"F\", \"Gb\", \"G\", \"Ab\"]",
+            ".prog-seg"
+        ] {
+            #expect(classicHTML.contains(marker), "classic missing \(marker)")
+        }
+
+        // Simple mode core controls
+        #expect(!simpleHTML.contains("PAD ON"), "simple PAD button text must stay PAD")
+        for marker in [
+            "class=\"sidebar-slot\"",
+            "id=\"clockProgressSections\"",
+            "id=\"simpleSongList\"",
+            "id=\"phonePickerToggle\"",
+            "id=\"clockElapsed\"",
+            "id=\"clockRemaining\"",
+            "id=\"clockTotal\"",
+            "id=\"playBtn\"",
+            "id=\"rtzBtn\"",
+            "id=\"fadeBtn\"",
+            "id=\"prevSongBtn\"",
+            "id=\"nextSongBtn\"",
+            "id=\"padPackSelect\"",
+            "id=\"padLinkBtn\"",
+            "id=\"padFireBtn\"",
+            "id=\"padKeys\"",
+            "id=\"padVolSlot\""
+        ] {
+            #expect(simpleHTML.contains(marker), "simple missing \(marker)")
+        }
+
+        // Routing check for Classic, Simple, and Console query-string & path
+        #expect(!RemoteControlServer.isClassicRemoteRequest(rawPath: "/"))
+        #expect(!RemoteControlServer.isClassicRemoteRequest(rawPath: "/?view=console"))
+        #expect(RemoteControlServer.isClassicRemoteRequest(rawPath: "/?view=classic"))
+        #expect(RemoteControlServer.isClassicRemoteRequest(rawPath: "/classic"))
+        #expect(!RemoteControlServer.isSimpleRemoteRequest(rawPath: "/"))
+        #expect(!RemoteControlServer.isSimpleRemoteRequest(rawPath: "/?view=console"))
+        #expect(!RemoteControlServer.isSimpleRemoteRequest(rawPath: "/?view=classic"))
+        #expect(RemoteControlServer.isSimpleRemoteRequest(rawPath: "/?view=simple"))
+        #expect(RemoteControlServer.isSimpleRemoteRequest(rawPath: "/simple"))
+
+        // Artwork thumbnail generation & packet caching
+        let packet1 = try #require(server.buildArtworkPacket())
+        #expect(packet1.type == "artwork")
+        let dataURL = try #require(packet1.images[song.id.uuidString])
+        #expect(dataURL.hasPrefix("data:image/jpeg;base64,"))
+        let packet2 = try #require(server.buildArtworkPacket())
+        #expect(packet2.signature == packet1.signature)
+        #expect(packet2.images[song.id.uuidString] == dataURL)
+    }
+
+    @Test
+    @MainActor
+    func remoteConsoleSongTransitionsSnapshotCommandsAndHTML() throws {
+        let fm = FileManager.default
+        let padsRoot = fm.temporaryDirectory.appendingPathComponent("pb_remote_trans_pads_\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: padsRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: padsRoot) }
+
+        let suiteName = "com.peanutbutter.tests.remotetrans.\(UUID().uuidString)"
+        let isolatedDefaults = try #require(UserDefaults(suiteName: suiteName))
+        let lastSessionBackup = UserDefaults.standard.object(forKey: "Playback_LastSessionPath")
+        UserDefaults.standard.removeObject(forKey: "Playback_LastSessionPath")
+        defer {
+            isolatedDefaults.removePersistentDomain(forName: suiteName)
+            if let v = lastSessionBackup {
+                UserDefaults.standard.set(v, forKey: "Playback_LastSessionPath")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "Playback_LastSessionPath")
+            }
+        }
+
+        let padLib = PadLibraryManager(customPadsDirectoryOverride: padsRoot)
+        let engine = MultitrackAudioEngine()
+        engine.cancelAllSessionBackgroundTasks()
+        defer { engine.clearAllTracks() }
+
+        let song1 = Song(
+            title: "Very Long Song Title That Truncates",
+            artist: "Band",
+            bpm: 120.0,
+            musicalKey: "Eb",
+            sections: [SongSection(name: "Intro", startTime: 0.0, duration: 4.0)],
+            transitionType: .cueNextSong,
+            continuePad: false,
+            continueClick: false,
+            autoLinkDelaySeconds: 0.0,
+            autoLinkDelayMeasures: 2,
+            continuePadKeySource: .nextSong,
+            autoLinkClickTempoSource: .currentSong,
+            cueNextSongSection: false
+        )
+        let song2 = Song(
+            title: "Closing Song",
+            artist: "Band",
+            bpm: 96.0,
+            musicalKey: "G",
+            sections: [SongSection(name: "Outro", startTime: 0.0, duration: 4.0)],
+            transitionType: .cueFirstSong
+        )
+        engine.currentSetlist = Setlist(name: "Transition Test Set", songs: [song1, song2])
+        engine.currentSongIndex = 0
+        engine.loadSong(song1)
+
+        let server = RemoteControlServer(engine: engine, userDefaults: isolatedDefaults, padLibrary: padLib)
+        server.attach(to: engine)
+
+        // 1. Snapshot includes all transition fields on RemoteSongInfo
+        let initialSnap = try #require(server.buildStateSnapshot())
+        #expect(initialSnap.setlist.count == 2)
+        let s1 = initialSnap.setlist[0]
+        #expect(s1.transitionType == SongTransitionType.cueNextSong.rawValue)
+        #expect(!s1.continuePad)
+        #expect(!s1.continueClick)
+        #expect(s1.continuePadKeySource == TransitionTargetSource.nextSong.rawValue)
+        #expect(s1.autoLinkClickTempoSource == TransitionTargetSource.currentSong.rawValue)
+        #expect(s1.autoLinkDelaySeconds == 0.0)
+        #expect(s1.autoLinkDelayMeasures == 2)
+        #expect(!s1.cueNextSongSection)
+        #expect(!s1.excludesClickAndGuide)
+
+        func send(_ json: String) throws {
+            let cmd = try JSONDecoder().decode(RemoteCommand.self, from: Data(json.utf8))
+            server.applyCommand(cmd)
+        }
+
+        // 2. All 8 new transition commands mutate engine state & clamp properly
+        try send("{\"type\":\"setSongContinuePad\",\"songIndex\":0,\"boolValue\":true}")
+        #expect(engine.currentSetlist.songs[0].continuePad)
+
+        try send("{\"type\":\"setSongContinuePadKeySource\",\"songIndex\":0,\"targetSource\":\"Current Song\"}")
+        #expect(engine.currentSetlist.songs[0].continuePadKeySource == .currentSong)
+
+        try send("{\"type\":\"setSongContinueClick\",\"songIndex\":0,\"boolValue\":true}")
+        #expect(engine.currentSetlist.songs[0].continueClick)
+
+        try send("{\"type\":\"setSongTransition\",\"songIndex\":0,\"transitionType\":\"AutoLink\"}")
+        #expect(engine.currentSetlist.songs[0].transitionType == .autoLink)
+
+        try send("{\"type\":\"setSongAutoLinkClickTempoSource\",\"songIndex\":0,\"targetSource\":\"Next Song\"}")
+        #expect(engine.currentSetlist.songs[0].autoLinkClickTempoSource == .nextSong)
+
+        try send("{\"type\":\"setSongAutoLinkDelayMeasures\",\"songIndex\":0,\"delayMeasures\":99}")
+        #expect(engine.currentSetlist.songs[0].autoLinkDelayMeasures == 32)
+        try send("{\"type\":\"setSongAutoLinkDelayMeasures\",\"songIndex\":0,\"delayMeasures\":0}")
+        #expect(engine.currentSetlist.songs[0].autoLinkDelayMeasures == 1)
+
+        try send("{\"type\":\"setSongAutoLinkDelaySeconds\",\"songIndex\":0,\"delaySeconds\":180}")
+        #expect(engine.currentSetlist.songs[0].autoLinkDelaySeconds == 120.0)
+        try send("{\"type\":\"setSongAutoLinkDelaySeconds\",\"songIndex\":0,\"delaySeconds\":-5}")
+        #expect(engine.currentSetlist.songs[0].autoLinkDelaySeconds == 0.0)
+
+        try send("{\"type\":\"setSongCueNextSection\",\"songIndex\":0,\"boolValue\":true}")
+        #expect(engine.currentSetlist.songs[0].cueNextSongSection)
+
+        let midSnap = try #require(server.buildStateSnapshot())
+        #expect(midSnap.setlist[0].transitionType == "AutoLink")
+        #expect(midSnap.setlist[0].continuePad)
+        #expect(midSnap.setlist[0].continueClick)
+        #expect(midSnap.setlist[0].continuePadKeySource == "Current Song")
+        #expect(midSnap.setlist[0].autoLinkClickTempoSource == "Next Song")
+        #expect(midSnap.setlist[0].autoLinkDelayMeasures == 1)
+        #expect(midSnap.setlist[0].cueNextSongSection)
+
+        // Switching to Overlap clears continuePad & continueClick, and ignores unavailable setSongContinuePad
+        try send("{\"type\":\"setSongTransition\",\"songIndex\":0,\"transitionType\":\"Overlap\"}")
+        #expect(engine.currentSetlist.songs[0].transitionType == .overlap)
+        #expect(!engine.currentSetlist.songs[0].continuePad)
+        #expect(!engine.currentSetlist.songs[0].continueClick)
+
+        try send("{\"type\":\"setSongContinuePad\",\"songIndex\":0,\"boolValue\":true}")
+        #expect(!engine.currentSetlist.songs[0].continuePad)
+
+        // Last song supports Stay In Song + Continue Pad
+        try send("{\"type\":\"setSongTransition\",\"songIndex\":1,\"transitionType\":\"Stay In Song\"}")
+        try send("{\"type\":\"setSongContinuePad\",\"songIndex\":1,\"boolValue\":true}")
+        #expect(engine.currentSetlist.songs[1].transitionType == .stayInSong)
+        #expect(engine.currentSetlist.songs[1].continuePad)
+
+        // 3. Console HTML markers & security invariants
+        let consoleHTML = RemoteControlServer.buildRemoteWebClientHTML(cspNonce: "transNonce")
+        #expect(consoleHTML.contains("<script nonce=\"transNonce\">"))
+        #expect(consoleHTML.contains(".song-card-key"))
+        #expect(consoleHTML.contains(".transition-badge-btn"))
+        #expect(consoleHTML.contains("id=\"transitionPopover\""))
+        #expect(!consoleHTML.contains(".innerHTML"))
+        #expect(!consoleHTML.contains("type=\"range\""))
+        let inlineEventRegex = try NSRegularExpression(
+            pattern: "\\son(click|input|change|keydown|pointerdown|pointerup|pointercancel|dblclick)\\s*=",
+            options: [.caseInsensitive]
+        )
+        let range = NSRange(location: 0, length: (consoleHTML as NSString).length)
+        #expect(inlineEventRegex.firstMatch(in: consoleHTML, options: [], range: range) == nil)
+    }
+
+    @Test
+    @MainActor
+    func remoteConsoleEnabledMIDICuesAndOfflineOverlayHTML() throws {
+        let savedDisabledBuses = MIDICueEngine.shared.disabledBuses
+        defer { MIDICueEngine.shared.disabledBuses = savedDisabledBuses }
+
+        let fm = FileManager.default
+        let padsRoot = fm.temporaryDirectory.appendingPathComponent("pb_remote_cues_pads_\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: padsRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: padsRoot) }
+
+        let suiteName = "com.peanutbutter.tests.remotecues.\(UUID().uuidString)"
+        let isolatedDefaults = try #require(UserDefaults(suiteName: suiteName))
+        let lastSessionBackup = UserDefaults.standard.object(forKey: "Playback_LastSessionPath")
+        UserDefaults.standard.removeObject(forKey: "Playback_LastSessionPath")
+        defer {
+            isolatedDefaults.removePersistentDomain(forName: suiteName)
+            if let v = lastSessionBackup {
+                UserDefaults.standard.set(v, forKey: "Playback_LastSessionPath")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "Playback_LastSessionPath")
+            }
+        }
+
+        let padLib = PadLibraryManager(customPadsDirectoryOverride: padsRoot)
+        let engine = MultitrackAudioEngine()
+        engine.cancelAllSessionBackgroundTasks()
+        defer { engine.clearAllTracks() }
+
+        let cueLyrics = MIDICue(
+            time: 2.0,
+            bus: .lyrics,
+            messageType: .note,
+            primaryValue: 19,
+            secondaryValue: 5,
+            cueDescription: "Slide 1"
+        )
+        let cueLights = MIDICue(
+            time: 6.0,
+            bus: .lights1,
+            messageType: .note,
+            primaryValue: 24,
+            secondaryValue: 100
+        )
+        let autoPoint = AutomationPoint(
+            time: 4.0,
+            name: "Bridge Swell",
+            transitionBeats: 4,
+            descriptionText: "Mute acoustic guitar",
+            padActive: true
+        )
+        let dirCue = DirectionalCue(time: 3.0, label: "Build")
+        let smpte = SMPTECue(
+            time: 1.0,
+            timeStartHours: 1,
+            timeStartMinutes: 2,
+            timeStartSeconds: 3,
+            timeStartFrames: 4
+        )
+        let song = Song(
+            title: "Cue Test Song",
+            artist: "Band",
+            bpm: 120.0,
+            musicalKey: "C",
+            sections: [SongSection(name: "Verse 1", startTime: 0.0, duration: 10.0)],
+            midiCues: [cueLights, cueLyrics],
+            directionalCues: [dirCue],
+            automationPoints: [autoPoint],
+            smpteCue: smpte
+        )
+        engine.currentSetlist = Setlist(name: "Cue Set", songs: [song])
+        engine.currentSongIndex = 0
+        engine.loadSong(song)
+        let savedSMPTE = engine.isSMPTEEnabled
+        defer { engine.isSMPTEEnabled = savedSMPTE }
+        engine.isSMPTEEnabled = false
+
+        let server = RemoteControlServer(engine: engine, userDefaults: isolatedDefaults, padLibrary: padLib)
+        server.attach(to: engine)
+
+        // All buses enabled -> both cues included & sorted by time
+        MIDICueEngine.shared.setBusEnabled(.lyrics, enabled: true)
+        MIDICueEngine.shared.setBusEnabled(.lights1, enabled: true)
+        let snapAll = try #require(server.buildStateSnapshot())
+        #expect(snapAll.midiCues.count == 2)
+        #expect(snapAll.midiCues[0].bus == MIDIBus.lyrics.rawValue)
+        #expect(snapAll.midiCues[0].colorHex == "#F7941D")
+        #expect(snapAll.midiCues[0].time == 2.0)
+        #expect(snapAll.midiCues[0].label.contains("Slide 1"))
+        #expect(snapAll.midiCues[1].bus == MIDIBus.lights1.rawValue)
+        #expect(snapAll.midiCues[1].colorHex == "#FFF067")
+        #expect(snapAll.midiCues[1].time == 6.0)
+
+        // Disable Lyrics bus -> only Lights 1 remains
+        MIDICueEngine.shared.setBusEnabled(.lyrics, enabled: false)
+        let snapNoLyrics = try #require(server.buildStateSnapshot())
+        #expect(snapNoLyrics.midiCues.count == 1)
+        #expect(snapNoLyrics.midiCues[0].bus == MIDIBus.lights1.rawValue)
+
+        // Re-enable Lyrics bus -> both return
+        MIDICueEngine.shared.setBusEnabled(.lyrics, enabled: true)
+        let snapRestored = try #require(server.buildStateSnapshot())
+        #expect(snapRestored.midiCues.count == 2)
+
+        // Automation, Directional, and SMPTE lane markers
+        #expect(snapRestored.automationPoints.count == 1)
+        let ap = snapRestored.automationPoints[0]
+        #expect(ap.name == "Bridge Swell")
+        #expect(ap.time == 4.0)
+        #expect(abs(ap.durationSeconds - 2.0) < 0.001)
+        #expect(ap.detail == "4 Beats (1 Bar)")
+        #expect(ap.description == "Mute acoustic guitar")
+
+        #expect(snapRestored.directionalCues.count == 1)
+        #expect(snapRestored.directionalCues[0].label == "Build")
+        #expect(snapRestored.directionalCues[0].time == 3.0)
+
+        #expect(snapRestored.smpteCue == nil)
+        engine.isSMPTEEnabled = true
+        let snapWithSMPTE = try #require(server.buildStateSnapshot())
+        let smpteInfo = try #require(snapWithSMPTE.smpteCue)
+        #expect(smpteInfo.time == 1.0)
+        #expect(smpteInfo.timeStart == "01:02:03:04")
+
+        // HTML markers, JS syntax, and security invariants for Console, Classic & Simple
+        let consoleHTML = RemoteControlServer.buildRemoteWebClientHTML(cspNonce: "cueConsoleNonce")
+        let classicHTML = RemoteControlServer.buildClassicRemoteWebClientHTML(cspNonce: "cueClassicNonce")
+        let simpleHTML = RemoteControlServer.buildSimpleRemoteWebClientHTML(cspNonce: "cueSimpleNonce")
+        #expect(consoleHTML.contains("id=\"midiCueTooltip\""))
+        let inlineEventRegex = try NSRegularExpression(
+            pattern: "\\son(click|input|change|keydown|pointerdown|pointerup|pointercancel|dblclick)\\s*=",
+            options: [.caseInsensitive]
+        )
+        for (label, html, nonce) in [
+            ("console", consoleHTML, "cueConsoleNonce"),
+            ("classic", classicHTML, "cueClassicNonce"),
+            ("simple", simpleHTML, "cueSimpleNonce")
+        ] {
+            #expect(html.contains("id=\"offlineOverlay\""), "\(label) missing offlineOverlay")
+            #expect(html.contains("PeanutButter Remote is Offline"), "\(label) missing offline warning copy")
+            #expect(html.contains("id=\"offlineRetryBtn\""), "\(label) missing offlineRetryBtn")
+            #expect(!html.contains(".innerHTML"), "\(label) must not use .innerHTML")
+            #expect(!html.contains("type=\"range\""), "\(label) must not use range inputs")
+            let r = NSRange(location: 0, length: (html as NSString).length)
+            #expect(inlineEventRegex.firstMatch(in: html, options: [], range: r) == nil, "\(label) has inline event handler")
+
+            let scriptOpen = "<script nonce=\"\(nonce)\">"
+            let openRange = try #require(html.range(of: scriptOpen))
+            let closeRange = try #require(html.range(of: "</script>", range: openRange.upperBound..<html.endIndex))
+            let jsSource = String(html[openRange.upperBound..<closeRange.lowerBound])
+            let jsContext = try #require(JSContext())
+            let jsScript = try #require(JSStringCreateWithUTF8CString(jsSource))
+            defer { JSStringRelease(jsScript) }
+            var syntaxException: JSValueRef? = nil
+            let isValidJS = JSCheckScriptSyntax(jsContext.jsGlobalContextRef, jsScript, nil, 0, &syntaxException)
+            let exceptionDetail: String = {
+                guard let ex = syntaxException, let val = JSValue(jsValueRef: ex, in: jsContext) else { return "" }
+                return val.toString() ?? ""
+            }()
+            #expect(isValidJS && syntaxException == nil, "\(label) JS syntax error: \(exceptionDetail)")
+        }
     }
 
     @Test

@@ -460,8 +460,11 @@ public struct SavedArrangement: Identifiable, Hashable, Sendable, Codable {
     public var clickGuideState: ArrangementClickGuideState?
     public var padTransitionState: ArrangementPadTransitionState?
     public var hasCustomMIDICues: Bool?
+    public var proPresenterCues: [ProPresenterCue]
+    public var hasCustomProPresenterCues: Bool?
 
     public var usesCustomMIDICues: Bool { hasCustomMIDICues ?? false }
+    public var usesCustomProPresenterCues: Bool { hasCustomProPresenterCues ?? false }
     
     public init(
         id: UUID = UUID(),
@@ -477,7 +480,9 @@ public struct SavedArrangement: Identifiable, Hashable, Sendable, Codable {
         preserveVocalFormants: Bool? = nil,
         clickGuideState: ArrangementClickGuideState? = nil,
         padTransitionState: ArrangementPadTransitionState? = nil,
-        hasCustomMIDICues: Bool? = nil
+        hasCustomMIDICues: Bool? = nil,
+        proPresenterCues: [ProPresenterCue] = [],
+        hasCustomProPresenterCues: Bool? = nil
     ) {
         self.id = id
         self.name = name
@@ -493,12 +498,14 @@ public struct SavedArrangement: Identifiable, Hashable, Sendable, Codable {
         self.clickGuideState = clickGuideState
         self.padTransitionState = padTransitionState
         self.hasCustomMIDICues = hasCustomMIDICues
+        self.proPresenterCues = proPresenterCues
+        self.hasCustomProPresenterCues = hasCustomProPresenterCues
     }
     
     enum CodingKeys: String, CodingKey {
         case id, name, sections, midiCues, directionalCues, automationPoints, smpteCue
         case trackMixStates, transposeSemitones, bpm, preserveVocalFormants, clickGuideState, padTransitionState
-        case hasCustomMIDICues
+        case hasCustomMIDICues, proPresenterCues, hasCustomProPresenterCues
     }
     
     public init(from decoder: Decoder) throws {
@@ -517,6 +524,8 @@ public struct SavedArrangement: Identifiable, Hashable, Sendable, Codable {
         self.clickGuideState = try container.decodeIfPresent(ArrangementClickGuideState.self, forKey: .clickGuideState)
         self.padTransitionState = try container.decodeIfPresent(ArrangementPadTransitionState.self, forKey: .padTransitionState)
         self.hasCustomMIDICues = try container.decodeIfPresent(Bool.self, forKey: .hasCustomMIDICues)
+        self.proPresenterCues = try container.decodeIfPresent([ProPresenterCue].self, forKey: .proPresenterCues) ?? []
+        self.hasCustomProPresenterCues = try container.decodeIfPresent(Bool.self, forKey: .hasCustomProPresenterCues)
     }
 }
 

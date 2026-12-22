@@ -299,7 +299,14 @@ public final class PadPlayerEngine: ObservableObject, @unchecked Sendable {
 
         let fmt = processingFormat ?? AVAudioFormat(standardFormatWithSampleRate: 44100.0, channels: 2)!
         
-        guard let rawBuffer = PadLibraryManager.shared.getPadBuffer(for: normKey, packId: resolvedPack, format: fmt) else {
+        guard let rawBuffer = PadLibraryManager.shared.padBufferOrTriggerAsyncDownload(
+            for: normKey,
+            packId: resolvedPack,
+            format: fmt,
+            onReady: { [weak self] readyBuf in
+                self?.swapInMaterializedPadBuffer(readyBuf, expectedPackId: resolvedPack, expectedKey: normKey)
+            }
+        ) else {
             print("PadPlayerEngine: Failed to load sample for key \(normKey)")
             return
         }
@@ -405,7 +412,14 @@ public final class PadPlayerEngine: ObservableObject, @unchecked Sendable {
         os_unfair_lock_unlock(&lock)
         
         let fmt = processingFormat ?? AVAudioFormat(standardFormatWithSampleRate: 44100.0, channels: 2)!
-        guard let rawBuffer = PadLibraryManager.shared.getPadBuffer(for: normKey, packId: resolvedPack, format: fmt) else {
+        guard let rawBuffer = PadLibraryManager.shared.padBufferOrTriggerAsyncDownload(
+            for: normKey,
+            packId: resolvedPack,
+            format: fmt,
+            onReady: { [weak self] readyBuf in
+                self?.swapInMaterializedPadBuffer(readyBuf, expectedPackId: resolvedPack, expectedKey: normKey)
+            }
+        ) else {
             return
         }
         let buffer = bufferWithMicroEdgeFades(rawBuffer)
@@ -450,7 +464,14 @@ public final class PadPlayerEngine: ObservableObject, @unchecked Sendable {
         os_unfair_lock_unlock(&lock)
         
         let fmt = processingFormat ?? AVAudioFormat(standardFormatWithSampleRate: 44100.0, channels: 2)!
-        guard let rawBuffer = PadLibraryManager.shared.getPadBuffer(for: curKey, packId: targetPack, format: fmt) else {
+        guard let rawBuffer = PadLibraryManager.shared.padBufferOrTriggerAsyncDownload(
+            for: curKey,
+            packId: targetPack,
+            format: fmt,
+            onReady: { [weak self] readyBuf in
+                self?.swapInMaterializedPadBuffer(readyBuf, expectedPackId: targetPack, expectedKey: curKey)
+            }
+        ) else {
             return
         }
         let buffer = bufferWithMicroEdgeFades(rawBuffer)
@@ -475,6 +496,34 @@ public final class PadPlayerEngine: ObservableObject, @unchecked Sendable {
         _ = displacedNext
         ensureHousekeepingTimerOnMain()
         syncUIStateAndDrainRetiredBuffers()
+    }
+
+    /// Smoothly crossfades in a freshly materialized cloud pad buffer ONLY if the pad is still
+    /// actively playing the exact `(packId, key)` that triggered the download.
+    internal func swapInMaterializedPadBuffer(_ rawBuffer: AVAudioPCMBuffer, expectedPackId: String, expectedKey: String) {
+        let buffer = bufferWithMicroEdgeFades(rawBuffer)
+        os_unfair_lock_lock(&lock)
+        guard renderIsPlaying, !isFadingOut, renderActivePackId == expectedPackId, renderActiveKey == expectedKey else {
+            os_unfair_lock_unlock(&lock)
+            return
+        }
+        let displacedNext = nextBuffer
+        nextBuffer = buffer
+        nextBufferLength = Int64(buffer.frameLength)
+        if let ch = buffer.floatChannelData {
+            nextDataL = ch[0]
+            nextDataR = buffer.format.channelCount > 1 ? ch[1] : ch[0]
+        } else {
+            nextDataL = nil
+            nextDataR = nil
+        }
+        nextFrame = 0
+        activeKeyCrossfadeSeconds = Self.defaultKeyCrossfadeSeconds
+        isKeyCrossfading = true
+        keyCrossfadeProgress = 0.0
+        os_unfair_lock_unlock(&lock)
+        _ = displacedNext
+        ensureHousekeepingTimerOnMain()
     }
 
     /// Updates `activePackId` after a custom pad pack is renamed on disk without interrupting playback.

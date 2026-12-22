@@ -419,4 +419,103 @@ struct ChartWorkflowAssistantTests {
         #expect(resolved[0].chartSection?.id == inst1Chart.id)
         #expect(resolved[1].chartSection?.id == inst2Chart.id)
     }
+
+    @MainActor
+    @Test func syncLibraryChartsAcrossSetlistsMatchesBySourceSongIdAndMultiVariantSidecars() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("CrossSetlistChartSync-\(UUID().uuidString)", isDirectory: true)
+        let cloudSongsDir = tempRoot.appendingPathComponent("CloudSongs", isDirectory: true)
+        let localSongsDir = tempRoot.appendingPathComponent("LocalSongs", isDirectory: true)
+        try fm.createDirectory(at: cloudSongsDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: localSongsDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let canonicalSongId = UUID()
+        let pkgURL = cloudSongsDir.appendingPathComponent("O Come Emmanuel.pbsong", isDirectory: true)
+        try fm.createDirectory(at: pkgURL, withIntermediateDirectories: true)
+
+        let secVerse = SongSection(name: "Verse 1", startTime: 0.0, audioStartTime: 0.0, duration: 16.0)
+        var oldChart = ChordProParser.parse("{title: O Come Emmanuel}\n{key: Em}\n{c: Verse 1}\n[Em]Old lyric\n", defaultTitle: "O Come Emmanuel", defaultKey: "Em")
+        oldChart.refreshRevisionHash()
+
+        let baseSongMeta = SongPackageMetadata(
+            id: canonicalSongId,
+            title: "O Come Emmanuel",
+            artist: "Traditional",
+            bpm: 69.0,
+            originalBPM: 69.0,
+            timeSignatureNumerator: 4,
+            timeSignatureDenominator: 4,
+            musicalKey: "Em",
+            transposeSemitones: 0,
+            sections: [secVerse],
+            tracks: [],
+            chart: oldChart,
+            chartsUpdatedAt: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try enc.encode(baseSongMeta).write(to: pkgURL.appendingPathComponent("song.json"))
+
+        // Set A edits the chart and persists multi-variant ChordPro + PDF to Cloud Songs
+        var updatedChordPro = ChordProParser.parse("{title: O Come Emmanuel}\n{key: Em}\n{c: Verse 1}\n[Em]Fixed chord chart\n", defaultTitle: "O Come Emmanuel", defaultKey: "Em")
+        updatedChordPro.refreshRevisionHash()
+        let pdfBytes = Data("%PDF-1.4\n%%EOF\n".utf8)
+        let vChordPro = SongChartVariant(name: "ChordPro", instrumentRole: .chordChart, chart: updatedChordPro, isDefault: true)
+        let vPdf = SongChartVariant(
+            name: "Lead Sheet (PDF)",
+            instrumentRole: .vocals,
+            chart: SongChart(title: "O Come Emmanuel", baseKey: "Em", sourceFormat: .pdf, sections: []),
+            pdfData: pdfBytes,
+            isDefault: false
+        )
+
+        var setASong = Song(
+            title: "O Come Emmanuel",
+            artist: "Traditional",
+            bpm: 69.0,
+            musicalKey: "Em",
+            sections: [secVerse],
+            chartVariants: [vChordPro, vPdf],
+            chartsUpdatedAt: Date(timeIntervalSince1970: 1_700_000_500)
+        )
+        setASong.sourceSongId = canonicalSongId
+        setASong.normalizeChartVariants()
+
+        let updatedLocs = LibraryBrowserManager.shared.persistSongChartsToExistingLibraries(
+            song: setASong,
+            cloudSongsDirOverride: cloudSongsDir,
+            localSongsDirOverride: localSongsDir
+        )
+        #expect(updatedLocs == ["Cloud"])
+
+        // Set B has the SAME canonical song linked via sourceSongId, but with a DIFFERENT display title
+        var setBSong = Song(
+            title: "O Come O Come Emmanuel (Live)",
+            artist: "Traditional",
+            bpm: 69.0,
+            musicalKey: "Em",
+            sections: [secVerse],
+            chart: oldChart,
+            chartsUpdatedAt: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+        setBSong.sourceSongId = canonicalSongId
+        setBSong.normalizeChartVariants()
+
+        let engineB = MultitrackAudioEngine()
+        engineB.currentSetlist = Setlist(name: "Set B", songs: [setBSong])
+        engineB.currentSongIndex = 0
+        engineB.currentSong = setBSong
+
+        engineB.syncLibraryArrangementsForCurrentSetlist(
+            cloudSongsDirOverride: cloudSongsDir,
+            localSongsDirOverride: localSongsDir
+        )
+
+        let syncedVariants = engineB.currentSetlist.songs[0].resolvedChartVariants
+        #expect(syncedVariants.count == 2)
+        #expect(syncedVariants.first(where: { $0.isDefault })?.chart.sections.first?.lines.first?.plainLyrics == "Fixed chord chart")
+        #expect(syncedVariants.first(where: { $0.name == "Lead Sheet (PDF)" })?.pdfData == pdfBytes)
+        #expect(engineB.currentSong.chart?.sections.first?.lines.first?.plainLyrics == "Fixed chord chart")
+    }
 }

@@ -27,6 +27,35 @@ public struct SongLibraryItem: Identifiable {
     public let modifiedDate: Date
     public let source: LibrarySource
     public let isDownloaded: Bool
+    public let songId: UUID?
+
+    public init(
+        id: URL,
+        url: URL,
+        title: String,
+        artist: String,
+        bpm: Double,
+        musicalKey: String,
+        duration: TimeInterval,
+        artwork: NSImage?,
+        modifiedDate: Date,
+        source: LibrarySource,
+        isDownloaded: Bool,
+        songId: UUID? = nil
+    ) {
+        self.id = id
+        self.url = url
+        self.title = title
+        self.artist = artist
+        self.bpm = bpm
+        self.musicalKey = musicalKey
+        self.duration = duration
+        self.artwork = artwork
+        self.modifiedDate = modifiedDate
+        self.source = source
+        self.isDownloaded = isDownloaded
+        self.songId = songId
+    }
 
     public var formattedDuration: String {
         let total = max(0, Int(duration.rounded()))
@@ -119,6 +148,13 @@ public final class LibraryBrowserManager: ObservableObject {
 
     private nonisolated static let cloudPathDefaultsKey = "Playback_CloudLibraryPath"
     private nonisolated static let cloudBookmarkDefaultsKey = "Playback_CloudLibraryBookmark"
+    private nonisolated static let autoEvictPastCloudSetlistsEnabledKey = "PB_AutoEvictPastCloudSetlistsEnabled"
+    private nonisolated static let autoEvictPastCloudSetlistsDaysKey = "PB_AutoEvictPastCloudSetlistsDays"
+    private nonisolated static let cloudSetlistAccessDatesKey = "PB_CloudSetlistAccessDates"
+    private nonisolated static let lastAutoEvictDateKey = "PB_LastAutoEvictPastSetlistsDate"
+    private nonisolated static let lastAutoEvictSummaryKey = "PB_LastAutoEvictPastSetlistsSummary"
+    public static let autoEvictRetentionDayOptions: [Int] = [3, 7, 14, 30, 60, 90]
+    private nonisolated static let autoEvictMinIntervalSeconds: TimeInterval = 43_200 // 12 hours
     private let metadataWriteQueue = DispatchQueue(label: "com.peanutbutter.library-metadata-write", qos: .userInitiated)
 
     @Published public private(set) var songs: [SongLibraryItem] = []
@@ -129,9 +165,30 @@ public final class LibraryBrowserManager: ObservableObject {
     @Published public private(set) var cloudSyncWarning: String? = nil
     @Published public private(set) var isSyncingJellyFolder: Bool = false
     @Published public private(set) var jellySyncStatusMessage: String? = nil
+    @Published public private(set) var cloudSongsRevision: UInt64 = 0
+    @Published public var autoEvictPastCloudSetlistsEnabled: Bool = false {
+        didSet {
+            UserDefaults.standard.set(autoEvictPastCloudSetlistsEnabled, forKey: Self.autoEvictPastCloudSetlistsEnabledKey)
+        }
+    }
+    @Published public var autoEvictPastCloudSetlistsDays: Int = 14 {
+        didSet {
+            let clamped = max(1, autoEvictPastCloudSetlistsDays)
+            if clamped != autoEvictPastCloudSetlistsDays {
+                autoEvictPastCloudSetlistsDays = clamped
+                return
+            }
+            UserDefaults.standard.set(clamped, forKey: Self.autoEvictPastCloudSetlistsDaysKey)
+        }
+    }
+    @Published public private(set) var isAutoEvictingPastSetlists: Bool = false
+    @Published public private(set) var lastAutoEvictSummary: String? = nil
+    public var activeSessionProtectedIdsProvider: (() -> (songIds: Set<UUID>, trackIds: Set<UUID>))? = nil
+    private var cloudSetlistAccessDates: [String: Date] = [:]
+    private var lastAutoEvictDate: Date? = nil
 
     private var activeSecurityScopedCloudURL: URL? = nil
-    private var cloudSongsWatcher: DispatchSourceFileSystemObject?
+    private var cloudSongsFSEventWatcher: RecursiveDirectoryFSEventWatcher?
     private var cloudSetlistsFSEventWatcher: RecursiveDirectoryFSEventWatcher?
     private var watcherDebounceWorkItem: DispatchWorkItem?
     private var cloudSetlistPollTimer: Timer?
@@ -146,47 +203,89 @@ public final class LibraryBrowserManager: ObservableObject {
     private final class SetlistPackageCache: @unchecked Sendable {
         struct Entry {
             let modDate: Date
-            let isDownloaded: Bool
             let hasCloudUpdate: Bool
             let source: LibrarySource
-            let item: SetlistLibraryItem
+            let meta: SessionPackageMetadata
+            let artworks: [NSImage]
+            let name: String
+            let songCount: Int
+            let formattedDate: String
+            let formattedDuration: String
+            let effectiveScheduledDate: Date
+            let rootIsDownloadedAtCacheTime: Bool
         }
 
         private let lock = NSLock()
         private var entries: [URL: Entry] = [:]
 
-        func get(url: URL, modDate: Date, isDownloaded: Bool, hasCloudUpdate: Bool, source: LibrarySource) -> SetlistLibraryItem? {
+        func get(url: URL, modDate: Date, hasCloudUpdate: Bool, source: LibrarySource) -> Entry? {
             let key = url.standardizedFileURL
             lock.lock()
             defer { lock.unlock() }
             guard let entry = entries[key] else { return nil }
             guard entry.modDate == modDate,
-                  entry.isDownloaded == isDownloaded,
                   entry.hasCloudUpdate == hasCloudUpdate,
                   entry.source == source else {
                 return nil
             }
-            // If a cloud setlist previously had undownloaded stems while its root was present, allow re-checking stem status.
-            if source == .cloud && isDownloaded && !entry.item.isDownloaded {
-                return nil
-            }
-            return entry.item
+            return entry
         }
 
-        func set(url: URL, modDate: Date, isDownloaded: Bool, hasCloudUpdate: Bool, source: LibrarySource, item: SetlistLibraryItem) {
+        func set(url: URL, entry: Entry) {
             let key = url.standardizedFileURL
             lock.lock()
             defer { lock.unlock() }
             if entries.count > 200 {
                 entries.removeAll()
             }
-            entries[key] = Entry(
-                modDate: modDate,
-                isDownloaded: isDownloaded,
-                hasCloudUpdate: hasCloudUpdate,
-                source: source,
-                item: item
-            )
+            entries[key] = entry
+        }
+
+        func invalidate(url: URL) {
+            let key = url.standardizedFileURL
+            lock.lock()
+            entries.removeValue(forKey: key)
+            lock.unlock()
+        }
+
+        func invalidateAll() {
+            lock.lock()
+            entries.removeAll()
+            lock.unlock()
+        }
+    }
+
+    private final class SongPackageCache: @unchecked Sendable {
+        struct Entry {
+            let modDate: Date
+            let source: LibrarySource
+            let meta: SongPackageMetadata
+            let artwork: NSImage?
+            let duration: TimeInterval
+        }
+
+        private let lock = NSLock()
+        private var entries: [URL: Entry] = [:]
+
+        func get(url: URL, modDate: Date, source: LibrarySource) -> Entry? {
+            let key = url.standardizedFileURL
+            lock.lock()
+            defer { lock.unlock() }
+            guard let entry = entries[key] else { return nil }
+            guard entry.modDate == modDate, entry.source == source else {
+                return nil
+            }
+            return entry
+        }
+
+        func set(url: URL, entry: Entry) {
+            let key = url.standardizedFileURL
+            lock.lock()
+            defer { lock.unlock() }
+            if entries.count > 400 {
+                entries.removeAll()
+            }
+            entries[key] = entry
         }
 
         func invalidate(url: URL) {
@@ -204,12 +303,27 @@ public final class LibraryBrowserManager: ObservableObject {
     }
 
     private nonisolated static let setlistPackageCache = SetlistPackageCache()
+    private nonisolated static let songPackageCache = SongPackageCache()
+    private nonisolated static let cloudCoordinationQueue = DispatchQueue(
+        label: "com.peanutbutter.cloud-file-coordination",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+    private nonisolated static let cloudCoordinationSemaphore = DispatchSemaphore(value: 6)
 
     public nonisolated static func invalidateSetlistPackageCache(for url: URL? = nil) {
         if let url = url {
             setlistPackageCache.invalidate(url: url)
         } else {
             setlistPackageCache.invalidateAll()
+        }
+    }
+
+    public nonisolated static func invalidateSongPackageCache(for url: URL? = nil) {
+        if let url = url {
+            songPackageCache.invalidate(url: url)
+        } else {
+            songPackageCache.invalidateAll()
         }
     }
 
@@ -307,10 +421,58 @@ public final class LibraryBrowserManager: ObservableObject {
         cloudRootDirectory?.appendingPathComponent("GuideSamples", isDirectory: true)
     }
 
+    public struct OfflineDownloadStatus: Equatable, Sendable {
+        public let progress: Double?
+        public let detail: String
+    }
+
+    private final class CancelledURLTracker: @unchecked Sendable {
+        private let lock = NSLock()
+        private var urls: Set<URL> = []
+        func insert(_ url: URL) {
+            lock.lock(); urls.insert(url.standardizedFileURL); lock.unlock()
+        }
+        func remove(_ url: URL) {
+            lock.lock(); urls.remove(url.standardizedFileURL); lock.unlock()
+        }
+        func contains(_ url: URL) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            return urls.contains(url.standardizedFileURL)
+        }
+    }
+
+    @Published public private(set) var activeOfflineDownloads: [URL: OfflineDownloadStatus] = [:]
+    private var offlineDownloadTasks: [URL: Task<Void, Never>] = [:]
+    private nonisolated let cancelledOfflineDownloads = CancelledURLTracker()
+
     private init() {
+        loadAutoEvictPreferences()
         ensureDefaultDirectoriesExist()
         migrateLegacyMusicLibraryIfNeeded()
         restoreCloudLibraryFolder()
+        let stemCacheDir = PlaybackFileManager.shared.stemCacheDirectory
+        let localSetlistsDir = setlistsDirectory
+        let localSongsDir = songsDirectory
+        Task.detached(priority: .background) {
+            var activeSongIds = Set<UUID>()
+            if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+                let autoSaveURL = appSupport.appendingPathComponent("PeanutButter/AutoSaveSession.pbsession")
+                if let autoMeta = Self.readSessionMetadata(at: autoSaveURL) {
+                    for song in autoMeta.songEntries {
+                        activeSongIds.insert(song.id)
+                        if let srcId = song.sourceSongId {
+                            activeSongIds.insert(srcId)
+                        }
+                    }
+                }
+            }
+            _ = Self.pruneStaleCloudTransposedCaches(
+                stemCacheDir: stemCacheDir,
+                localSetlistsDir: localSetlistsDir,
+                localSongsDir: localSongsDir,
+                activeSetlistSongIds: activeSongIds
+            )
+        }
         NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
             object: nil,
@@ -319,13 +481,139 @@ public final class LibraryBrowserManager: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self = self,
                       !self.isPlaybackActive,
-                      self.needsDeferredSetlistRefresh,
                       self.isCloudConnected,
                       !self.isSetlistScanInFlight else { return }
-                self.needsDeferredSetlistRefresh = false
-                self.refreshSetlists()
+                if self.needsDeferredSetlistRefresh {
+                    self.needsDeferredSetlistRefresh = false
+                    self.refreshSetlists()
+                    self.refreshSongs()
+                } else {
+                    self.runAutoEvictPastCloudSetlistsIfNeeded(force: false)
+                }
             }
         }
+    }
+
+    private func loadAutoEvictPreferences() {
+        let defaults = UserDefaults.standard
+        autoEvictPastCloudSetlistsEnabled = defaults.bool(forKey: Self.autoEvictPastCloudSetlistsEnabledKey)
+        let savedDays = defaults.integer(forKey: Self.autoEvictPastCloudSetlistsDaysKey)
+        autoEvictPastCloudSetlistsDays = savedDays >= 1 ? savedDays : 14
+        if let rawDates = defaults.dictionary(forKey: Self.cloudSetlistAccessDatesKey) {
+            var parsed: [String: Date] = [:]
+            for (k, v) in rawDates {
+                if let ts = v as? TimeInterval {
+                    parsed[k] = Date(timeIntervalSince1970: ts)
+                } else if let num = v as? NSNumber {
+                    parsed[k] = Date(timeIntervalSince1970: num.doubleValue)
+                }
+            }
+            cloudSetlistAccessDates = parsed
+        }
+        if defaults.object(forKey: Self.lastAutoEvictDateKey) != nil {
+            let ts = defaults.double(forKey: Self.lastAutoEvictDateKey)
+            if ts > 0 {
+                lastAutoEvictDate = Date(timeIntervalSince1970: ts)
+            }
+        }
+        lastAutoEvictSummary = defaults.string(forKey: Self.lastAutoEvictSummaryKey)
+    }
+
+    public nonisolated static func cloudSetlistAccessKey(for url: URL) -> String {
+        url.lastPathComponent.lowercased()
+    }
+
+    public func recordCloudSetlistAccess(at url: URL, now: Date = Date()) {
+        guard Self.isURLInCloudLibrary(url),
+              url.pathExtension.lowercased() == "pbsession" else { return }
+        let key = Self.cloudSetlistAccessKey(for: url)
+        cloudSetlistAccessDates[key] = now
+        persistCloudSetlistAccessDates()
+    }
+
+    public func clearCloudSetlistAccess(for urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        var changed = false
+        for url in urls {
+            let key = Self.cloudSetlistAccessKey(for: url)
+            if cloudSetlistAccessDates.removeValue(forKey: key) != nil {
+                changed = true
+            }
+        }
+        if changed {
+            persistCloudSetlistAccessDates()
+        }
+    }
+
+    public func clearAllCloudSetlistAccessDates() {
+        guard !cloudSetlistAccessDates.isEmpty else { return }
+        cloudSetlistAccessDates.removeAll()
+        persistCloudSetlistAccessDates()
+    }
+
+    private func persistCloudSetlistAccessDates() {
+        let raw = cloudSetlistAccessDates.mapValues { $0.timeIntervalSince1970 }
+        UserDefaults.standard.set(raw, forKey: Self.cloudSetlistAccessDatesKey)
+    }
+
+    /// Pure eligibility filter for automatic past-date Cloud setlist eviction.
+    /// Upcoming and today's setlists are never eligible. Opening or downloading an older setlist
+    /// resets its `retentionDays` clock via `lastAccessDatesByKey`.
+    public nonisolated static func eligiblePastCloudSetlistsForEviction(
+        from items: [SetlistLibraryItem],
+        retentionDays: Int,
+        activeCloudSetlistURL: URL?,
+        autoSaveAssociatedCloudURL: URL?,
+        activeOfflineDownloadURLs: Set<URL>,
+        lastAccessDatesByKey: [String: Date],
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> [SetlistLibraryItem] {
+        guard retentionDays >= 1 else { return [] }
+        let startOfToday = calendar.startOfDay(for: now)
+        guard let cutoffDate = calendar.date(byAdding: .day, value: -retentionDays, to: startOfToday) else {
+            return []
+        }
+        let activeStd = activeCloudSetlistURL?.standardizedFileURL
+        let autoSaveStd = autoSaveAssociatedCloudURL?.standardizedFileURL
+        let downloadStdSet = Set(activeOfflineDownloadURLs.map(\.standardizedFileURL))
+
+        return items.filter { item in
+            guard item.source == .cloud, item.isDownloaded else { return false }
+            let stdURL = item.url.standardizedFileURL
+            if stdURL == activeStd || stdURL == autoSaveStd { return false }
+            if downloadStdSet.contains(stdURL) { return false }
+
+            let setlistDate = item.scheduledDate ?? item.modifiedDate
+            // Upcoming and today's setlists are never automatically removed.
+            if setlistDate >= startOfToday { return false }
+            // Must be strictly older than startOfToday - retentionDays.
+            if setlistDate >= cutoffDate { return false }
+
+            let accessKey = cloudSetlistAccessKey(for: stdURL)
+            if let accessedAt = lastAccessDatesByKey[accessKey], accessedAt >= cutoffDate {
+                return false
+            }
+            return true
+        }
+    }
+
+    public var eligiblePastCloudSetlists: [SetlistLibraryItem] {
+        Self.eligiblePastCloudSetlistsForEviction(
+            from: setlists,
+            retentionDays: autoEvictPastCloudSetlistsDays,
+            activeCloudSetlistURL: activeCloudSetlistURL,
+            autoSaveAssociatedCloudURL: nil,
+            activeOfflineDownloadURLs: Set(activeOfflineDownloads.keys),
+            lastAccessDatesByKey: cloudSetlistAccessDates
+        )
+    }
+
+    public struct DeviceEvictionResult: Sendable {
+        public let processedSetlistCount: Int
+        public let freedSetlistCount: Int
+        public let freedLocalCacheBytes: Int64
+        public let evictedURLs: [URL]
     }
 
     public func setPlaybackActive(_ active: Bool) {
@@ -333,6 +621,7 @@ public final class LibraryBrowserManager: ObservableObject {
         if !active && needsDeferredSetlistRefresh && isCloudConnected && !isSetlistScanInFlight {
             needsDeferredSetlistRefresh = false
             refreshSetlists()
+            refreshSongs()
         }
     }
 
@@ -388,6 +677,9 @@ public final class LibraryBrowserManager: ObservableObject {
                 ensureCloudSubdirectoriesExist(at: resolved)
                 startCloudWatchers()
                 PlaybackFileManager.shared.migrateLegacyCloudStemsInBackground()
+                CustomSampleLibraryManager.shared.refreshPacks()
+                PadLibraryManager.shared.warmCloudPacksAsync()
+                CustomSampleLibraryManager.shared.warmCloudPacksAsync()
                 return
             }
         }
@@ -399,6 +691,9 @@ public final class LibraryBrowserManager: ObservableObject {
             ensureCloudSubdirectoriesExist(at: url)
             startCloudWatchers()
             PlaybackFileManager.shared.migrateLegacyCloudStemsInBackground()
+            CustomSampleLibraryManager.shared.refreshPacks()
+            PadLibraryManager.shared.warmCloudPacksAsync()
+            CustomSampleLibraryManager.shared.warmCloudPacksAsync()
         }
     }
 
@@ -431,6 +726,9 @@ public final class LibraryBrowserManager: ObservableObject {
         refreshSongs()
         refreshSetlists()
         PadLibraryManager.shared.reloadPacks()
+        CustomSampleLibraryManager.shared.refreshPacks()
+        PadLibraryManager.shared.warmCloudPacksAsync()
+        CustomSampleLibraryManager.shared.warmCloudPacksAsync()
     }
 
     public func disconnectCloudLibrary() {
@@ -444,11 +742,12 @@ public final class LibraryBrowserManager: ObservableObject {
         refreshSongs()
         refreshSetlists()
         PadLibraryManager.shared.reloadPacks()
+        CustomSampleLibraryManager.shared.refreshPacks()
     }
 
     private func ensureCloudSubdirectoriesExist(at root: URL) {
         let fm = FileManager.default
-        for sub in ["Songs", "Setlists", "Stems", "Pads"] {
+        for sub in ["Songs", "Setlists", "Stems", "Pads", "ClickSamples", "GuideSamples"] {
             try? fm.createDirectory(at: root.appendingPathComponent(sub, isDirectory: true), withIntermediateDirectories: true)
         }
     }
@@ -460,7 +759,16 @@ public final class LibraryBrowserManager: ObservableObject {
     private func startCloudWatchers() {
         stopCloudWatchers()
         if let songsDir = cloudSongsDirectory {
-            cloudSongsWatcher = makeWatcher(for: songsDir)
+            cloudSongsFSEventWatcher = RecursiveDirectoryFSEventWatcher(rootURL: songsDir) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self = self else { return }
+                    if self.isPlaybackActive {
+                        self.needsDeferredSetlistRefresh = true
+                        return
+                    }
+                    self.scheduleCloudRefresh(bumpCloudSongsRevision: true)
+                }
+            }
         }
         if let setlistsDir = cloudSetlistsDirectory {
             cloudSetlistsFSEventWatcher = RecursiveDirectoryFSEventWatcher(rootURL: setlistsDir) { [weak self] changedPaths in
@@ -494,17 +802,21 @@ public final class LibraryBrowserManager: ObservableObject {
                         }
                         return
                     }
-                    guard !self.isSetlistScanInFlight else { return }
-                    self.needsDeferredSetlistRefresh = false
-                    self.refreshSetlists()
+                    if !self.isSetlistScanInFlight {
+                        self.needsDeferredSetlistRefresh = false
+                        self.refreshSetlists()
+                    }
+                    if !self.isSongScanInFlight {
+                        self.refreshSongs()
+                    }
                 }
             }
         }
     }
 
     private func stopCloudWatchers() {
-        cloudSongsWatcher?.cancel()
-        cloudSongsWatcher = nil
+        cloudSongsFSEventWatcher?.stop()
+        cloudSongsFSEventWatcher = nil
         cloudSetlistsFSEventWatcher?.stop()
         cloudSetlistsFSEventWatcher = nil
         watcherDebounceWorkItem?.cancel()
@@ -520,30 +832,19 @@ public final class LibraryBrowserManager: ObservableObject {
         cloudSetlistPollTimer = nil
     }
 
-    private func makeWatcher(for directory: URL) -> DispatchSourceFileSystemObject? {
-        let fd = open(directory.path, O_EVTONLY)
-        guard fd >= 0 else { return nil }
-        let source = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: fd,
-            eventMask: [.write, .rename, .delete, .extend],
-            queue: DispatchQueue.main
-        )
-        source.setEventHandler { [weak self] in
-            self?.scheduleCloudRefresh()
-        }
-        source.setCancelHandler {
-            close(fd)
-        }
-        source.resume()
-        return source
-    }
-
-    private func scheduleCloudRefresh() {
+    private func scheduleCloudRefresh(bumpCloudSongsRevision: Bool = false) {
         watcherDebounceWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
+            Self.invalidateSongPackageCache(for: nil)
             self?.refreshSongs()
+            if bumpCloudSongsRevision {
+                self?.cloudSongsRevision &+= 1
+            }
             self?.refreshSetlists()
             PadLibraryManager.shared.reloadPacks()
+            CustomSampleLibraryManager.shared.refreshPacks()
+            PadLibraryManager.shared.warmCloudPacksAsync()
+            CustomSampleLibraryManager.shared.warmCloudPacksAsync()
         }
         watcherDebounceWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: item)
@@ -572,6 +873,7 @@ public final class LibraryBrowserManager: ObservableObject {
         activeSetlistFastCheckWorkItem = nil
         activeCloudSetlistURL = target
         if let target = target {
+            recordCloudSetlistAccess(at: target)
             let presenter = CloudSetlistFilePresenter(url: target) { [weak self] in
                 Task { @MainActor [weak self] in
                     self?.scheduleActiveCloudSetlistFastCheck()
@@ -673,8 +975,12 @@ public final class LibraryBrowserManager: ObservableObject {
             }
             let finalItems = combined
             await MainActor.run {
-                if Self.hasMeaningfulSongChanges(old: self.songs, new: finalItems) {
+                let changed = Self.hasMeaningfulSongChanges(old: self.songs, new: finalItems)
+                if changed {
                     self.songs = finalItems
+                    if cloudDir != nil {
+                        self.cloudSongsRevision &+= 1
+                    }
                 }
                 self.isSongScanInFlight = false
                 if self.isScanningSongs {
@@ -719,6 +1025,9 @@ public final class LibraryBrowserManager: ObservableObject {
                 if self.isScanningSetlists {
                     self.isScanningSetlists = false
                 }
+                if cloudDir != nil && finalWarning == nil {
+                    self.runAutoEvictPastCloudSetlistsIfNeeded(force: false)
+                }
             }
         }
     }
@@ -736,6 +1045,9 @@ public final class LibraryBrowserManager: ObservableObject {
         let targetFileName = Self.sanitizedPackageFilename(setlistName, ext: "pbsession").lowercased()
         let deviceId = PlaybackFileManager.currentDeviceInstanceId
         let now = Date()
+        for u in urls where Self.isURLInCloudLibrary(u) {
+            recordCloudSetlistAccess(at: u, now: now)
+        }
         var didModify = false
         var updated = setlists
         for idx in updated.indices {
@@ -833,6 +1145,22 @@ public final class LibraryBrowserManager: ObservableObject {
         return attempt
     }
 
+    private nonisolated static func insertProtectedSongIds(from song: SongPackageMetadata, into songIds: inout Set<UUID>, trackIds: inout Set<UUID>) {
+        songIds.insert(song.id)
+        if let srcId = song.sourceSongId {
+            songIds.insert(srcId)
+        }
+        for track in song.tracks {
+            trackIds.insert(track.id)
+            if track.relativeAudioPath.hasPrefix("cloudstems/") {
+                let comps = track.relativeAudioPath.split(separator: "/")
+                if comps.count >= 3, let parsedSongId = UUID(uuidString: String(comps[1])) {
+                    songIds.insert(parsedSongId)
+                }
+            }
+        }
+    }
+
     /// Scans Local Setlists and Local Songs libraries to collect song and track UUIDs that must be kept in `StemCache`.
     public nonisolated static func collectLocalProtectedIds(
         localSetlistsDir: URL,
@@ -850,10 +1178,7 @@ public final class LibraryBrowserManager: ObservableObject {
             for url in setlistURLs where url.pathExtension.lowercased() == "pbsession" {
                 if let meta = readSessionMetadata(at: url) {
                     for song in meta.songEntries {
-                        songIds.insert(song.id)
-                        for track in song.tracks {
-                            trackIds.insert(track.id)
-                        }
+                        insertProtectedSongIds(from: song, into: &songIds, trackIds: &trackIds)
                     }
                 }
             }
@@ -869,10 +1194,7 @@ public final class LibraryBrowserManager: ObservableObject {
                 let songJSON = url.appendingPathComponent("song.json")
                 if let data = try? Data(contentsOf: songJSON),
                    let meta = try? decoder.decode(SongPackageMetadata.self, from: data) {
-                    songIds.insert(meta.id)
-                    for track in meta.tracks {
-                        trackIds.insert(track.id)
-                    }
+                    insertProtectedSongIds(from: meta, into: &songIds, trackIds: &trackIds)
                 }
             }
         }
@@ -925,6 +1247,10 @@ public final class LibraryBrowserManager: ObservableObject {
             }
         }
 
+        // Also prune unprotected content-addressed per-stem transposed WAVs (StemCache/content_transposed/)
+        let contentCache = PlaybackFileManager.contentTransposedCache(for: stemCacheDir)
+        _ = contentCache.pruneUnprotectedEntries(protectedSongIds: protectedSongIds)
+
         if shouldRemoveAutoSave, let autoURL = autoSaveURL, fm.fileExists(atPath: autoURL.path) {
             try? fm.removeItem(at: autoURL)
         }
@@ -949,6 +1275,7 @@ public final class LibraryBrowserManager: ObservableObject {
         let localSetlistsDir = setlistsDirectory
         let localSongsDir = songsDirectory
         let stemCacheDir = PlaybackFileManager.shared.stemCacheDirectory
+        clearAllCloudSetlistAccessDates()
 
         Task.detached(priority: .userInitiated) { [weak self] in
             let fm = FileManager.default
@@ -991,7 +1318,7 @@ public final class LibraryBrowserManager: ObservableObject {
                 for itemURL in contents {
                     let itemVals = try? itemURL.resourceValues(forKeys: keys)
                     let isUbiquitous = itemVals?.isUbiquitousItem ?? fm.isUbiquitousItem(at: itemURL)
-                    guard isUbiquitous else { continue }
+                    guard Self.isCloudStorageURL(itemURL) || isUbiquitous else { continue }
 
                     if itemVals?.isDirectory == true {
                         if let enumerator = fm.enumerator(at: itemURL, includingPropertiesForKeys: Array(keys)) {
@@ -1023,6 +1350,9 @@ public final class LibraryBrowserManager: ObservableObject {
                     try? FileManager.default.evictUbiquitousItem(at: urlsToEvict[idx])
                 }
             }
+
+            Self.invalidateSetlistPackageCache(for: nil)
+            Self.invalidateSongPackageCache(for: nil)
 
             await MainActor.run {
                 self?.refreshSetlists()
@@ -1068,90 +1398,404 @@ public final class LibraryBrowserManager: ObservableObject {
         }
     }
 
+    public struct CloudMaterializationResult: Sendable {
+        public let success: Bool
+        /// Open `O_RDONLY` file descriptor pinning the materialized vnode; caller must call `Darwin.close(fd)` when non-nil.
+        public let pinnedFD: Int32?
+        public let errorMessage: String?
+        public let wasCancelled: Bool
+    }
+
+    private final class CloudMaterializationMonitor: @unchecked Sendable {
+        private let lock = NSLock()
+        var lastProgressTime: Date
+        var lastReportedFraction: Double = 0.0
+        var reportedIndeterminate: Bool = false
+        var lastAllocatedBytes: Int = 0
+        var kvoObservations: [NSKeyValueObservation] = []
+        var finished: Bool = false
+        var aborted: Bool = false
+        var openedFD: Int32? = nil
+        var coordSuccess: Bool = false
+        var coordErrorMessage: String? = nil
+
+        init(now: Date, initialAllocated: Int) {
+            self.lastProgressTime = now
+            self.lastAllocatedBytes = initialAllocated
+        }
+
+        func addObservation(_ obs: NSKeyValueObservation) {
+            lock.lock()
+            if aborted || finished {
+                lock.unlock()
+                obs.invalidate()
+                return
+            }
+            kvoObservations.append(obs)
+            lock.unlock()
+        }
+
+        func invalidateObservers() {
+            lock.lock()
+            let obs = kvoObservations
+            kvoObservations.removeAll()
+            lock.unlock()
+            for o in obs {
+                o.invalidate()
+            }
+        }
+
+        func noteFraction(_ rawFrac: Double, now: Date) -> Double? {
+            let clamped = min(0.99, max(0.0, rawFrac))
+            lock.lock()
+            defer { lock.unlock() }
+            if aborted || finished { return nil }
+            guard clamped > 0 else { return nil }
+            if clamped - lastReportedFraction >= 0.01 || clamped > lastReportedFraction + 0.005 {
+                lastReportedFraction = clamped
+                lastProgressTime = now
+                return clamped
+            }
+            return nil
+        }
+
+        func noteAllocatedBytes(_ curAlloc: Int, totalSize: Int, now: Date) -> (advanced: Bool, reportFraction: Double?) {
+            lock.lock()
+            defer { lock.unlock() }
+            if aborted || finished { return (false, nil) }
+            var advanced = false
+            if curAlloc > lastAllocatedBytes {
+                lastAllocatedBytes = curAlloc
+                lastProgressTime = now
+                advanced = true
+            }
+            if totalSize > 0 && curAlloc > 0 {
+                let frac = min(0.99, Double(curAlloc) / Double(totalSize))
+                if frac - lastReportedFraction >= 0.01 {
+                    lastReportedFraction = frac
+                    lastProgressTime = now
+                    return (true, frac)
+                }
+            }
+            return (advanced, nil)
+        }
+
+        func noteIsDownloading(now: Date) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if aborted || finished { return false }
+            lastProgressTime = now
+            if lastReportedFraction <= 0.0 && !reportedIndeterminate {
+                reportedIndeterminate = true
+                return true
+            }
+            return false
+        }
+
+        func snapshotTimes() -> Date {
+            lock.lock()
+            defer { lock.unlock() }
+            return lastProgressTime
+        }
+
+        func abortAndClosePendingFD() {
+            lock.lock()
+            aborted = true
+            let fd = openedFD
+            openedFD = nil
+            coordSuccess = false
+            lock.unlock()
+            if let fd = fd, fd >= 0 {
+                Darwin.close(fd)
+            }
+        }
+
+        func recordCoordinatorResult(fd: Int32?, success: Bool, errorMessage: String?) {
+            lock.lock()
+            if aborted {
+                lock.unlock()
+                if let fd = fd, fd >= 0 {
+                    Darwin.close(fd)
+                }
+                return
+            }
+            if let fd = fd, fd >= 0 {
+                openedFD = fd
+            }
+            coordSuccess = success
+            if let err = errorMessage {
+                coordErrorMessage = err
+            }
+            finished = true
+            lock.unlock()
+        }
+
+        func finalizeResult() -> CloudMaterializationResult {
+            lock.lock()
+            defer { lock.unlock() }
+            let fd = openedFD
+            openedFD = nil
+            return CloudMaterializationResult(
+                success: coordSuccess,
+                pinnedFD: fd,
+                errorMessage: coordErrorMessage,
+                wasCancelled: aborted && coordErrorMessage == nil
+            )
+        }
+    }
+
+    /// Materializes a single cloud file using cancellable `NSFileCoordinator` (never pre-calling
+    /// `startDownloadingUbiquitousItem`), tracks live progress via `Progress.addSubscriber(forFileURL:)`
+    /// with `fileAllocatedSize` fallback, fails fast on `ubiquitousItemDownloadingErrorKey`, uses an
+    /// inactivity/stall watchdog, and optionally returns an open `O_RDONLY` `fd` pinning the APFS vnode.
+    public nonisolated static func materializeCloudFilePinned(
+        at fileURL: URL,
+        stallTimeout: TimeInterval = 60.0,
+        maxTotalTimeout: TimeInterval = 600.0,
+        openPinnedFD: Bool = true,
+        isCancelled: (() -> Bool)? = nil,
+        progressHandler: ((Double?) -> Void)? = nil
+    ) -> CloudMaterializationResult {
+        let targetURL = PlaybackFileManager.unwrappedCloudTargetURL(for: fileURL)
+        let fm = FileManager.default
+        guard PlaybackFileManager.cloudItemOrPlaceholderExists(at: targetURL) else {
+            return CloudMaterializationResult(
+                success: false,
+                pinnedFD: nil,
+                errorMessage: "File not found in cloud folder.",
+                wasCancelled: false
+            )
+        }
+        if isCancelled?() == true {
+            return CloudMaterializationResult(success: false, pinnedFD: nil, errorMessage: nil, wasCancelled: true)
+        }
+
+        // Already downloaded fast-path
+        if checkIsDownloaded(at: targetURL) {
+            if openPinnedFD {
+                let fd = Darwin.open(targetURL.path, O_RDONLY)
+                if fd >= 0 {
+                    progressHandler?(1.0)
+                    return CloudMaterializationResult(success: true, pinnedFD: fd, errorMessage: nil, wasCancelled: false)
+                }
+            } else if fm.fileExists(atPath: targetURL.path) {
+                progressHandler?(1.0)
+                return CloudMaterializationResult(success: true, pinnedFD: nil, errorMessage: nil, wasCancelled: false)
+            }
+        }
+
+        let startTime = Date()
+        let initialVals = try? targetURL.resourceValues(forKeys: [.fileAllocatedSizeKey])
+        let monitor = CloudMaterializationMonitor(now: startTime, initialAllocated: initialVals?.fileAllocatedSize ?? 0)
+
+        let subscriber = Progress.addSubscriber(forFileURL: targetURL) { progress in
+            let obs = progress.observe(\.fractionCompleted, options: [.initial, .new]) { prog, _ in
+                if let report = monitor.noteFraction(prog.fractionCompleted, now: Date()) {
+                    progressHandler?(report)
+                }
+            }
+            monitor.addObservation(obs)
+            return {
+                obs.invalidate()
+            }
+        }
+        defer {
+            monitor.invalidateObservers()
+            Progress.removeSubscriber(subscriber)
+        }
+
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        let sem = DispatchSemaphore(value: 0)
+
+        // Acquire bounded worker slot so Swift Concurrency's cooperative pool is never starved
+        cloudCoordinationQueue.async {
+            cloudCoordinationSemaphore.wait()
+            defer { cloudCoordinationSemaphore.signal() }
+
+            if isCancelled?() == true {
+                monitor.abortAndClosePendingFD()
+                sem.signal()
+                return
+            }
+
+            var coordError: NSError?
+            var localFD: Int32? = nil
+            var localOK = false
+            coordinator.coordinate(readingItemAt: targetURL, options: [], error: &coordError) { readURL in
+                if openPinnedFD {
+                    let fd = Darwin.open(readURL.path, O_RDONLY)
+                    if fd >= 0 {
+                        localFD = fd
+                        localOK = true
+                    }
+                } else {
+                    localOK = FileManager.default.fileExists(atPath: readURL.path)
+                }
+            }
+            monitor.recordCoordinatorResult(
+                fd: localFD,
+                success: localOK && coordError == nil,
+                errorMessage: coordError?.localizedDescription
+            )
+            sem.signal()
+        }
+
+        let resourceKeys: Set<URLResourceKey> = [
+            .ubiquitousItemDownloadingErrorKey,
+            .ubiquitousItemIsDownloadingKey,
+            .fileSizeKey,
+            .fileAllocatedSizeKey
+        ]
+
+        while sem.wait(timeout: .now() + 0.25) == .timedOut {
+            if isCancelled?() == true {
+                monitor.abortAndClosePendingFD()
+                coordinator.cancel()
+                return CloudMaterializationResult(success: false, pinnedFD: nil, errorMessage: nil, wasCancelled: true)
+            }
+
+            var pollURL = URL(fileURLWithPath: targetURL.path)
+            pollURL.removeAllCachedResourceValues()
+            if let vals = try? pollURL.resourceValues(forKeys: resourceKeys) {
+                if let dlErr = vals.ubiquitousItemDownloadingError {
+                    monitor.abortAndClosePendingFD()
+                    coordinator.cancel()
+                    return CloudMaterializationResult(
+                        success: false,
+                        pinnedFD: nil,
+                        errorMessage: dlErr.localizedDescription,
+                        wasCancelled: false
+                    )
+                }
+                let now = Date()
+                let allocRes = monitor.noteAllocatedBytes(
+                    vals.fileAllocatedSize ?? 0,
+                    totalSize: vals.fileSize ?? 0,
+                    now: now
+                )
+                if let frac = allocRes.reportFraction {
+                    progressHandler?(frac)
+                }
+                if vals.ubiquitousItemIsDownloading == true {
+                    if monitor.noteIsDownloading(now: now) {
+                        progressHandler?(nil)
+                    }
+                }
+            }
+
+            let now = Date()
+            let lastProg = monitor.snapshotTimes()
+            if now.timeIntervalSince(lastProg) >= stallTimeout || now.timeIntervalSince(startTime) >= maxTotalTimeout {
+                monitor.abortAndClosePendingFD()
+                coordinator.cancel()
+                return CloudMaterializationResult(
+                    success: false,
+                    pinnedFD: nil,
+                    errorMessage: "Cloud download stalled or timed out.",
+                    wasCancelled: false
+                )
+            }
+        }
+
+        let result = monitor.finalizeResult()
+        if result.success {
+            progressHandler?(1.0)
+        }
+        return result
+    }
+
     /// Triggers iCloud Drive / Google Drive / FileProvider download for any evicted `.icloud` placeholder
     /// files or dataless files inside `packageURL` (or for `packageURL` itself) and waits for local availability.
-    /// Resets the timeout window whenever `fileAllocatedSize` increases so active transfers never time out mid-stream.
     public nonisolated static func ensureCloudItemDownloaded(at packageURL: URL, timeout: TimeInterval = 60.0, isCancelled: (() -> Bool)? = nil, progressHandler: ((Double) -> Void)? = nil) {
         let fm = FileManager.default
-        let placeholder = packageURL.deletingLastPathComponent()
-            .appendingPathComponent(".\(packageURL.lastPathComponent).icloud")
-        let hasFile = fm.fileExists(atPath: packageURL.path)
-        let hasPlaceholder = fm.fileExists(atPath: placeholder.path)
-        // If neither the file nor an .icloud placeholder exists, there is nothing to download — return immediately.
-        guard hasFile || hasPlaceholder else { return }
-        if checkIsDownloaded(at: packageURL) {
+        let unwrappedURL = PlaybackFileManager.unwrappedCloudTargetURL(for: packageURL)
+        guard PlaybackFileManager.cloudItemOrPlaceholderExists(at: unwrappedURL) else { return }
+
+        var isDir: ObjCBool = false
+        let existsAsDir = fm.fileExists(atPath: unwrappedURL.path, isDirectory: &isDir) && isDir.boolValue
+        if !existsAsDir {
+            _ = materializeCloudFilePinned(
+                at: unwrappedURL,
+                stallTimeout: timeout,
+                maxTotalTimeout: max(timeout * 4.0, 600.0),
+                openPinnedFD: false,
+                isCancelled: isCancelled,
+                progressHandler: { frac in
+                    if let f = frac {
+                        progressHandler?(f)
+                    }
+                }
+            )
+            return
+        }
+
+        if checkIsDownloaded(at: unwrappedURL) {
             progressHandler?(1.0)
             return
         }
 
-        triggerCloudDownload(at: packageURL)
+        triggerCloudDownload(at: unwrappedURL)
 
         var deadline = Date().addingTimeInterval(timeout)
         var lastRetrigger = Date()
-        let initialVals = try? packageURL.resourceValues(forKeys: [.fileSizeKey, .fileAllocatedSizeKey])
-        var lastAllocated: Int = initialVals?.fileAllocatedSize ?? 0
-        var lastReportedFrac: Double = 0.0
-
-        while Date() < deadline && !checkIsDownloaded(at: packageURL) {
+        while Date() < deadline && !checkIsDownloaded(at: unwrappedURL) {
             if isCancelled?() == true { return }
-            Thread.sleep(forTimeInterval: 0.15)
-            var pollURL = URL(fileURLWithPath: packageURL.path)
-            pollURL.removeAllCachedResourceValues()
-            if let vals = try? pollURL.resourceValues(forKeys: [.fileSizeKey, .fileAllocatedSizeKey]) {
-                let curAlloc = vals.fileAllocatedSize ?? 0
-                let totalSize = vals.fileSize ?? 0
-                if curAlloc > lastAllocated {
-                    lastAllocated = curAlloc
-                    // Active bytes are arriving on disk — extend idle timeout window
-                    deadline = max(deadline, Date().addingTimeInterval(min(timeout, 45.0)))
-                }
-                if totalSize > 0 && curAlloc > 0 {
-                    let frac = min(0.99, Double(curAlloc) / Double(totalSize))
-                    if frac - lastReportedFrac >= 0.01 {
-                        lastReportedFrac = frac
-                        progressHandler?(frac)
-                    }
-                }
-            }
+            Thread.sleep(forTimeInterval: 0.2)
             if Date().timeIntervalSince(lastRetrigger) >= 4.0 {
                 lastRetrigger = Date()
-                triggerCloudDownload(at: packageURL)
+                deadline = max(deadline, Date().addingTimeInterval(min(timeout, 30.0)))
+                triggerCloudDownload(at: unwrappedURL)
             }
         }
-        if checkIsDownloaded(at: packageURL) {
+        if checkIsDownloaded(at: unwrappedURL) {
             progressHandler?(1.0)
         }
     }
 
-    /// Reads a small cloud file (such as `session.json`) using `NSFileCoordinator` so macOS FileProvider
-    /// prioritizes the download immediately, bounded by `timeout` so offline devices never hang.
+    /// Reads a small cloud file (such as `session.json` or `peaks.bin`) using cancellable `NSFileCoordinator`
+    /// without pre-calling `startDownloadingUbiquitousItem`, bounded by `timeout` so offline devices never hang.
     public nonisolated static func coordinateReadSmallCloudFile(at fileURL: URL, timeout: TimeInterval = 15.0, forceLatest: Bool = false) -> Data? {
-        if !forceLatest && checkIsDownloaded(at: fileURL) && !checkHasCloudUpdate(at: fileURL) {
-            return try? Data(contentsOf: fileURL)
+        let targetURL = PlaybackFileManager.unwrappedCloudTargetURL(for: fileURL)
+        if !forceLatest && checkIsDownloaded(at: targetURL) && !checkHasCloudUpdate(at: targetURL) {
+            return try? Data(contentsOf: targetURL)
         }
-        triggerCloudDownload(at: fileURL)
         let lock = NSLock()
         var resultData: Data? = nil
+        var aborted = false
         let sem = DispatchSemaphore(value: 0)
-        let coordinator = NSFileCoordinator()
-        DispatchQueue.global(qos: .userInitiated).async {
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        cloudCoordinationQueue.async {
+            cloudCoordinationSemaphore.wait()
+            defer { cloudCoordinationSemaphore.signal() }
+            lock.lock()
+            let wasAborted = aborted
+            lock.unlock()
+            if wasAborted {
+                sem.signal()
+                return
+            }
             var coordError: NSError?
-            coordinator.coordinate(readingItemAt: fileURL, options: [], error: &coordError) { readURL in
+            coordinator.coordinate(readingItemAt: targetURL, options: [], error: &coordError) { readURL in
                 let d = try? Data(contentsOf: readURL)
                 lock.lock()
-                resultData = d
+                if !aborted {
+                    resultData = d
+                }
                 lock.unlock()
             }
             sem.signal()
         }
         if sem.wait(timeout: .now() + max(1.0, timeout)) == .timedOut {
+            lock.lock()
+            aborted = true
+            lock.unlock()
             coordinator.cancel()
-            return try? Data(contentsOf: fileURL)
+            return checkIsDownloaded(at: targetURL) ? (try? Data(contentsOf: targetURL)) : nil
         }
         lock.lock()
         let out = resultData
         lock.unlock()
-        return out ?? (try? Data(contentsOf: fileURL))
+        return out ?? (checkIsDownloaded(at: targetURL) ? (try? Data(contentsOf: targetURL)) : nil)
     }
 
     public nonisolated static func checkIsDownloaded(at packageURL: URL) -> Bool {
@@ -1225,11 +1869,17 @@ public final class LibraryBrowserManager: ObservableObject {
             .appendingPathComponent("Stems", isDirectory: true)
         let stemsRoots = [cloudStems, inferredStems].compactMap { $0 }
 
-        // Check if the single atomic `<songId>.pbstems` pack is already downloaded
+        // Check if the single atomic `<sId>.pbstems` pack is already downloaded (checking both `meta.id` and `meta.sourceSongId`)
+        var candidateIds: [UUID] = [meta.id]
+        if let srcId = meta.sourceSongId, srcId != meta.id {
+            candidateIds.append(srcId)
+        }
         for stemsRoot in stemsRoots {
-            let packURL = PlaybackFileManager.shared.resolveCloudStemPackURL(cloudStemsDir: stemsRoot, songId: meta.id)
-            if fm.fileExists(atPath: packURL.path) && checkIsDownloaded(at: packURL) {
-                return true
+            for sId in candidateIds {
+                let packURL = PlaybackFileManager.shared.resolveCloudStemPackURL(cloudStemsDir: stemsRoot, songId: sId)
+                if fm.fileExists(atPath: packURL.path) && checkIsDownloaded(at: packURL) {
+                    return true
+                }
             }
         }
 
@@ -1418,7 +2068,7 @@ public final class LibraryBrowserManager: ObservableObject {
 
     // MARK: - Fast Metadata Scanning (No Audio Stems Loaded)
 
-    private nonisolated static func scanSongsSync(in directory: URL, source: LibrarySource) -> [SongLibraryItem] {
+    nonisolated static func scanSongsSync(in directory: URL, source: LibrarySource) -> [SongLibraryItem] {
         let fm = FileManager.default
         guard let urls = try? fm.contentsOfDirectory(
             at: directory,
@@ -1437,7 +2087,7 @@ public final class LibraryBrowserManager: ObservableObject {
         return results
     }
 
-    private nonisolated static func scanSetlistsSync(in directory: URL, source: LibrarySource) -> (items: [SetlistLibraryItem], hadReadFailure: Bool) {
+    nonisolated static func scanSetlistsSync(in directory: URL, source: LibrarySource) -> (items: [SetlistLibraryItem], hadReadFailure: Bool) {
         let fm = FileManager.default
         let urls: [URL]
         do {
@@ -1468,21 +2118,57 @@ public final class LibraryBrowserManager: ObservableObject {
         return (results, hadReadFailure)
     }
 
+    public nonisolated static func songPackageModificationDate(at url: URL) -> Date {
+        var freshRoot = URL(fileURLWithPath: url.path)
+        freshRoot.removeAllCachedResourceValues()
+        let values = try? freshRoot.resourceValues(forKeys: [.contentModificationDateKey, .isDirectoryKey])
+        let rootMod = values?.contentModificationDate ?? Date.distantPast
+        guard values?.isDirectory == true else { return rootMod }
+        var freshJson = URL(fileURLWithPath: url.appendingPathComponent("song.json").path)
+        freshJson.removeAllCachedResourceValues()
+        let jsonMod = (try? freshJson.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date.distantPast
+        return max(rootMod, jsonMod)
+    }
+
     private nonisolated static func inspectSongPackage(at url: URL, source: LibrarySource) -> SongLibraryItem? {
         let fm = FileManager.default
-        let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isDirectoryKey])
-        let modDate = values?.contentModificationDate ?? Date.distantPast
+        let values = try? url.resourceValues(forKeys: [.isDirectoryKey])
+        let modDate = songPackageModificationDate(at: url)
         let isDir = values?.isDirectory ?? false
         let downloaded = checkIsDownloaded(at: url)
+
+        if let cached = songPackageCache.get(url: url, modDate: modDate, source: source) {
+            let stemsDownloaded = (source == .local)
+                ? true
+                : (downloaded && areSongStemsDownloaded(meta: cached.meta, rootFolder: url))
+            return SongLibraryItem(
+                id: url,
+                url: url,
+                title: cached.meta.title.isEmpty ? url.deletingPathExtension().lastPathComponent : cached.meta.title,
+                artist: cached.meta.artist,
+                bpm: cached.meta.bpm,
+                musicalKey: cached.meta.musicalKey,
+                duration: cached.duration,
+                artwork: cached.artwork,
+                modifiedDate: modDate,
+                source: source,
+                isDownloaded: stemsDownloaded,
+                songId: cached.meta.id
+            )
+        }
 
         var jsonData: Data?
         var artwork: NSImage?
 
         if isDir {
             let jsonURL = url.appendingPathComponent("song.json")
-            jsonData = try? Data(contentsOf: jsonURL)
+            if source == .cloud && !checkIsDownloaded(at: jsonURL) {
+                jsonData = coordinateReadSmallCloudFile(at: jsonURL, timeout: 6.0)
+            } else {
+                jsonData = try? Data(contentsOf: jsonURL)
+            }
             let artURL = url.appendingPathComponent("artwork.png")
-            if fm.fileExists(atPath: artURL.path) {
+            if fm.fileExists(atPath: artURL.path) && (source != .cloud || checkIsDownloaded(at: artURL)) {
                 artwork = NSImage(contentsOf: artURL)
             }
         } else if downloaded {
@@ -1509,6 +2195,16 @@ public final class LibraryBrowserManager: ObservableObject {
             let duration = meta.tracks.compactMap { $0.duration }.max()
                 ?? meta.sections.map { $0.endTime }.max()
                 ?? 0.0
+            songPackageCache.set(
+                url: url,
+                entry: SongPackageCache.Entry(
+                    modDate: modDate,
+                    source: source,
+                    meta: meta,
+                    artwork: artwork,
+                    duration: duration
+                )
+            )
             let stemsDownloaded = (source == .local)
                 ? true
                 : (downloaded && areSongStemsDownloaded(meta: meta, rootFolder: url))
@@ -1523,7 +2219,8 @@ public final class LibraryBrowserManager: ObservableObject {
                 artwork: artwork,
                 modifiedDate: modDate,
                 source: source,
-                isDownloaded: stemsDownloaded
+                isDownloaded: stemsDownloaded,
+                songId: meta.id
             )
         }
 
@@ -1566,11 +2263,31 @@ public final class LibraryBrowserManager: ObservableObject {
         if let cached = setlistPackageCache.get(
             url: url,
             modDate: modDate,
-            isDownloaded: downloaded,
             hasCloudUpdate: rawServerCloudUpdate,
             source: source
-        ) {
-            return cached
+        ), (isDir || cached.rootIsDownloadedAtCacheTime || !downloaded) {
+            let allSongsDownloaded = (source == .local)
+                ? true
+                : (downloaded && cached.meta.songEntries.allSatisfy { areSongStemsDownloaded(meta: $0, rootFolder: url) })
+            return SetlistLibraryItem(
+                id: url,
+                url: url,
+                name: cached.name,
+                songCount: cached.songCount,
+                formattedDate: cached.formattedDate,
+                formattedDuration: cached.formattedDuration,
+                artworks: cached.artworks,
+                modifiedDate: modDate,
+                source: source,
+                isDownloaded: allSongsDownloaded,
+                hasCloudUpdate: rawServerCloudUpdate,
+                changeDescription: cached.meta.changeDescription,
+                hasUnresolvedServerUpdate: rawServerCloudUpdate,
+                lastSavedRevisionId: cached.meta.lastSavedRevisionId,
+                lastSavedByDeviceId: cached.meta.lastSavedByDeviceId,
+                scheduledDate: cached.effectiveScheduledDate,
+                serviceType: cached.meta.serviceType
+            )
         }
 
         var jsonData: Data?
@@ -1653,11 +2370,28 @@ public final class LibraryBrowserManager: ObservableObject {
             dateFmt.timeStyle = .short
             let dateStr = dateFmt.string(from: effectiveScheduledDate)
 
+            setlistPackageCache.set(
+                url: url,
+                entry: SetlistPackageCache.Entry(
+                    modDate: modDate,
+                    hasCloudUpdate: rawServerCloudUpdate,
+                    source: source,
+                    meta: meta,
+                    artworks: artworks,
+                    name: name,
+                    songCount: songCount,
+                    formattedDate: dateStr,
+                    formattedDuration: formattedDur,
+                    effectiveScheduledDate: effectiveScheduledDate,
+                    rootIsDownloadedAtCacheTime: downloaded
+                )
+            )
+
             let allSongsDownloaded = (source == .local)
                 ? true
                 : (downloaded && meta.songEntries.allSatisfy { areSongStemsDownloaded(meta: $0, rootFolder: url) })
 
-            let item = SetlistLibraryItem(
+            return SetlistLibraryItem(
                 id: url,
                 url: url,
                 name: name,
@@ -1676,15 +2410,6 @@ public final class LibraryBrowserManager: ObservableObject {
                 scheduledDate: effectiveScheduledDate,
                 serviceType: meta.serviceType
             )
-            setlistPackageCache.set(
-                url: url,
-                modDate: modDate,
-                isDownloaded: downloaded,
-                hasCloudUpdate: rawServerCloudUpdate,
-                source: source,
-                item: item
-            )
-            return item
         }
 
         if source == .cloud {
@@ -1821,98 +2546,643 @@ public final class LibraryBrowserManager: ObservableObject {
         }
     }
 
+    /// Unified True-LRU + disk-quota sweep covering both legacy `transposed_*` folders and
+    /// `StemCache/content_transposed/*.wav`:
+    /// 1. Removes cloud-only entries untouched for longer than `maxAgeDays` (exempting Local + Active).
+    /// 2. Enforces `maxTotalBytes` (default 20 GB), never evicting `activeSetlistSongIds` and
+    ///    always evicting cloud-only entries before local-library entries.
+    @discardableResult
+    public nonisolated static func pruneStaleCloudTransposedCaches(
+        stemCacheDir: URL,
+        localSetlistsDir: URL,
+        localSongsDir: URL,
+        activeSetlistSongIds: Set<UUID> = [],
+        maxAgeDays: Double = 30.0,
+        maxTotalBytes: Int64 = ContentAddressedTransposedCache.defaultMaxTransposedCacheBytes,
+        now: Date = Date()
+    ) -> Int {
+        let localProtected = collectLocalProtectedIds(
+            localSetlistsDir: localSetlistsDir,
+            localSongsDir: localSongsDir
+        )
+        let contentCache = PlaybackFileManager.contentTransposedCache(for: stemCacheDir)
+        return contentCache.pruneUnifiedTransposedCaches(
+            localProtectedSongIds: localProtected.songIds,
+            activeSetlistSongIds: activeSetlistSongIds,
+            maxAgeDays: maxAgeDays,
+            maxTotalBytes: maxTotalBytes,
+            now: now
+        )
+    }
+
+    // MARK: - Explicit "Download for Offline" Background Manager
+
+    public func cancelOfflineDownload(for url: URL) {
+        let key = url.standardizedFileURL
+        cancelledOfflineDownloads.insert(key)
+        offlineDownloadTasks.removeValue(forKey: key)?.cancel()
+        activeOfflineDownloads.removeValue(forKey: key)
+    }
+
+    public func downloadSetlistForOffline(_ item: SetlistLibraryItem) {
+        let key = item.url.standardizedFileURL
+        guard activeOfflineDownloads[key] == nil else { return }
+        recordCloudSetlistAccess(at: item.url)
+        cancelledOfflineDownloads.remove(key)
+        activeOfflineDownloads[key] = OfflineDownloadStatus(progress: nil, detail: "Preparing...")
+
+        let targetURL = item.url
+        let tracker = cancelledOfflineDownloads
+        offlineDownloadTasks[key] = Task.detached(priority: .userInitiated) { [weak self] in
+            let isCancelled: @Sendable () -> Bool = {
+                Task.isCancelled || tracker.contains(key)
+            }
+            let pfm = PlaybackFileManager.shared
+            var isDir: ObjCBool = false
+            let fm = FileManager.default
+            var sessionMeta: SessionPackageMetadata? = nil
+            var metadataRoot = targetURL
+            var tempCleanup: URL? = nil
+            defer {
+                if let dir = tempCleanup {
+                    try? fm.removeItem(at: dir)
+                }
+            }
+
+            if fm.fileExists(atPath: targetURL.path, isDirectory: &isDir), isDir.boolValue {
+                let jsonURL = targetURL.appendingPathComponent("session.json")
+                if let data = Self.coordinateReadSmallCloudFile(at: jsonURL, timeout: 15.0) {
+                    sessionMeta = try? JSONDecoder().decode(SessionPackageMetadata.self, from: data)
+                }
+            } else {
+                let mat = Self.materializeCloudFilePinned(
+                    at: targetURL,
+                    stallTimeout: 60.0,
+                    maxTotalTimeout: 600.0,
+                    openPinnedFD: false,
+                    isCancelled: isCancelled
+                ) { dlFrac in
+                    Task { @MainActor [weak self] in
+                        guard let self = self, !tracker.contains(key) else { return }
+                        self.activeOfflineDownloads[key] = OfflineDownloadStatus(progress: dlFrac, detail: "Downloading setlist...")
+                    }
+                }
+                if mat.success, !isCancelled() {
+                    let tempDir = fm.temporaryDirectory.appendingPathComponent("pb_meta_read_\(UUID().uuidString)")
+                    tempCleanup = tempDir
+                    try? pfm.unzipSelectedEntries(
+                        archiveURL: targetURL,
+                        entryPatterns: ["session.json", "songs/*/artwork.png", "songs/*/peaks.bin", "songs/*/charts/*"],
+                        toFolderURL: tempDir,
+                        requiredRelativeFile: "session.json"
+                    )
+                    if let data = try? Data(contentsOf: tempDir.appendingPathComponent("session.json")) {
+                        sessionMeta = try? JSONDecoder().decode(SessionPackageMetadata.self, from: data)
+                    }
+                    metadataRoot = tempDir
+                }
+            }
+
+            if let meta = sessionMeta, !isCancelled() {
+                let localIndex = pfm.buildLocalLibraryStemIndex()
+                let totalSongs = max(1, meta.songEntries.count)
+                for (idx, songEntry) in meta.songEntries.enumerated() {
+                    if isCancelled() { break }
+                    let songDir = PlaybackFileManager.resolveSessionSongDirectory(rootFolder: metadataRoot, songId: songEntry.id, fallbackIndex: idx)
+                    _ = pfm.loadPeaksSidecarMap(from: songDir, triggerDownload: true, timeout: 8.0, isCancelled: isCancelled)
+                    let artURL = songDir.appendingPathComponent("artwork.png")
+                    if PlaybackFileManager.cloudItemOrPlaceholderExists(at: artURL) && !Self.checkIsDownloaded(at: artURL) {
+                        _ = Self.coordinateReadSmallCloudFile(at: artURL, timeout: 8.0)
+                    }
+                    let satisfied = pfm.locallyAvailableTrackIds(for: songEntry, localLibraryIndex: localIndex)
+                    _ = pfm.unpackCloudStemPackIfNeeded(
+                        for: songEntry,
+                        rootFolder: metadataRoot,
+                        satisfiedTrackIds: satisfied,
+                        isCancelled: isCancelled,
+                        stageProgressHandler: { stage in
+                            let subFrac: Double?
+                            let stageText: String
+                            switch stage {
+                            case .downloading(let p):
+                                subFrac = p.map { $0 * 0.85 }
+                                stageText = "Downloading \(idx + 1)/\(totalSongs)"
+                            case .unpacking(let p):
+                                subFrac = 0.85 + p * 0.15
+                                stageText = "Unpacking \(idx + 1)/\(totalSongs)"
+                            }
+                            let overall = subFrac.map { (Double(idx) + $0) / Double(totalSongs) }
+                            Task { @MainActor [weak self] in
+                                guard let self = self, !tracker.contains(key) else { return }
+                                self.activeOfflineDownloads[key] = OfflineDownloadStatus(progress: overall, detail: stageText)
+                            }
+                        }
+                    )
+                    let songDone = Double(idx + 1) / Double(totalSongs)
+                    await MainActor.run { [weak self] in
+                        guard let self = self, !tracker.contains(key) else { return }
+                        self.activeOfflineDownloads[key] = OfflineDownloadStatus(progress: songDone, detail: "Song \(idx + 1)/\(totalSongs)")
+                    }
+                }
+            }
+
+            let didCompleteWithoutCancel = !isCancelled()
+            Self.invalidateSetlistPackageCache(for: targetURL)
+            Self.invalidateSongPackageCache(for: nil)
+            await MainActor.run { [weak self] in
+                guard let self = self else { return }
+                if didCompleteWithoutCancel {
+                    self.recordCloudSetlistAccess(at: targetURL)
+                }
+                self.offlineDownloadTasks.removeValue(forKey: key)
+                self.activeOfflineDownloads.removeValue(forKey: key)
+                self.cancelledOfflineDownloads.remove(key)
+                self.refreshSetlists()
+                self.refreshSongs()
+            }
+        }
+    }
+
+    public func downloadSongForOffline(_ item: SongLibraryItem) {
+        let key = item.url.standardizedFileURL
+        guard activeOfflineDownloads[key] == nil else { return }
+        recordCloudSetlistAccess(at: item.url)
+        cancelledOfflineDownloads.remove(key)
+        activeOfflineDownloads[key] = OfflineDownloadStatus(progress: nil, detail: "Preparing...")
+
+        let targetURL = item.url
+        let tracker = cancelledOfflineDownloads
+        offlineDownloadTasks[key] = Task.detached(priority: .userInitiated) { [weak self] in
+            let isCancelled: @Sendable () -> Bool = {
+                Task.isCancelled || tracker.contains(key)
+            }
+            let pfm = PlaybackFileManager.shared
+            var isDir: ObjCBool = false
+            let fm = FileManager.default
+            var songMeta: SongPackageMetadata? = nil
+            var metadataRoot = targetURL
+            var tempCleanup: URL? = nil
+            defer {
+                if let dir = tempCleanup {
+                    try? fm.removeItem(at: dir)
+                }
+            }
+
+            if fm.fileExists(atPath: targetURL.path, isDirectory: &isDir), isDir.boolValue {
+                let jsonURL = targetURL.appendingPathComponent("song.json")
+                if let data = Self.coordinateReadSmallCloudFile(at: jsonURL, timeout: 15.0) {
+                    songMeta = try? JSONDecoder().decode(SongPackageMetadata.self, from: data)
+                }
+            } else {
+                let mat = Self.materializeCloudFilePinned(
+                    at: targetURL,
+                    stallTimeout: 60.0,
+                    maxTotalTimeout: 600.0,
+                    openPinnedFD: false,
+                    isCancelled: isCancelled
+                ) { dlFrac in
+                    Task { @MainActor [weak self] in
+                        guard let self = self, !tracker.contains(key) else { return }
+                        self.activeOfflineDownloads[key] = OfflineDownloadStatus(progress: dlFrac, detail: "Downloading...")
+                    }
+                }
+                if mat.success, !isCancelled() {
+                    let tempDir = fm.temporaryDirectory.appendingPathComponent("pb_meta_read_\(UUID().uuidString)")
+                    tempCleanup = tempDir
+                    try? pfm.unzipSelectedEntries(
+                        archiveURL: targetURL,
+                        entryPatterns: ["song.json", "artwork.png", "peaks.bin", "charts/*"],
+                        toFolderURL: tempDir,
+                        requiredRelativeFile: "song.json"
+                    )
+                    if let data = try? Data(contentsOf: tempDir.appendingPathComponent("song.json")) {
+                        songMeta = try? JSONDecoder().decode(SongPackageMetadata.self, from: data)
+                    }
+                    metadataRoot = tempDir
+                }
+            }
+
+            if let meta = songMeta, !isCancelled() {
+                _ = pfm.loadPeaksSidecarMap(from: metadataRoot, triggerDownload: true, timeout: 8.0, isCancelled: isCancelled)
+                let artURL = metadataRoot.appendingPathComponent("artwork.png")
+                if PlaybackFileManager.cloudItemOrPlaceholderExists(at: artURL) && !Self.checkIsDownloaded(at: artURL) {
+                    _ = Self.coordinateReadSmallCloudFile(at: artURL, timeout: 8.0)
+                }
+                _ = pfm.unpackCloudStemPackIfNeeded(
+                    for: meta,
+                    rootFolder: metadataRoot,
+                    isCancelled: isCancelled,
+                    stageProgressHandler: { stage in
+                        let frac: Double?
+                        let detail: String
+                        switch stage {
+                        case .downloading(let p):
+                            frac = p.map { $0 * 0.85 }
+                            detail = "Downloading..."
+                        case .unpacking(let p):
+                            frac = 0.85 + p * 0.15
+                            detail = "Unpacking..."
+                        }
+                        Task { @MainActor [weak self] in
+                            guard let self = self, !tracker.contains(key) else { return }
+                            self.activeOfflineDownloads[key] = OfflineDownloadStatus(progress: frac, detail: detail)
+                        }
+                    }
+                )
+            }
+
+            Self.invalidateSongPackageCache(for: targetURL)
+            await MainActor.run { [weak self] in
+                guard let self = self else { return }
+                self.offlineDownloadTasks.removeValue(forKey: key)
+                self.activeOfflineDownloads.removeValue(forKey: key)
+                self.cancelledOfflineDownloads.remove(key)
+                self.refreshSongs()
+                self.refreshSetlists()
+            }
+        }
+    }
+
     /// Evicts the local downloaded copy of a cloud setlist and its unshared cloud song stems
     /// (and StemCache / transposed WAV renders) from this device while leaving files in the cloud.
     public func removeSetlistFromDevice(_ item: SetlistLibraryItem) {
-        let fm = FileManager.default
         let url = item.url
+        clearCloudSetlistAccess(for: [url])
+        let localSetlistsDir = setlistsDirectory
+        let localSongsDir = songsDirectory
+        let cloudSetlistsDir = cloudSetlistsDirectory
+        let cloudStemsDir = cloudStemsDirectory
+        let cloudSongsDir = cloudSongsDirectory
+        let stemCacheDir = PlaybackFileManager.shared.stemCacheDirectory
+        let activeIds: (songIds: Set<UUID>, trackIds: Set<UUID>) = activeSessionProtectedIdsProvider?() ?? (songIds: [], trackIds: [])
+        let activeURL = activeCloudSetlistURL
 
-        // 1. Read this setlist's songEntries before evicting it
-        let targetMeta = Self.readSessionMetadata(at: url)
+        Task.detached(priority: .userInitiated) { [weak self] in
+            _ = Self.performRemoveSetlistsFromDevice(
+                urls: [url],
+                localSetlistsDir: localSetlistsDir,
+                localSongsDir: localSongsDir,
+                cloudSetlistsDir: cloudSetlistsDir,
+                cloudStemsDir: cloudStemsDir,
+                cloudSongsDir: cloudSongsDir,
+                stemCacheDir: stemCacheDir,
+                additionalProtectedSongIds: activeIds.songIds,
+                additionalProtectedTrackIds: activeIds.trackIds,
+                activeCloudSetlistURL: activeURL
+            )
+            await MainActor.run {
+                self?.refreshSetlists()
+                self?.refreshSongs()
+            }
+        }
+    }
 
-        // 2. Collect song/track IDs still referenced by Local Setlists, Local Songs, and other downloaded Cloud Setlists
-        let localProtected = Self.collectLocalProtectedIds(
-            localSetlistsDir: setlistsDirectory,
-            localSongsDir: songsDirectory
+    public func runAutoEvictPastCloudSetlistsIfNeeded(force: Bool = false) {
+        guard isCloudConnected, !isPlaybackActive, !isAutoEvictingPastSetlists else { return }
+        if !force {
+            guard autoEvictPastCloudSetlistsEnabled, cloudSyncWarning == nil else { return }
+            if let last = lastAutoEvictDate,
+               Date().timeIntervalSince(last) < Self.autoEvictMinIntervalSeconds {
+                return
+            }
+        }
+
+        let autoSaveAssociatedCloudURL: URL? = {
+            guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+                return nil
+            }
+            let autoSaveURL = appSupport.appendingPathComponent("PeanutButter/AutoSaveSession.pbsession")
+            guard let path = PlaybackFileManager.shared.peekAssociatedSessionPath(at: autoSaveURL),
+                  !path.isEmpty else {
+                return nil
+            }
+            let url = URL(fileURLWithPath: path)
+            return Self.isURLInCloudLibrary(url) ? url.standardizedFileURL : nil
+        }()
+
+        let eligible = Self.eligiblePastCloudSetlistsForEviction(
+            from: setlists,
+            retentionDays: autoEvictPastCloudSetlistsDays,
+            activeCloudSetlistURL: activeCloudSetlistURL,
+            autoSaveAssociatedCloudURL: autoSaveAssociatedCloudURL,
+            activeOfflineDownloadURLs: Set(activeOfflineDownloads.keys),
+            lastAccessDatesByKey: cloudSetlistAccessDates
         )
-        var stillNeededSongIds = localProtected.songIds
-        var stillNeededTrackIds = localProtected.trackIds
-        if let cloudDir = cloudSetlistsDirectory,
+
+        if eligible.isEmpty {
+            let now = Date()
+            lastAutoEvictDate = now
+            UserDefaults.standard.set(now.timeIntervalSince1970, forKey: Self.lastAutoEvictDateKey)
+            if force {
+                let summary = "No past Cloud setlists needed cleanup."
+                lastAutoEvictSummary = summary
+                UserDefaults.standard.set(summary, forKey: Self.lastAutoEvictSummaryKey)
+            }
+            return
+        }
+
+        let targetURLs = Set(eligible.map(\.url))
+        let localSetlistsDir = setlistsDirectory
+        let localSongsDir = songsDirectory
+        let cloudSetlistsDir = cloudSetlistsDirectory
+        let cloudStemsDir = cloudStemsDirectory
+        let cloudSongsDir = cloudSongsDirectory
+        let stemCacheDir = PlaybackFileManager.shared.stemCacheDirectory
+        let activeIds: (songIds: Set<UUID>, trackIds: Set<UUID>) = activeSessionProtectedIdsProvider?() ?? (songIds: [], trackIds: [])
+        let activeURL = activeCloudSetlistURL ?? autoSaveAssociatedCloudURL
+
+        isAutoEvictingPastSetlists = true
+        Task.detached(priority: .utility) { [weak self] in
+            let result = Self.performRemoveSetlistsFromDevice(
+                urls: targetURLs,
+                localSetlistsDir: localSetlistsDir,
+                localSongsDir: localSongsDir,
+                cloudSetlistsDir: cloudSetlistsDir,
+                cloudStemsDir: cloudStemsDir,
+                cloudSongsDir: cloudSongsDir,
+                stemCacheDir: stemCacheDir,
+                additionalProtectedSongIds: activeIds.songIds,
+                additionalProtectedTrackIds: activeIds.trackIds,
+                activeCloudSetlistURL: activeURL
+            )
+            await MainActor.run { [weak self] in
+                guard let self = self else { return }
+                self.clearCloudSetlistAccess(for: result.evictedURLs)
+                let now = Date()
+                self.lastAutoEvictDate = now
+                UserDefaults.standard.set(now.timeIntervalSince1970, forKey: Self.lastAutoEvictDateKey)
+
+                let formatter = DateFormatter()
+                formatter.dateStyle = .medium
+                formatter.timeStyle = .none
+                let dateText = formatter.string(from: now)
+
+                if result.freedSetlistCount > 0 {
+                    let noun = result.freedSetlistCount == 1 ? "setlist" : "setlists"
+                    if result.freedLocalCacheBytes >= 1_048_576 {
+                        let bytesText = ByteCountFormatter.string(fromByteCount: result.freedLocalCacheBytes, countStyle: .file)
+                        let summary = "Removed \(result.freedSetlistCount) past \(noun) (\(bytesText) freed) on \(dateText)."
+                        self.lastAutoEvictSummary = summary
+                        UserDefaults.standard.set(summary, forKey: Self.lastAutoEvictSummaryKey)
+                    } else {
+                        let summary = "Removed \(result.freedSetlistCount) past \(noun) on \(dateText)."
+                        self.lastAutoEvictSummary = summary
+                        UserDefaults.standard.set(summary, forKey: Self.lastAutoEvictSummaryKey)
+                    }
+                } else if force {
+                    let noun = result.processedSetlistCount == 1 ? "setlist" : "setlists"
+                    let summary = "Checked \(result.processedSetlistCount) past \(noun) (local caches already clear)."
+                    self.lastAutoEvictSummary = summary
+                    UserDefaults.standard.set(summary, forKey: Self.lastAutoEvictSummaryKey)
+                }
+
+                self.isAutoEvictingPastSetlists = false
+                self.refreshSetlists()
+                self.refreshSongs()
+            }
+        }
+    }
+
+    @discardableResult
+    nonisolated static func performRemoveSetlistFromDevice(
+        url: URL,
+        localSetlistsDir: URL,
+        localSongsDir: URL,
+        cloudSetlistsDir: URL?,
+        cloudStemsDir: URL?,
+        cloudSongsDir: URL?,
+        stemCacheDir: URL
+    ) -> DeviceEvictionResult {
+        performRemoveSetlistsFromDevice(
+            urls: [url],
+            localSetlistsDir: localSetlistsDir,
+            localSongsDir: localSongsDir,
+            cloudSetlistsDir: cloudSetlistsDir,
+            cloudStemsDir: cloudStemsDir,
+            cloudSongsDir: cloudSongsDir,
+            stemCacheDir: stemCacheDir
+        )
+    }
+
+    @discardableResult
+    nonisolated static func performRemoveSetlistsFromDevice(
+        urls: Set<URL>,
+        localSetlistsDir: URL,
+        localSongsDir: URL,
+        cloudSetlistsDir: URL?,
+        cloudStemsDir: URL?,
+        cloudSongsDir: URL?,
+        stemCacheDir: URL,
+        additionalProtectedSongIds: Set<UUID> = [],
+        additionalProtectedTrackIds: Set<UUID> = [],
+        activeCloudSetlistURL: URL? = nil
+    ) -> DeviceEvictionResult {
+        let fm = FileManager.default
+        let activeStd = activeCloudSetlistURL?.standardizedFileURL
+        var targetURLsByStd: [URL: URL] = [:]
+        for url in urls {
+            let std = url.standardizedFileURL
+            if std == activeStd { continue }
+            targetURLsByStd[std] = url
+        }
+        guard !targetURLsByStd.isEmpty else {
+            return DeviceEvictionResult(processedSetlistCount: 0, freedSetlistCount: 0, freedLocalCacheBytes: 0, evictedURLs: [])
+        }
+        let targetStdURLs = Set(targetURLsByStd.keys)
+
+        // 1. Read each target setlist's songEntries before evicting it
+        var targetMetasByStd: [URL: SessionPackageMetadata] = [:]
+        for (stdURL, rawURL) in targetURLsByStd {
+            if let meta = readSessionMetadata(at: rawURL) {
+                targetMetasByStd[stdURL] = meta
+            }
+        }
+
+        // 2. Collect song/track IDs still referenced by Local Setlists, Local Songs, active session,
+        //    and surviving downloaded Cloud Setlists
+        let localProtected = collectLocalProtectedIds(
+            localSetlistsDir: localSetlistsDir,
+            localSongsDir: localSongsDir
+        )
+        var stillNeededSongIds = localProtected.songIds.union(additionalProtectedSongIds)
+        var stillNeededTrackIds = localProtected.trackIds.union(additionalProtectedTrackIds)
+        if let activeURL = activeCloudSetlistURL,
+           let activeMeta = readSessionMetadata(at: activeURL) {
+            for s in activeMeta.songEntries {
+                insertProtectedSongIds(from: s, into: &stillNeededSongIds, trackIds: &stillNeededTrackIds)
+            }
+        }
+        if let cloudDir = cloudSetlistsDir,
            let siblings = try? fm.contentsOfDirectory(at: cloudDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
             for sibling in siblings where sibling.pathExtension.lowercased() == "pbsession" {
-                if sibling.standardizedFileURL == url.standardizedFileURL { continue }
-                if let sibMeta = Self.readSessionMetadata(at: sibling),
-                   sibMeta.songEntries.allSatisfy({ Self.areSongStemsDownloaded(meta: $0, rootFolder: sibling) }) {
+                if targetStdURLs.contains(sibling.standardizedFileURL) { continue }
+                if let sibMeta = readSessionMetadata(at: sibling),
+                   sibMeta.songEntries.allSatisfy({ areSongStemsDownloaded(meta: $0, rootFolder: sibling) }) {
                     for s in sibMeta.songEntries {
-                        stillNeededSongIds.insert(s.id)
-                        for t in s.tracks {
-                            stillNeededTrackIds.insert(t.id)
-                        }
+                        insertProtectedSongIds(from: s, into: &stillNeededSongIds, trackIds: &stillNeededTrackIds)
                     }
                 }
             }
         }
 
-        // 3. Evict cloud stems & clear StemCache / transposed caches for songs not used elsewhere
-        let stemCacheDir = PlaybackFileManager.shared.stemCacheDirectory
+        // 3. Evict unshared cloud stems & clear StemCache / transposed caches once across the whole batch
         let transposedDirs = (try? fm.contentsOfDirectory(at: stemCacheDir, includingPropertiesForKeys: nil)) ?? []
+        var evictableContentOwnerIds = Set<UUID>()
+        var evictedPackSongIds = Set<UUID>()
+        var evictedLegacyTransposedDirs = Set<URL>()
+        var evictedSongFiles = Set<URL>()
+        var evictedCachedTrackIds = Set<UUID>()
+        var freedLocalCacheBytes: Int64 = 0
+        var setlistDidFreeAny = Set<URL>()
 
-        if let meta = targetMeta {
+        for (stdURL, meta) in targetMetasByStd {
             for song in meta.songEntries {
-                if !stillNeededSongIds.contains(song.id) {
-                    if let cStems = cloudStemsDirectory {
-                        let packURL = PlaybackFileManager.shared.resolveCloudStemPackURL(cloudStemsDir: cStems, songId: song.id)
-                        if fm.fileExists(atPath: packURL.path) {
-                            Self.evictItemRecursively(at: packURL)
+                var candidateIds: [UUID] = [song.id]
+                if let srcId = song.sourceSongId, !candidateIds.contains(srcId) {
+                    candidateIds.append(srcId)
+                }
+                for t in song.tracks where t.relativeAudioPath.hasPrefix("cloudstems/") {
+                    let comps = t.relativeAudioPath.split(separator: "/")
+                    if comps.count >= 3, let parsed = UUID(uuidString: String(comps[1])), !candidateIds.contains(parsed) {
+                        candidateIds.append(parsed)
+                    }
+                }
+
+                for sId in candidateIds where !stillNeededSongIds.contains(sId) {
+                    evictableContentOwnerIds.insert(sId)
+                    if evictedPackSongIds.insert(sId).inserted, let cStems = cloudStemsDir {
+                        let packURL = PlaybackFileManager.shared.resolveCloudStemPackURL(cloudStemsDir: cStems, songId: sId)
+                        if fm.fileExists(atPath: packURL.path), evictItemRecursively(at: packURL) {
+                            setlistDidFreeAny.insert(stdURL)
                         }
-                        let stemsDir = cStems.appendingPathComponent(song.id.uuidString, isDirectory: true)
-                        if fm.fileExists(atPath: stemsDir.path) {
-                            Self.evictItemRecursively(at: stemsDir)
+                        let stemsDir = cStems.appendingPathComponent(sId.uuidString, isDirectory: true)
+                        if fm.fileExists(atPath: stemsDir.path), evictItemRecursively(at: stemsDir) {
+                            setlistDidFreeAny.insert(stdURL)
                         }
                     }
-                    if let songsDir = cloudSongsDirectory {
-                        let songFile = songsDir.appendingPathComponent(Self.sanitizedPackageFilename(song.title, ext: "pbsong"))
-                        if fm.fileExists(atPath: songFile.path) {
-                            Self.evictItemRecursively(at: songFile)
-                        }
-                    }
-                    let songIdStr = song.id.uuidString
+                    let songIdStr = sId.uuidString
                     for dir in transposedDirs where dir.lastPathComponent.hasPrefix("transposed_") && dir.lastPathComponent.contains(songIdStr) {
-                        try? fm.removeItem(at: dir)
+                        if evictedLegacyTransposedDirs.insert(dir.standardizedFileURL).inserted {
+                            let bytes = directoryOrFileSizeBytes(at: dir)
+                            if (try? fm.removeItem(at: dir)) != nil {
+                                freedLocalCacheBytes += bytes
+                                setlistDidFreeAny.insert(stdURL)
+                            }
+                        }
+                    }
+                }
+                if candidateIds.allSatisfy({ !stillNeededSongIds.contains($0) }), let songsDir = cloudSongsDir {
+                    let songFile = songsDir.appendingPathComponent(sanitizedPackageFilename(song.title, ext: "pbsong"))
+                    if evictedSongFiles.insert(songFile.standardizedFileURL).inserted,
+                       fm.fileExists(atPath: songFile.path),
+                       evictItemRecursively(at: songFile) {
+                        setlistDidFreeAny.insert(stdURL)
                     }
                 }
                 for track in song.tracks where !stillNeededTrackIds.contains(track.id) {
-                    let cached = PlaybackFileManager.shared.cachedStemURL(for: track.id)
-                    if fm.fileExists(atPath: cached.path) {
-                        try? fm.removeItem(at: cached)
+                    if evictedCachedTrackIds.insert(track.id).inserted {
+                        let cached = PlaybackFileManager.shared.cachedStemURL(for: track.id)
+                        if fm.fileExists(atPath: cached.path) {
+                            let bytes = directoryOrFileSizeBytes(at: cached)
+                            if (try? fm.removeItem(at: cached)) != nil {
+                                freedLocalCacheBytes += bytes
+                                setlistDidFreeAny.insert(stdURL)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !evictableContentOwnerIds.isEmpty {
+            let contentDir = stemCacheDir.appendingPathComponent(ContentAddressedTransposedCache.directoryName, isDirectory: true)
+            let beforeContentBytes = directoryOrFileSizeBytes(at: contentDir)
+            let contentCache = PlaybackFileManager.contentTransposedCache(for: stemCacheDir)
+            let contentRemoved = contentCache.detachOwners(
+                evictableContentOwnerIds,
+                protectedOwners: stillNeededSongIds,
+                deleteUnreferenced: true
+            )
+            if contentRemoved > 0 {
+                let afterContentBytes = directoryOrFileSizeBytes(at: contentDir)
+                freedLocalCacheBytes += max(0, beforeContentBytes - afterContentBytes)
+                for (stdURL, meta) in targetMetasByStd {
+                    if meta.songEntries.contains(where: { song in
+                        if evictableContentOwnerIds.contains(song.id) { return true }
+                        if let srcId = song.sourceSongId, evictableContentOwnerIds.contains(srcId) { return true }
+                        return song.tracks.contains { tr in
+                            guard tr.relativeAudioPath.hasPrefix("cloudstems/") else { return false }
+                            let comps = tr.relativeAudioPath.split(separator: "/")
+                            return comps.count >= 3 && UUID(uuidString: String(comps[1])).map(evictableContentOwnerIds.contains) == true
+                        }
+                    }) {
+                        setlistDidFreeAny.insert(stdURL)
                     }
                 }
             }
         }
 
-        // 4. Evict heavy files inside the .pbsession while preserving lightweight JSON & artwork metadata
-        Self.evictItemRecursively(at: url)
-        refreshSetlists()
-        refreshSongs()
+        // 4. Evict heavy files inside each targeted .pbsession while preserving lightweight JSON & artwork metadata
+        var evictedURLs: [URL] = []
+        for (stdURL, rawURL) in targetURLsByStd {
+            if evictItemRecursively(at: rawURL) {
+                setlistDidFreeAny.insert(stdURL)
+            }
+            evictedURLs.append(rawURL)
+            invalidateSetlistPackageCache(for: rawURL)
+        }
+        invalidateSongPackageCache(for: nil)
+
+        return DeviceEvictionResult(
+            processedSetlistCount: targetURLsByStd.count,
+            freedSetlistCount: setlistDidFreeAny.count,
+            freedLocalCacheBytes: freedLocalCacheBytes,
+            evictedURLs: evictedURLs
+        )
     }
 
-    private nonisolated static func evictItemRecursively(at url: URL) {
+    private nonisolated static func directoryOrFileSizeBytes(at url: URL) -> Int64 {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else { return 0 }
+        let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+        if !isDir {
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            return Int64(max(0, size))
+        }
+        var total: Int64 = 0
+        if let enumerator = fm.enumerator(at: url, includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey]) {
+            for case let child as URL in enumerator {
+                let vals = try? child.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
+                if vals?.isDirectory == true { continue }
+                total += Int64(max(0, vals?.fileSize ?? 0))
+            }
+        }
+        return total
+    }
+
+    @discardableResult
+    private nonisolated static func evictItemRecursively(at url: URL) -> Bool {
         let fm = FileManager.default
         let isUbiquitous = (try? url.resourceValues(forKeys: [.isUbiquitousItemKey]).isUbiquitousItem) ?? fm.isUbiquitousItem(at: url)
-        guard isUbiquitous else { return }
+        guard isCloudStorageURL(url) || isUbiquitous else { return false }
+        var evictedAny = false
         if let enumerator = fm.enumerator(at: url, includingPropertiesForKeys: [.isDirectoryKey]) {
             for case let child as URL in enumerator {
                 let ext = child.pathExtension.lowercased()
                 if ext == "json" || ext == "png" || ext == "jpg" || ext == "jpeg" { continue }
                 if (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true { continue }
-                try? fm.evictUbiquitousItem(at: child)
+                if (try? fm.evictUbiquitousItem(at: child)) != nil {
+                    evictedAny = true
+                }
             }
         } else {
             let ext = url.pathExtension.lowercased()
             if ext != "json" && ext != "png" && ext != "jpg" && ext != "jpeg" {
-                try? fm.evictUbiquitousItem(at: url)
+                if (try? fm.evictUbiquitousItem(at: url)) != nil {
+                    evictedAny = true
+                }
             }
         }
+        return evictedAny
     }
 
     private nonisolated static func readSessionMetadata(at url: URL) -> SessionPackageMetadata? {
@@ -1976,6 +3246,7 @@ public final class LibraryBrowserManager: ObservableObject {
         if item.source == .cloud, let identity = deletedIdentity, let cloudRoot = cloudRootURL {
             JellyCloudMirror.shared.removeSongAsync(songId: identity.songId, variantIds: identity.variantIds, cloudRoot: cloudRoot)
         }
+        Self.invalidateSongPackageCache(for: item.url)
         refreshSongs()
     }
 
@@ -2229,6 +3500,10 @@ public final class LibraryBrowserManager: ObservableObject {
         func updatePackage(at pkgURL: URL) -> Bool {
             let songJsonURL = pkgURL.appendingPathComponent("song.json")
             let data: Data? = {
+                let isCloud = Self.isCloudStorageURL(songJsonURL)
+                if isCloud && !Self.checkIsDownloaded(at: songJsonURL) {
+                    return Self.coordinateReadSmallCloudFile(at: songJsonURL, timeout: 5.0)
+                }
                 if fm.fileExists(atPath: songJsonURL.path), let local = try? Data(contentsOf: songJsonURL) {
                     return local
                 }
@@ -2273,9 +3548,17 @@ public final class LibraryBrowserManager: ObservableObject {
 
         let localDir = localSongsDirOverride ?? songsDirectory
         let localMatch: URL = {
-            if localSongsDirOverride == nil,
-               let match = songs.first(where: { $0.source == .local && $0.title.caseInsensitiveCompare(rawTitle) == .orderedSame }) {
-                return match.url
+            if localSongsDirOverride == nil {
+                if let idMatch = songs.first(where: {
+                    $0.source == .local && ($0.songId == song.sourceSongId || $0.songId == song.id)
+                }) {
+                    return idMatch.url
+                }
+                if let titleMatch = songs.first(where: {
+                    $0.source == .local && $0.title.caseInsensitiveCompare(rawTitle) == .orderedSame
+                }) {
+                    return titleMatch.url
+                }
             }
             return localDir.appendingPathComponent(fileName)
         }()
@@ -2285,9 +3568,17 @@ public final class LibraryBrowserManager: ObservableObject {
 
         if let cloudDir = cloudSongsDirOverride ?? cloudSongsDirectory {
             let cloudMatch: URL = {
-                if cloudSongsDirOverride == nil,
-                   let match = songs.first(where: { $0.source == .cloud && $0.title.caseInsensitiveCompare(rawTitle) == .orderedSame }) {
-                    return match.url
+                if cloudSongsDirOverride == nil {
+                    if let idMatch = songs.first(where: {
+                        $0.source == .cloud && ($0.songId == song.sourceSongId || $0.songId == song.id)
+                    }) {
+                        return idMatch.url
+                    }
+                    if let titleMatch = songs.first(where: {
+                        $0.source == .cloud && $0.title.caseInsensitiveCompare(rawTitle) == .orderedSame
+                    }) {
+                        return titleMatch.url
+                    }
                 }
                 return cloudDir.appendingPathComponent(fileName)
             }()

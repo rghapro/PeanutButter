@@ -3,8 +3,32 @@ import AVFoundation
 import Accelerate
 import AppKit
 import Darwin
+import ObjectiveC
 import zlib
 import JellyChartKit
+
+/// File fingerprint recording that an uncompressed Float32 `AVAudioPCMBuffer` in RAM
+/// was decoded directly from a specific lossless audio file on disk.
+public struct LosslessBufferProvenance: Equatable, Sendable {
+    public let standardizedSourcePath: String
+    public let fileSize: UInt64
+    public let modTime: TimeInterval
+
+    public init(standardizedSourcePath: String, fileSize: UInt64, modTime: TimeInterval) {
+        self.standardizedSourcePath = standardizedSourcePath
+        self.fileSize = fileSize
+        self.modTime = modTime
+    }
+}
+
+private final class LosslessBufferProvenanceBox: NSObject {
+    let provenance: LosslessBufferProvenance
+    init(_ provenance: LosslessBufferProvenance) {
+        self.provenance = provenance
+    }
+}
+
+private var losslessBufferProvenanceAssocKey: UInt8 = 0
 
 /// Serialized track metadata inside a .pbsong or .pbsession package
 public struct TrackFileMetadata: Codable, Sendable {
@@ -191,6 +215,9 @@ public struct SongPackageMetadata: Codable, Sendable {
     public var defaultSmpteCue: SMPTECue? = nil
     public var proPresenterPlaylist: Int? = nil
     public var proPresenterPlaylistItem: Int? = nil
+    public var proPresenterTarget: ProPresenterSongTarget? = nil
+    public var proPresenterCues: [ProPresenterCue] = []
+    public var defaultProPresenterCues: [ProPresenterCue]? = nil
     public var transitionType: SongTransitionType = .cueNextSong
     public var continuePad: Bool = false
     public var continueClick: Bool = false
@@ -302,6 +329,7 @@ public struct SongPackageMetadata: Codable, Sendable {
     public var skipInJellyCharts: Bool? = nil
     public var chartsUpdatedAt: Date? = nil
     public var playbackContentKey: String? = nil
+    public var sourceSongId: UUID? = nil
     
     public init(
         version: Int = 3,
@@ -334,6 +362,9 @@ public struct SongPackageMetadata: Codable, Sendable {
         defaultSmpteCue: SMPTECue? = nil,
         proPresenterPlaylist: Int? = nil,
         proPresenterPlaylistItem: Int? = nil,
+        proPresenterTarget: ProPresenterSongTarget? = nil,
+        proPresenterCues: [ProPresenterCue] = [],
+        defaultProPresenterCues: [ProPresenterCue]? = nil,
         transitionType: SongTransitionType = .cueNextSong,
         continuePad: Bool = false,
         continueClick: Bool = false,
@@ -381,7 +412,8 @@ public struct SongPackageMetadata: Codable, Sendable {
         chartVariants: [SongChartVariantMetadata]? = nil,
         skipInJellyCharts: Bool? = nil,
         chartsUpdatedAt: Date? = nil,
-        playbackContentKey: String? = nil
+        playbackContentKey: String? = nil,
+        sourceSongId: UUID? = nil
     ) {
         self.version = version
         self.id = id
@@ -413,6 +445,9 @@ public struct SongPackageMetadata: Codable, Sendable {
         self.defaultSmpteCue = defaultSmpteCue
         self.proPresenterPlaylist = proPresenterPlaylist
         self.proPresenterPlaylistItem = proPresenterPlaylistItem
+        self.proPresenterTarget = proPresenterTarget
+        self.proPresenterCues = proPresenterCues
+        self.defaultProPresenterCues = defaultProPresenterCues
         self.transitionType = transitionType
         self.continuePad = continuePad
         self.continueClick = continueClick
@@ -461,18 +496,19 @@ public struct SongPackageMetadata: Codable, Sendable {
         self.skipInJellyCharts = skipInJellyCharts
         self.chartsUpdatedAt = chartsUpdatedAt
         self.playbackContentKey = playbackContentKey
+        self.sourceSongId = sourceSongId
     }
     
     enum CodingKeys: String, CodingKey {
         case version, id, title, artist, bpm, originalBPM, timeSignatureNumerator, timeSignatureDenominator
         case musicalKey, transposeSemitones, preserveVocalFormants, sections, defaultSections, savedArrangements, activeArrangementId, tracks
         case beatGrid, timeSignatureChanges, tempoEvents, keyChanges, midiCues, directionalCues, automationPoints, smpteCue
-        case defaultMidiCues, defaultDirectionalCues, defaultAutomationPoints, defaultSmpteCue
-        case proPresenterPlaylist, proPresenterPlaylistItem, transitionType, continuePad, continueClick, autoLinkDelaySeconds, autoLinkDelayMeasures, continuePadKeySource, autoLinkClickTempoSource, cueNextSongSection, announceSongEnabled, endFadeOutEnabled, fadeEndSectionEnabled, startPadWithSong, padPresetId, padIntroOutroOnly, artworkData, compositeWaveformPreviewData
+        case defaultMidiCues, defaultDirectionalCues, defaultAutomationPoints, defaultSmpteCue, defaultProPresenterCues
+        case proPresenterPlaylist, proPresenterPlaylistItem, proPresenterTarget, proPresenterCues, transitionType, continuePad, continueClick, autoLinkDelaySeconds, autoLinkDelayMeasures, continuePadKeySource, autoLinkClickTempoSource, cueNextSongSection, announceSongEnabled, endFadeOutEnabled, fadeEndSectionEnabled, startPadWithSong, padPresetId, padIntroOutroOnly, artworkData, compositeWaveformPreviewData
         case clickSource, guideSource, guideVoice, guideFallbackVoice, clickSound, usesDefaultClickSound, usesDefaultGuideVoice, usesDefaultGuideFallback
         case clickAccentEnabled, clickQuarterEnabled, clickEighthEnabled, clickSixteenthEnabled
         case clickAccentVolume, clickQuarterVolume, clickEighthVolume, clickSixteenthVolume
-        case guideCountInEnabled, speakDirectionalCuesOnUploadedGuide, guideSectionsVolume, guideSectionsEnabled, guideDirectionsVolume, guideDirectionsEnabled, guideFallbackVolume, guideFallbackEnabled, autoInfiniteLoop, excludesClickAndGuide, chart, chartPdfData, chartVariants, skipInJellyCharts, chartsUpdatedAt, playbackContentKey
+        case guideCountInEnabled, speakDirectionalCuesOnUploadedGuide, guideSectionsVolume, guideSectionsEnabled, guideDirectionsVolume, guideDirectionsEnabled, guideFallbackVolume, guideFallbackEnabled, autoInfiniteLoop, excludesClickAndGuide, chart, chartPdfData, chartVariants, skipInJellyCharts, chartsUpdatedAt, playbackContentKey, sourceSongId
     }
     
     public init(from decoder: Decoder) throws {
@@ -509,6 +545,9 @@ public struct SongPackageMetadata: Codable, Sendable {
         self.defaultSmpteCue = try container.decodeIfPresent(SMPTECue.self, forKey: .defaultSmpteCue)
         self.proPresenterPlaylist = try container.decodeIfPresent(Int.self, forKey: .proPresenterPlaylist)
         self.proPresenterPlaylistItem = try container.decodeIfPresent(Int.self, forKey: .proPresenterPlaylistItem)
+        self.proPresenterTarget = try container.decodeIfPresent(ProPresenterSongTarget.self, forKey: .proPresenterTarget)
+        self.proPresenterCues = try container.decodeIfPresent([ProPresenterCue].self, forKey: .proPresenterCues) ?? []
+        self.defaultProPresenterCues = try container.decodeIfPresent([ProPresenterCue].self, forKey: .defaultProPresenterCues)
         self.transitionType = try container.decodeIfPresent(SongTransitionType.self, forKey: .transitionType) ?? .cueNextSong
         self.continuePad = try container.decodeIfPresent(Bool.self, forKey: .continuePad) ?? false
         self.continueClick = try container.decodeIfPresent(Bool.self, forKey: .continueClick) ?? false
@@ -557,6 +596,12 @@ public struct SongPackageMetadata: Codable, Sendable {
         self.skipInJellyCharts = try container.decodeIfPresent(Bool.self, forKey: .skipInJellyCharts)
         self.chartsUpdatedAt = try container.decodeIfPresent(Date.self, forKey: .chartsUpdatedAt)
         self.playbackContentKey = try container.decodeIfPresent(String.self, forKey: .playbackContentKey)
+        self.sourceSongId = try container.decodeIfPresent(UUID.self, forKey: .sourceSongId)
+    }
+
+    /// Deterministic cache key matching `Song.pitchKeyChangeSignature` for session-hydration disk-cache lookups.
+    public var pitchKeyChangeSignature: String {
+        Song.computePitchKeyChangeSignature(musicalKey: musicalKey, keyChanges: keyChanges)
     }
 }
 
@@ -746,30 +791,70 @@ public final class PlaybackFileManager: @unchecked Sendable {
         return URL(fileURLWithPath: path)
     }
     
+    public let contentTransposedCache: ContentAddressedTransposedCache
+    let transposedDiskWriter = BoundedTransposedDiskWriter(maxInFlight: 2)
+
+    public func flushPendingTransposedDiskWrites() async {
+        await transposedDiskWriter.flushAll(cache: contentTransposedCache)
+    }
+
     public var stemCacheDirectory: URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let dir = appSupport.appendingPathComponent("PeanutButter/StemCache", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
-    
+
+    public nonisolated static func contentTransposedCache(for stemCacheDir: URL) -> ContentAddressedTransposedCache {
+        if stemCacheDir.standardizedFileURL == shared.stemCacheDirectory.standardizedFileURL {
+            return shared.contentTransposedCache
+        }
+        return ContentAddressedTransposedCache(stemCacheDirectory: stemCacheDir)
+    }
+
     private init() {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let dir = appSupport.appendingPathComponent("PeanutButter/StemCache", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        self.contentTransposedCache = ContentAddressedTransposedCache(stemCacheDirectory: dir)
         cleanupStaleTempDirectoriesAsync()
     }
     
     /// Cleans up any leftover temporary import/export directories in the system temp folder
+    /// and stale `tmp_*` files in `StemCache`.
     private func cleanupStaleTempDirectoriesAsync() {
+        let stemCacheDir = self.stemCacheDirectory
         DispatchQueue.global(qos: .background).async {
             let fm = FileManager.default
             let tmp = fm.temporaryDirectory
-            guard let items = try? fm.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil) else { return }
-            for item in items {
-                let name = item.lastPathComponent
-                if name.hasPrefix("pbsession_import_") ||
-                   name.hasPrefix("pbsession_export_") ||
-                   name.hasPrefix("pbsong_import_") ||
-                   name.hasPrefix("pbsong_export_") {
-                    try? fm.removeItem(at: item)
+            let stalePrefixes = [
+                "pbsession_import_",
+                "pbsession_export_",
+                "pbsong_import_",
+                "pbsong_export_",
+                "pbstems_",
+                "pb_scan_",
+                "pbsession_meta_",
+                "pbsong_meta_",
+                "pb_copy_src_",
+                "pb_meta_read_",
+                "pb_stage_"
+            ]
+            if let items = try? fm.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil) {
+                for item in items {
+                    let name = item.lastPathComponent
+                    if stalePrefixes.contains(where: { name.hasPrefix($0) }) {
+                        try? fm.removeItem(at: item)
+                    }
+                }
+            }
+            if let cacheItems = try? fm.contentsOfDirectory(at: stemCacheDir, includingPropertiesForKeys: [.contentModificationDateKey]) {
+                let cutoff = Date().addingTimeInterval(-300.0)
+                for item in cacheItems where item.lastPathComponent.hasPrefix("tmp_") {
+                    let mtime = (try? item.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date.distantPast
+                    if mtime < cutoff {
+                        try? fm.removeItem(at: item)
+                    }
                 }
             }
         }
@@ -1082,9 +1167,12 @@ public final class PlaybackFileManager: @unchecked Sendable {
         }
         if !LibraryBrowserManager.checkIsDownloaded(at: peaksURL) {
             if triggerDownload {
-                LibraryBrowserManager.ensureCloudItemDownloaded(at: peaksURL, timeout: timeout, isCancelled: isCancelled)
+                guard isCancelled?() != true,
+                      let data = LibraryBrowserManager.coordinateReadSmallCloudFile(at: peaksURL, timeout: timeout) else {
+                    return [:]
+                }
+                return Self.decodeSongPeaksSidecar(data)
             } else {
-                LibraryBrowserManager.triggerCloudDownload(at: peaksURL)
                 return [:]
             }
         }
@@ -1330,10 +1418,132 @@ public final class PlaybackFileManager: @unchecked Sendable {
     public func clearTransposedBuffersFromDisk(songId: UUID) {
         let fm = FileManager.default
         let root = stemCacheDirectory
-        guard let items = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return }
-        let token = "_\(songId.uuidString)"
-        for item in items where item.lastPathComponent.hasPrefix("transposed_") && item.lastPathComponent.contains(token) {
-            try? fm.removeItem(at: item)
+        if let items = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) {
+            let token = "_\(songId.uuidString)"
+            for item in items where item.lastPathComponent.hasPrefix("transposed_") && item.lastPathComponent.contains(token) {
+                try? fm.removeItem(at: item)
+            }
+        }
+        contentTransposedCache.detachOwners([songId], deleteUnreferenced: true)
+    }
+
+    /// Resolves the exact on-disk source URL whose audio is fed into Rubber Band for `track`
+    /// (`losslessURL` / verified lossless RAM provenance when lossless is used; otherwise local `.m4a`).
+    public func resolvedRenderedSourceURL(
+        trackId: UUID,
+        trackFileURL: URL?,
+        trackSourceFileURL: URL?,
+        ramBuffer: AVAudioPCMBuffer?,
+        losslessURL: URL?
+    ) -> URL? {
+        if let wavURL = losslessURL {
+            return wavURL
+        }
+        if let ramBuffer,
+           let prov = Self.losslessProvenance(for: ramBuffer),
+           FileManager.default.fileExists(atPath: prov.standardizedSourcePath) {
+            return URL(fileURLWithPath: prov.standardizedSourcePath)
+        }
+        let fm = FileManager.default
+        let cachedM4a = cachedStemURL(for: trackId)
+        for candidate in [trackFileURL, cachedM4a, trackSourceFileURL].compactMap({ $0 }) {
+            let target = Self.unwrappedCloudTargetURL(for: candidate)
+            if fm.fileExists(atPath: target.path) {
+                return target
+            }
+        }
+        return nil
+    }
+
+    /// Builds a complete content-addressed per-stem cache descriptor off `@MainActor`.
+    public func makeContentStemCacheDescriptor(
+        sourceFileURL: URL,
+        canonicalFormat: AVAudioFormat,
+        inputFrames: Int,
+        semitones: Int,
+        isVocal: Bool,
+        isClickOrGuide: Bool,
+        preserveVocalFormants: Bool,
+        tempoScale: Double,
+        hasPitchKeyChanges: Bool,
+        keyChangeSignature: String
+    ) -> ContentAddressedTransposedCache.StemCacheDescriptor? {
+        guard inputFrames > 0,
+              let sha = contentTransposedCache.sha256Hex(forFileAt: sourceFileURL) else {
+            return nil
+        }
+        let safeTempoScale = (tempoScale.isFinite && tempoScale > 0.0) ? max(0.1, min(4.0, tempoScale)) : 1.0
+        let outputFrames = abs(safeTempoScale - 1.0) > 1e-6
+            ? max(1, Int((Double(inputFrames) / safeTempoScale).rounded()))
+            : inputFrames
+        let effectiveSemitones = isClickOrGuide ? 0 : semitones
+        let effectiveFormant = (!isClickOrGuide && isVocal && preserveVocalFormants && effectiveSemitones != 0)
+        let effectiveKeyChangeSig = (!hasPitchKeyChanges || isClickOrGuide) ? "" : keyChangeSignature
+        return ContentAddressedTransposedCache.StemCacheDescriptor(
+            stemSHA256: sha,
+            canonicalSampleRate: Int(canonicalFormat.sampleRate.rounded()),
+            effectiveSemitones: effectiveSemitones,
+            effectiveFormant: effectiveFormant,
+            inputFrames: inputFrames,
+            outputFrames: outputFrames,
+            tempoScale: safeTempoScale,
+            keyChangeSignature: effectiveKeyChangeSig
+        )
+    }
+
+    /// Loads a single stem from the legacy `transposed_*_<songId>_.../<trackId>.{wav,m4a}` cache directory.
+    public func loadLegacyTransposedStemFromDisk(
+        songId: UUID,
+        trackId: UUID,
+        semitones: Int,
+        preserveVocalFormants: Bool,
+        bpm: Double?,
+        originalBPM: Double?,
+        keyChangeSignature: String,
+        canonicalFormat: AVAudioFormat,
+        compactInt16: Bool
+    ) -> AVAudioPCMBuffer? {
+        let tempoChanged = (bpm != nil && originalBPM != nil && abs(bpm! - originalBPM!) > 0.005)
+        guard semitones != 0 || tempoChanged || !keyChangeSignature.isEmpty else { return nil }
+        let dir = transposedStemCacheDirectory(
+            songId: songId,
+            semitones: semitones,
+            preserveVocalFormants: preserveVocalFormants,
+            bpm: bpm,
+            originalBPM: originalBPM,
+            keyChangeSignature: keyChangeSignature
+        )
+        let fm = FileManager.default
+        let wavURL = dir.appendingPathComponent("\(trackId.uuidString).wav")
+        let m4aURL = dir.appendingPathComponent("\(trackId.uuidString).m4a")
+        let targetURL = fm.fileExists(atPath: wavURL.path) ? wavURL : m4aURL
+        guard fm.fileExists(atPath: targetURL.path) else { return nil }
+        guard let raw = try? readPCMBuffer(from: targetURL), raw.frameLength > 100 else {
+            try? fm.removeItem(at: targetURL)
+            return nil
+        }
+        return Self.normalizeBuffer(raw, to: canonicalFormat, compactInt16: compactInt16)
+    }
+
+    /// Runs an asynchronous low-priority unified LRU + 20 GB disk quota sweep over transposed WAV caches.
+    public func scheduleTransposedCacheQuotaPrune(
+        activeSetlistSongIds: Set<UUID>,
+        maxAgeDays: Double = 30.0,
+        maxTotalBytes: Int64 = ContentAddressedTransposedCache.defaultMaxTransposedCacheBytes
+    ) {
+        let stemDir = self.stemCacheDirectory
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let localSetlistsDir = appSupport.appendingPathComponent("PeanutButter/Setlists", isDirectory: true)
+        let localSongsDir = appSupport.appendingPathComponent("PeanutButter/Songs", isDirectory: true)
+        DispatchQueue.global(qos: .background).async {
+            _ = LibraryBrowserManager.pruneStaleCloudTransposedCaches(
+                stemCacheDir: stemDir,
+                localSetlistsDir: localSetlistsDir,
+                localSongsDir: localSongsDir,
+                activeSetlistSongIds: activeSetlistSongIds,
+                maxAgeDays: maxAgeDays,
+                maxTotalBytes: maxTotalBytes
+            )
         }
     }
     
@@ -1344,10 +1554,27 @@ public final class PlaybackFileManager: @unchecked Sendable {
         bpm: Double? = nil,
         originalBPM: Double? = nil,
         keyChangeSignature: String = "",
-        trackIds: [UUID]
+        trackIds: [UUID],
+        sampleRateHz: Int? = nil
     ) -> Bool {
         let tempoChanged = (bpm != nil && originalBPM != nil && abs(bpm! - originalBPM!) > 0.005)
         guard (semitones != 0 || tempoChanged || !keyChangeSignature.isEmpty), !trackIds.isEmpty else { return false }
+        // 1. O(1) content-addressed song-transform manifest check (zero synchronous file hashing)
+        if let sr = sampleRateHz {
+            let manifestKey = ContentAddressedTransposedCache.songTransformManifestKey(
+                songId: songId,
+                sampleRateHz: sr,
+                semitones: semitones,
+                preserveVocalFormants: preserveVocalFormants,
+                bpm: bpm,
+                originalBPM: originalBPM,
+                keyChangeSignature: keyChangeSignature
+            )
+            if contentTransposedCache.hasManifestStemsOnDisk(manifestKey: manifestKey, trackIds: trackIds) {
+                return true
+            }
+        }
+        // 2. Fallback to legacy per-song transposed_* directory
         let dir = transposedStemCacheDirectory(
             songId: songId,
             semitones: semitones,
@@ -1382,6 +1609,29 @@ public final class PlaybackFileManager: @unchecked Sendable {
         if isCancelled?() == true { return nil }
         let tempoChanged = (bpm != nil && originalBPM != nil && abs(bpm! - originalBPM!) > 0.005)
         guard (semitones != 0 || tempoChanged || !keyChangeSignature.isEmpty), !trackIds.isEmpty else { return nil }
+        // 1. Check content-addressed song-transform manifest first (parallel load + ownership + 24h LRU touch)
+        let srHz = Int(canonicalFormat.sampleRate.rounded())
+        let manifestKey = ContentAddressedTransposedCache.songTransformManifestKey(
+            songId: songId,
+            sampleRateHz: srHz,
+            semitones: semitones,
+            preserveVocalFormants: preserveVocalFormants,
+            bpm: bpm,
+            originalBPM: originalBPM,
+            keyChangeSignature: keyChangeSignature
+        )
+        if let contentLoaded = contentTransposedCache.loadManifestStems(
+            manifestKey: manifestKey,
+            trackIds: trackIds,
+            canonicalFormat: canonicalFormat,
+            compactInt16: compactInt16,
+            ownerSongIds: [songId],
+            isCancelled: isCancelled
+        ) {
+            return contentLoaded
+        }
+        if isCancelled?() == true { return nil }
+        // 2. Fallback to legacy per-song transposed_* directory
         let dir = transposedStemCacheDirectory(
             songId: songId,
             semitones: semitones,
@@ -1428,6 +1678,14 @@ public final class PlaybackFileManager: @unchecked Sendable {
         for idx in 0..<count {
             guard let buf = box[idx] else { return nil }
             result[trackIds[idx]] = buf
+        }
+        if !result.isEmpty {
+            // 24h-throttled True-LRU mtime touch so rapid song switching avoids filesystem metadata churn
+            let now = Date()
+            let mtime = try? dir.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+            if mtime == nil || now.timeIntervalSince(mtime!) >= 86_400.0 {
+                try? fm.setAttributes([.modificationDate: now], ofItemAtPath: dir.path)
+            }
         }
         return result.isEmpty ? nil : result
     }
@@ -1549,6 +1807,192 @@ public final class PlaybackFileManager: @unchecked Sendable {
         cloudStemsDir.appendingPathComponent("\(songId.uuidString).tracks.json")
     }
 
+    /// Normalizes a `.<name>.icloud` placeholder URL back to the real target URL `<name>`.
+    public static func unwrappedCloudTargetURL(for url: URL) -> URL {
+        let name = url.lastPathComponent
+        if name.hasPrefix("."), name.hasSuffix(".icloud"), name.count > 8 {
+            let start = name.index(after: name.startIndex)
+            let end = name.index(name.endIndex, offsetBy: -7)
+            let unwrapped = String(name[start..<end])
+            if !unwrapped.isEmpty {
+                return url.deletingLastPathComponent().appendingPathComponent(unwrapped)
+            }
+        }
+        return url
+    }
+
+    /// Returns the `.<name>.icloud` placeholder URL corresponding to `url`.
+    public static func cloudPlaceholderURL(for url: URL) -> URL {
+        let target = unwrappedCloudTargetURL(for: url)
+        return target.deletingLastPathComponent().appendingPathComponent(".\(target.lastPathComponent).icloud")
+    }
+
+    /// Returns `true` if `url` itself or its `.<name>.icloud` placeholder exists on disk.
+    public static func cloudItemOrPlaceholderExists(at url: URL) -> Bool {
+        let fm = FileManager.default
+        let target = unwrappedCloudTargetURL(for: url)
+        return fm.fileExists(atPath: target.path) || fm.fileExists(atPath: cloudPlaceholderURL(for: target).path)
+    }
+
+    /// Reads `<songId>.tracks.json` when `<songId>.pbstems` (or its `.icloud` placeholder) exists.
+    /// Only enforces `packSize > 1024` when the `.pbstems` file itself is materialized on disk.
+    func readCloudPackManifest(cloudStemsDir: URL, songId: UUID) -> CloudStemPackManifest? {
+        let fm = FileManager.default
+        let packURL = resolveCloudStemPackURL(cloudStemsDir: cloudStemsDir, songId: songId)
+        guard Self.cloudItemOrPlaceholderExists(at: packURL) else { return nil }
+        if fm.fileExists(atPath: packURL.path),
+           let packSize = (try? packURL.resourceValues(forKeys: [.fileSizeKey]).fileSize),
+           packSize <= 1024 {
+            return nil
+        }
+        let sidecarURL = resolveCloudStemPackManifestURL(cloudStemsDir: cloudStemsDir, songId: songId)
+        let sidecarData: Data?
+        if fm.fileExists(atPath: sidecarURL.path) && LibraryBrowserManager.checkIsDownloaded(at: sidecarURL) {
+            sidecarData = try? Data(contentsOf: sidecarURL)
+        } else if Self.cloudItemOrPlaceholderExists(at: sidecarURL) {
+            sidecarData = LibraryBrowserManager.coordinateReadSmallCloudFile(at: sidecarURL, timeout: 6.0)
+        } else {
+            return nil
+        }
+        guard let data = sidecarData else { return nil }
+        return try? JSONDecoder().decode(CloudStemPackManifest.self, from: data)
+    }
+
+    private func candidateCloudStemsRoots(for rootFolder: URL) -> [URL] {
+        let inferredStemsRoot = rootFolder
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Stems", isDirectory: true)
+        var roots: [URL] = []
+        if let configured = LibraryBrowserManager.cloudStemsDirectoryURL {
+            roots.append(configured)
+        }
+        let inferredStd = inferredStemsRoot.standardizedFileURL
+        if !roots.contains(where: { $0.standardizedFileURL == inferredStd }) {
+            roots.append(inferredStemsRoot)
+        }
+        return roots
+    }
+
+    private func candidatePackSongIds(for songEntry: SongPackageMetadata) -> [UUID] {
+        var ids: [UUID] = [songEntry.id]
+        if let srcId = songEntry.sourceSongId, !ids.contains(srcId) {
+            ids.append(srcId)
+        }
+        for tm in songEntry.tracks where tm.relativeAudioPath.hasPrefix("cloudstems/") {
+            let comps = tm.relativeAudioPath.split(separator: "/")
+            if comps.count >= 3, let parsedId = UUID(uuidString: String(comps[1])), !ids.contains(parsedId) {
+                ids.append(parsedId)
+            }
+        }
+        return ids
+    }
+
+    /// Returns `true` if a `<sId>.pbstems` pack (or its `.icloud` placeholder) exists for any candidate ID.
+    public func hasCloudStemPack(for songEntry: SongPackageMetadata, rootFolder: URL) -> Bool {
+        let roots = candidateCloudStemsRoots(for: rootFolder)
+        let ids = candidatePackSongIds(for: songEntry)
+        for root in roots {
+            for sId in ids {
+                if Self.cloudItemOrPlaceholderExists(at: resolveCloudStemPackURL(cloudStemsDir: root, songId: sId)) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    public enum CloudUnpackProgress: Sendable {
+        case downloading(Double?)
+        case unpacking(Double)
+    }
+
+    /// Reference-counted coalescer so multiple songs sharing a single `<songId>.pbstems` pack
+    /// (e.g. duplicated setlist songs) share one download/unpack and cancel only when all waiters cancel.
+    private final class CloudPackCoalescer: @unchecked Sendable {
+        private struct Waiter {
+            let isCancelled: (() -> Bool)?
+            let progressHandler: ((CloudUnpackProgress) -> Void)?
+        }
+        private final class Entry {
+            let group = DispatchGroup()
+            var waiters: [UUID: Waiter] = [:]
+            var latestProgress: CloudUnpackProgress? = nil
+            var result: Bool = false
+        }
+        private let lock = NSLock()
+        private var entries: [String: Entry] = [:]
+
+        func run(
+            key: String,
+            isCancelled: (() -> Bool)?,
+            progressHandler: ((CloudUnpackProgress) -> Void)?,
+            work: (_ isAllCancelled: @escaping () -> Bool, _ reportProgress: @escaping (CloudUnpackProgress) -> Void) -> Bool
+        ) -> Bool {
+            let waiterId = UUID()
+            lock.lock()
+            if let existing = entries[key] {
+                existing.waiters[waiterId] = Waiter(isCancelled: isCancelled, progressHandler: progressHandler)
+                let snapshotProgress = existing.latestProgress
+                let group = existing.group
+                lock.unlock()
+                if let snap = snapshotProgress {
+                    progressHandler?(snap)
+                }
+                while group.wait(timeout: .now() + 0.1) == .timedOut {
+                    if isCancelled?() == true {
+                        lock.lock()
+                        existing.waiters.removeValue(forKey: waiterId)
+                        lock.unlock()
+                        return false
+                    }
+                }
+                lock.lock()
+                existing.waiters.removeValue(forKey: waiterId)
+                let out = existing.result
+                lock.unlock()
+                return (isCancelled?() == true) ? false : out
+            }
+
+            let entry = Entry()
+            entry.group.enter()
+            entry.waiters[waiterId] = Waiter(isCancelled: isCancelled, progressHandler: progressHandler)
+            entries[key] = entry
+            lock.unlock()
+
+            let isAllCancelled: () -> Bool = { [weak self] in
+                guard let self = self else { return true }
+                self.lock.lock()
+                defer { self.lock.unlock() }
+                if entry.waiters.isEmpty { return true }
+                return entry.waiters.values.allSatisfy { $0.isCancelled?() == true }
+            }
+
+            let reportProgress: (CloudUnpackProgress) -> Void = { [weak self] state in
+                guard let self = self else { return }
+                self.lock.lock()
+                entry.latestProgress = state
+                let handlers = entry.waiters.values.compactMap { $0.progressHandler }
+                self.lock.unlock()
+                for handler in handlers {
+                    handler(state)
+                }
+            }
+
+            let ok = work(isAllCancelled, reportProgress)
+
+            lock.lock()
+            entry.result = ok
+            entry.waiters.removeValue(forKey: waiterId)
+            entries.removeValue(forKey: key)
+            lock.unlock()
+            entry.group.leave()
+
+            return (isCancelled?() == true) ? false : ok
+        }
+    }
+    private let cloudPackCoalescer = CloudPackCoalescer()
+
     /// Packs all `.m4a` stems + a `tracks.json` manifest (`byId` & `byName`) for `songId` into a single
     /// uncompressed archive (`<CloudRoot>/Stems/<songId>.pbstems`) so Google Drive / iCloud / Dropbox
     /// syncs one atomic file per song instead of 20–40 loose files.
@@ -1572,11 +2016,11 @@ public final class PlaybackFileManager: @unchecked Sendable {
             try? fm.removeItem(at: looseDir)
         }
 
-        // Fast-path 1: if `<songId>.pbstems` and `<songId>.tracks.json` already exist and contain all track IDs, skip repack
-        if fm.fileExists(atPath: packURL.path),
-           let packSize = (try? packURL.resourceValues(forKeys: [.fileSizeKey]).fileSize), packSize > 1024,
-           let sidecarData = try? Data(contentsOf: sidecarURL),
-           var existingManifest = try? JSONDecoder().decode(CloudStemPackManifest.self, from: sidecarData),
+        // Fast-path 1: if `<songId>.pbstems` (or its `.icloud` placeholder) and `<songId>.tracks.json` exist and contain all track IDs, skip repack
+        let packExistsOrPlaceholder = Self.cloudItemOrPlaceholderExists(at: packURL)
+        let existingSidecarManifest = readCloudPackManifest(cloudStemsDir: cloudStemsDir, songId: songId)
+        if packExistsOrPlaceholder,
+           var existingManifest = existingSidecarManifest,
            !hasLooseM4As {
             let allIdsPresent = audioTracks.allSatisfy { existingManifest.byId[$0.id.uuidString] != nil }
             if allIdsPresent {
@@ -1604,22 +2048,33 @@ public final class PlaybackFileManager: @unchecked Sendable {
         // Seed stagingDir with any existing stems inside `<songId>.pbstems` only if any track is missing locally
         var byId: [String: String] = [:]
         var byName: [String: String] = [:]
+        var existingPackManifestIds: Set<String> = Set(existingSidecarManifest?.byId.keys ?? [:].keys)
 
         let allTracksAvailableLocally = audioTracks.allSatisfy { tm in
             let fileName = "\(tm.id.uuidString).m4a"
             return hasValidCachedStem(for: tm.id) || hasValidStemFile(at: looseDir.appendingPathComponent(fileName))
         }
 
-        if !allTracksAvailableLocally && fm.fileExists(atPath: packURL.path) {
+        if !allTracksAvailableLocally && packExistsOrPlaceholder {
             if !LibraryBrowserManager.checkIsDownloaded(at: packURL) {
                 LibraryBrowserManager.ensureCloudItemDownloaded(at: packURL, timeout: 120.0)
             }
-            try? unzipArchive(archiveURL: packURL, toFolderURL: stagingDir)
+            guard fm.fileExists(atPath: packURL.path) else {
+                PeanutButterLog.storage.error("Refusing to overwrite cloud stem pack \(packURL.lastPathComponent, privacy: .public): existing pack could not be downloaded.")
+                return
+            }
+            do {
+                try unzipArchive(archiveURL: packURL, toFolderURL: stagingDir)
+            } catch {
+                PeanutButterLog.storage.error("Refusing to overwrite cloud stem pack \(packURL.lastPathComponent, privacy: .public): failed to unzip existing pack (\(error.localizedDescription, privacy: .public)).")
+                return
+            }
             let oldManifestURL = stagingDir.appendingPathComponent("tracks.json")
             if let data = try? Data(contentsOf: oldManifestURL),
                let oldManifest = try? JSONDecoder().decode(CloudStemPackManifest.self, from: data) {
                 byId = oldManifest.byId
                 byName = oldManifest.byName
+                existingPackManifestIds.formUnion(oldManifest.byId.keys)
             }
         }
 
@@ -1660,6 +2115,32 @@ public final class PlaybackFileManager: @unchecked Sendable {
         }
 
         guard !byId.isEmpty else { return }
+
+        // Partial-overwrite guard: refuse to replace an existing cloud pack if any expected track
+        // (or any previously recorded manifest track when not fully hydrated locally) is missing.
+        if packExistsOrPlaceholder {
+            let missingRequested = audioTracks.filter { tm in
+                let stagedFile = stagingDir.appendingPathComponent("\(tm.id.uuidString).m4a")
+                return !hasValidStemFile(at: stagedFile)
+            }
+            if !missingRequested.isEmpty {
+                PeanutButterLog.storage.error("Refusing to overwrite cloud stem pack \(packURL.lastPathComponent, privacy: .public): \(missingRequested.count) expected track(s) missing from staging.")
+                return
+            }
+            if !allTracksAvailableLocally {
+                let missingPrior = existingPackManifestIds.filter { priorId in
+                    guard let fileName = byId[priorId] ?? existingSidecarManifest?.byId[priorId],
+                          let stagedURL = Self.containedFileURL(baseDirectory: stagingDir, relativePath: fileName) else {
+                        return true
+                    }
+                    return !hasValidStemFile(at: stagedURL)
+                }
+                if !missingPrior.isEmpty {
+                    PeanutButterLog.storage.error("Refusing to overwrite cloud stem pack \(packURL.lastPathComponent, privacy: .public): \(missingPrior.count) existing manifest track(s) missing from staging.")
+                    return
+                }
+            }
+        }
 
         let manifest = CloudStemPackManifest(songId: songId, byId: byId, byName: byName)
         guard let manifestData = try? JSONEncoder().encode(manifest) else { return }
@@ -1706,7 +2187,8 @@ public final class PlaybackFileManager: @unchecked Sendable {
         rootFolder: URL,
         satisfiedTrackIds: Set<UUID> = [],
         isCancelled: (() -> Bool)? = nil,
-        progressHandler: ((Double) -> Void)? = nil
+        progressHandler: ((Double) -> Void)? = nil,
+        stageProgressHandler: ((CloudUnpackProgress) -> Void)? = nil
     ) -> Bool {
         let fm = FileManager.default
         let missingTracks = songEntry.tracks.filter {
@@ -1714,76 +2196,142 @@ public final class PlaybackFileManager: @unchecked Sendable {
         }
         guard !missingTracks.isEmpty else { return true }
 
-        // Collect candidate cloud Stems root directories and song IDs
-        let inferredStemsRoot = rootFolder
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("Stems", isDirectory: true)
-        var stemsRoots: [URL] = []
-        if let configured = LibraryBrowserManager.cloudStemsDirectoryURL {
-            stemsRoots.append(configured)
-        }
-        if !stemsRoots.contains(where: { $0.standardizedFileURL == inferredStemsRoot.standardizedFileURL }) {
-            stemsRoots.append(inferredStemsRoot)
-        }
+        // Deduplicated cloud Stems root directories and candidate pack song IDs (`id`, `sourceSongId`, `cloudstems/<uuid>`)
+        let stemsRoots = candidateCloudStemsRoots(for: rootFolder)
+        let candidateSongIds = candidatePackSongIds(for: songEntry)
 
-        var candidateSongIds: [UUID] = [songEntry.id]
-        for tm in songEntry.tracks where tm.relativeAudioPath.hasPrefix("cloudstems/") {
-            let comps = tm.relativeAudioPath.split(separator: "/")
-            if comps.count >= 3, let parsedId = UUID(uuidString: String(comps[1])), !candidateSongIds.contains(parsedId) {
-                candidateSongIds.append(parsedId)
+        func allMissingSatisfied() -> Bool {
+            songEntry.tracks.allSatisfy {
+                $0.relativeAudioPath.isEmpty || hasValidCachedStem(for: $0.id) || satisfiedTrackIds.contains($0.id)
             }
         }
 
+        let combinedHandler: ((CloudUnpackProgress) -> Void)? = (progressHandler != nil || stageProgressHandler != nil) ? { state in
+            stageProgressHandler?(state)
+            if let legacy = progressHandler {
+                switch state {
+                case .downloading(let frac):
+                    if let f = frac {
+                        legacy(f * 0.85)
+                    }
+                case .unpacking(let frac):
+                    legacy(0.85 + frac * 0.15)
+                }
+            }
+        } : nil
+
         for stemsRoot in stemsRoots {
+            if allMissingSatisfied() { break }
             for sId in candidateSongIds {
+                if allMissingSatisfied() { break }
                 if isCancelled?() == true { return false }
                 let packURL = resolveCloudStemPackURL(cloudStemsDir: stemsRoot, songId: sId)
-                let packPlaceholder = stemsRoot.appendingPathComponent(".\(packURL.lastPathComponent).icloud")
-                if fm.fileExists(atPath: packURL.path) || fm.fileExists(atPath: packPlaceholder.path) {
-                    if !LibraryBrowserManager.checkIsDownloaded(at: packURL) {
-                        LibraryBrowserManager.ensureCloudItemDownloaded(at: packURL, timeout: 180.0, isCancelled: isCancelled) { dlFrac in
-                            progressHandler?(dlFrac * 0.85)
-                        }
-                    } else {
-                        progressHandler?(0.85)
+                guard Self.cloudItemOrPlaceholderExists(at: packURL) else { continue }
+
+                let coalescedKey = "\(stemsRoot.standardizedFileURL.path)::\(sId.uuidString)"
+                let unpackedOK = cloudPackCoalescer.run(
+                    key: coalescedKey,
+                    isCancelled: isCancelled,
+                    progressHandler: combinedHandler
+                ) { isAllCancelled, reportProgress in
+                    // Never hold lockForCloudPack while calling NSFileCoordinator (avoids lock-order inversion)
+                    let mat = LibraryBrowserManager.materializeCloudFilePinned(
+                        at: packURL,
+                        stallTimeout: 60.0,
+                        maxTotalTimeout: 600.0,
+                        openPinnedFD: true,
+                        isCancelled: isAllCancelled
+                    ) { dlFrac in
+                        reportProgress(.downloading(dlFrac))
                     }
-                    if isCancelled?() == true { return false }
-                    if fm.fileExists(atPath: packURL.path) {
-                        let unpackDir = fm.temporaryDirectory.appendingPathComponent("pbstems_unpack_\(UUID().uuidString)", isDirectory: true)
-                        try? fm.createDirectory(at: unpackDir, withIntermediateDirectories: true)
-                        defer { try? fm.removeItem(at: unpackDir) }
+                    defer {
+                        if let fd = mat.pinnedFD, fd >= 0 {
+                            Darwin.close(fd)
+                        }
+                    }
+                    guard mat.success else {
+                        if !mat.wasCancelled, let errMsg = mat.errorMessage {
+                            PeanutButterLog.storage.error("Failed to materialize cloud stem pack \(packURL.lastPathComponent, privacy: .public): \(errMsg, privacy: .public)")
+                        }
+                        return false
+                    }
+                    if isAllCancelled() { return false }
 
-                        if (try? unzipArchive(archiveURL: packURL, toFolderURL: unpackDir)) != nil {
-                            progressHandler?(0.92)
-                            var manifest: CloudStemPackManifest? = nil
-                            let manifestURL = unpackDir.appendingPathComponent("tracks.json")
-                            if let data = try? Data(contentsOf: manifestURL) {
-                                manifest = try? JSONDecoder().decode(CloudStemPackManifest.self, from: data)
-                            } else if let sidecarData = try? Data(contentsOf: resolveCloudStemPackManifestURL(cloudStemsDir: stemsRoot, songId: sId)) {
-                                manifest = try? JSONDecoder().decode(CloudStemPackManifest.self, from: sidecarData)
+                    reportProgress(.unpacking(0.0))
+                    if let fd = mat.pinnedFD, fd >= 0 {
+                        do {
+                            try extractCloudStemPackParallel(
+                                fromFileDescriptor: fd,
+                                songEntry: songEntry,
+                                stemsRoot: stemsRoot,
+                                songId: sId,
+                                satisfiedTrackIds: satisfiedTrackIds,
+                                isCancelled: isAllCancelled
+                            ) { extractFrac in
+                                reportProgress(.unpacking(extractFrac))
                             }
+                            reportProgress(.unpacking(1.0))
+                            return true
+                        } catch {
+                            PeanutButterLog.storage.error("Failed parallel pread extract of cloud stem pack \(packURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                            return false
+                        }
+                    }
 
-                            // 1. Copy every <uuid>.m4a directly into StemCache
-                            if let unpackedFiles = try? fm.contentsOfDirectory(at: unpackDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
-                                for file in unpackedFiles where file.pathExtension.lowercased() == "m4a" {
-                                    let baseName = file.deletingPathExtension().lastPathComponent
-                                    if let trackUUID = UUID(uuidString: baseName), !hasValidCachedStem(for: trackUUID) {
-                                        try? linkOrCopyFile(from: file, to: cachedStemURL(for: trackUUID))
-                                    }
-                                }
+                    let unpackDir = fm.temporaryDirectory.appendingPathComponent("pbstems_unpack_\(UUID().uuidString)", isDirectory: true)
+                    try? fm.createDirectory(at: unpackDir, withIntermediateDirectories: true)
+                    defer { try? fm.removeItem(at: unpackDir) }
+
+                    do {
+                        try unzipArchive(archiveURL: packURL, toFolderURL: unpackDir)
+                    } catch {
+                        PeanutButterLog.storage.error("Failed to unzip cloud stem pack \(packURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                        return false
+                    }
+                    reportProgress(.unpacking(0.5))
+
+                    var manifest: CloudStemPackManifest? = nil
+                    let manifestURL = unpackDir.appendingPathComponent("tracks.json")
+                    if let data = try? Data(contentsOf: manifestURL) {
+                        manifest = try? JSONDecoder().decode(CloudStemPackManifest.self, from: data)
+                    } else {
+                        manifest = readCloudPackManifest(cloudStemsDir: stemsRoot, songId: sId)
+                    }
+
+                    // 1. Copy every <uuid>.m4a directly into StemCache
+                    if let unpackedFiles = try? fm.contentsOfDirectory(at: unpackDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+                        for file in unpackedFiles where file.pathExtension.lowercased() == "m4a" {
+                            let baseName = file.deletingPathExtension().lastPathComponent
+                            if let trackUUID = UUID(uuidString: baseName), !hasValidCachedStem(for: trackUUID) {
+                                try? linkOrCopyFile(from: file, to: cachedStemURL(for: trackUUID))
                             }
+                        }
+                    }
 
-                            // 2. Track-Name Fallback: if a track's UUID changed across imports, resolve by lowercased track name
-                            if let manifest = manifest {
-                                for tm in songEntry.tracks where !tm.relativeAudioPath.isEmpty && !hasValidCachedStem(for: tm.id) {
-                                    if let matchedFileName = manifest.byId[tm.id.uuidString] ?? manifest.byName[tm.name.lowercased()],
-                                       let srcFile = Self.containedFileURL(baseDirectory: unpackDir, relativePath: matchedFileName) {
-                                        if hasValidStemFile(at: srcFile) {
-                                            try? linkOrCopyFile(from: srcFile, to: cachedStemURL(for: tm.id))
-                                        }
-                                    }
-                                }
+                    // 2. Track-Name Fallback inside the shared pack
+                    if let manifest = manifest {
+                        for (idStr, matchedFileName) in manifest.byId {
+                            if let tId = UUID(uuidString: idStr),
+                               !hasValidCachedStem(for: tId),
+                               let srcFile = Self.containedFileURL(baseDirectory: unpackDir, relativePath: matchedFileName),
+                               hasValidStemFile(at: srcFile) {
+                                try? linkOrCopyFile(from: srcFile, to: cachedStemURL(for: tId))
+                            }
+                        }
+                    }
+                    reportProgress(.unpacking(1.0))
+                    return true
+                }
+
+                // Caller-specific track-name fallback if `songEntry` has remapped track UUIDs
+                if unpackedOK, let manifest = readCloudPackManifest(cloudStemsDir: stemsRoot, songId: sId) {
+                    let stillMissing = songEntry.tracks.filter { !$0.relativeAudioPath.isEmpty && !hasValidCachedStem(for: $0.id) }
+                    if !stillMissing.isEmpty {
+                        for tm in stillMissing {
+                            if let matchedFileName = manifest.byId[tm.id.uuidString] ?? manifest.byName[tm.name.lowercased()],
+                               let mappedStemId = UUID(uuidString: URL(fileURLWithPath: matchedFileName).deletingPathExtension().lastPathComponent),
+                               hasValidCachedStem(for: mappedStemId) {
+                                try? linkOrCopyFile(from: cachedStemURL(for: mappedStemId), to: cachedStemURL(for: tm.id))
                             }
                         }
                     }
@@ -1791,10 +2339,10 @@ public final class PlaybackFileManager: @unchecked Sendable {
             }
         }
 
-        return songEntry.tracks.allSatisfy { $0.relativeAudioPath.isEmpty || hasValidCachedStem(for: $0.id) }
+        return songEntry.tracks.allSatisfy { $0.relativeAudioPath.isEmpty || hasValidCachedStem(for: $0.id) || satisfiedTrackIds.contains($0.id) }
     }
 
-    private func resolvePackageStemURL(
+    func resolvePackageStemURL(
         relativePath: String,
         rootFolder: URL,
         triggerDownload: Bool = false,
@@ -1860,10 +2408,16 @@ public final class PlaybackFileManager: @unchecked Sendable {
                 }
             }
 
-            // Cross-song-folder fallback: search `<CloudRoot>/Stems/*/<trackId>.m4a` if songId changed
-            if let targetFileName = subPath.split(separator: "/").last.map(String.init),
+            // Cross-song-folder fallback: search `<CloudRoot>/Stems/*/<trackId>.m4a` only if no `.pbstems` pack exists for this song
+            let subComps = subPath.split(separator: "/")
+            let parsedPackId = subComps.count >= 2 ? UUID(uuidString: String(subComps[0])) : nil
+            let stemsRoots = candidateCloudStemsRoots(for: rootFolder)
+            let hasPack = parsedPackId.map { pId in
+                stemsRoots.contains { Self.cloudItemOrPlaceholderExists(at: resolveCloudStemPackURL(cloudStemsDir: $0, songId: pId)) }
+            } ?? false
+            if !hasPack,
+               let targetFileName = subComps.last.map(String.init),
                !targetFileName.isEmpty && targetFileName != "." && targetFileName != ".." {
-                let stemsRoots = [LibraryBrowserManager.cloudStemsDirectoryURL, inferredStemsRoot].compactMap { $0 }
                 for stemsRoot in stemsRoots {
                     guard let songDirs = try? fm.contentsOfDirectory(at: stemsRoot, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else { continue }
                     for sDir in songDirs {
@@ -1911,7 +2465,8 @@ public final class PlaybackFileManager: @unchecked Sendable {
         from sourceURL: URL,
         to destinationURL: URL,
         isSong: Bool,
-        overrideSetlistName: String? = nil
+        overrideSetlistName: String? = nil,
+        progressHandler: ((Double, String) -> Void)? = nil
     ) throws {
         let fm = FileManager.default
         LibraryBrowserManager.ensureCloudItemDownloaded(at: sourceURL)
@@ -1951,7 +2506,23 @@ public final class PlaybackFileManager: @unchecked Sendable {
         if isSong {
             let srcJSON = rootFolder.appendingPathComponent("song.json")
             var meta = try decoder.decode(SongPackageMetadata.self, from: try Data(contentsOf: srcJSON))
-            _ = unpackCloudStemPackIfNeeded(for: meta, rootFolder: rootFolder)
+            let stemSongId = meta.sourceSongId ?? meta.id
+            let packedCloudTrackIds: Set<String> = {
+                guard let csDir = cloudStemsDir,
+                      let manifest = readCloudPackManifest(cloudStemsDir: csDir, songId: stemSongId) else {
+                    return []
+                }
+                return Set(manifest.byId.keys)
+            }()
+            if cloudStemsDir == nil || !meta.tracks.allSatisfy({ $0.relativeAudioPath.isEmpty || packedCloudTrackIds.contains($0.id.uuidString) || hasValidCachedStem(for: $0.id) }) {
+                _ = unpackCloudStemPackIfNeeded(
+                    for: meta,
+                    rootFolder: rootFolder,
+                    progressHandler: { frac in
+                        progressHandler?(frac * 0.6, "Preparing \(meta.title)...")
+                    }
+                )
+            }
             let srcPeaks = loadPeaksSidecarMap(from: rootFolder, triggerDownload: true)
             let srcArt = rootFolder.appendingPathComponent("artwork.png")
             if fm.fileExists(atPath: srcArt.path) {
@@ -1968,6 +2539,20 @@ public final class PlaybackFileManager: @unchecked Sendable {
                 let existingTrackPeaks = srcPeaks[tm.id] ?? TrackFileMetadata.decodePeaks(tm.waveformPeaksData)
                 if !existingTrackPeaks.isEmpty {
                     copiedPeaksByTrackId[tm.id] = existingTrackPeaks
+                }
+                let alreadyInCloudPack = (cloudStemsDir != nil) && packedCloudTrackIds.contains(tm.id.uuidString)
+                if alreadyInCloudPack {
+                    tm = TrackFileMetadata(
+                        id: tm.id, name: tm.name, role: tm.role,
+                        relativeAudioPath: cloudStemRelativePath(songId: stemSongId, trackId: tm.id),
+                        volume: tm.volume, pan: tm.pan, isMuted: tm.isMuted, isSoloed: tm.isSoloed, isSoloSafe: tm.isSoloSafe, isIncluded: tm.isIncluded,
+                        routing: tm.routing, assignedBusName: tm.assignedBusName, includeInWaveform: tm.includeInWaveform,
+                        duration: tm.duration, waveformPeaksData: nil,
+                        relativeTransposedAudioPath: nil, transposedSemitones: tm.transposedSemitones,
+                        sourceFilePath: tm.sourceFilePath
+                    )
+                    updatedTracks.append(tm)
+                    continue
                 }
                 let resolvedAudioURL: URL? = {
                     if hasValidCachedStem(for: tm.id) {
@@ -1988,17 +2573,17 @@ public final class PlaybackFileManager: @unchecked Sendable {
                 }()
                 if let srcAudio = resolvedAudioURL, fm.fileExists(atPath: srcAudio.path) {
                     if !hasValidCachedStem(for: tm.id) && srcAudio.pathExtension.lowercased() == "m4a" {
+                        try? fm.createDirectory(at: stemCacheDirectory, withIntermediateDirectories: true)
                         try? linkOrCopyFile(from: srcAudio, to: cachedStemURL(for: tm.id))
                     }
-                    if let csDir = cloudStemsDir {
-                        let dstStem = resolveCloudStemDestination(cloudStemsDir: csDir, songId: meta.id, trackId: tm.id)
-                        try fm.createDirectory(at: dstStem.deletingLastPathComponent(), withIntermediateDirectories: true)
-                        if !hasValidStemFile(at: dstStem) {
-                            try linkOrCopyFile(from: srcAudio, to: dstStem)
+                    if cloudStemsDir != nil {
+                        if !hasValidCachedStem(for: tm.id), let buf = try? readPCMBuffer(from: srcAudio) {
+                            try? fm.createDirectory(at: stemCacheDirectory, withIntermediateDirectories: true)
+                            try? writeCompressedStem(buf, to: cachedStemURL(for: tm.id))
                         }
                         tm = TrackFileMetadata(
                             id: tm.id, name: tm.name, role: tm.role,
-                            relativeAudioPath: cloudStemRelativePath(songId: meta.id, trackId: tm.id),
+                            relativeAudioPath: cloudStemRelativePath(songId: stemSongId, trackId: tm.id),
                             volume: tm.volume, pan: tm.pan, isMuted: tm.isMuted, isSoloed: tm.isSoloed, isSoloSafe: tm.isSoloSafe, isIncluded: tm.isIncluded,
                             routing: tm.routing, assignedBusName: tm.assignedBusName, includeInWaveform: tm.includeInWaveform,
                             duration: tm.duration, waveformPeaksData: nil,
@@ -2029,7 +2614,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
             writePeaksSidecarIfNeeded(copiedPeaksByTrackId, to: stagingDir.appendingPathComponent("peaks.bin"))
             try encoder.encode(meta).write(to: stagingDir.appendingPathComponent("song.json"), options: .atomic)
             if let csDir = cloudStemsDir {
-                writeCloudStemPack(cloudStemsDir: csDir, songId: meta.id, tracks: updatedTracks)
+                writeCloudStemPack(cloudStemsDir: csDir, songId: stemSongId, tracks: updatedTracks)
             }
         } else {
             let srcJSON = rootFolder.appendingPathComponent("session.json")
@@ -2040,10 +2625,33 @@ public final class PlaybackFileManager: @unchecked Sendable {
             var updatedEntries: [SongPackageMetadata] = []
             var usedDestSongFolders = Set<String>()
             let localLibraryIndex = buildLocalLibraryStemIndex()
+            let totalSongs = max(1, meta.songEntries.count)
             for (songIndex, songEntry) in meta.songEntries.enumerated() {
+                progressHandler?(Double(songIndex) / Double(totalSongs), "Song \(songIndex + 1)/\(totalSongs): \(songEntry.title)")
+                let stemSongId = songEntry.sourceSongId ?? songEntry.id
+                let packedCloudTrackIds: Set<String> = {
+                    guard let csDir = cloudStemsDir,
+                          let manifest = readCloudPackManifest(cloudStemsDir: csDir, songId: stemSongId) else {
+                        return []
+                    }
+                    return Set(manifest.byId.keys)
+                }()
                 let localStems = resolveLocalLibraryStemURLs(for: songEntry, localLibraryIndex: localLibraryIndex)
                 let satisfiedTrackIds = locallyAvailableTrackIds(for: songEntry, localLibraryIndex: localLibraryIndex)
-                _ = unpackCloudStemPackIfNeeded(for: songEntry, rootFolder: rootFolder, satisfiedTrackIds: satisfiedTrackIds)
+                let allAlreadyPackedInCloud = (cloudStemsDir != nil) && songEntry.tracks.allSatisfy {
+                    $0.relativeAudioPath.isEmpty || packedCloudTrackIds.contains($0.id.uuidString) || hasValidCachedStem(for: $0.id) || satisfiedTrackIds.contains($0.id)
+                }
+                if !allAlreadyPackedInCloud {
+                    _ = unpackCloudStemPackIfNeeded(
+                        for: songEntry,
+                        rootFolder: rootFolder,
+                        satisfiedTrackIds: satisfiedTrackIds,
+                        progressHandler: { subFrac in
+                            let overall = (Double(songIndex) + subFrac * 0.8) / Double(totalSongs)
+                            progressHandler?(overall, "Song \(songIndex + 1)/\(totalSongs): \(songEntry.title)")
+                        }
+                    )
+                }
                 let destFolderName = Self.sessionSongFolderName(for: songEntry.id, usedNames: &usedDestSongFolders, fallbackIndex: songIndex)
                 let songSubDir = songsDir.appendingPathComponent(destFolderName, isDirectory: true)
                 try fm.createDirectory(at: songSubDir, withIntermediateDirectories: true)
@@ -2064,6 +2672,19 @@ public final class PlaybackFileManager: @unchecked Sendable {
                     let existingTrackPeaks = srcPeaks[tm.id] ?? TrackFileMetadata.decodePeaks(tm.waveformPeaksData)
                     if !existingTrackPeaks.isEmpty {
                         copiedPeaksByTrackId[tm.id] = existingTrackPeaks
+                    }
+                    let alreadyInCloudPack = (cloudStemsDir != nil) && packedCloudTrackIds.contains(tm.id.uuidString)
+                    if alreadyInCloudPack {
+                        updatedTracks.append(TrackFileMetadata(
+                            id: tm.id, name: tm.name, role: tm.role,
+                            relativeAudioPath: cloudStemRelativePath(songId: stemSongId, trackId: tm.id),
+                            volume: tm.volume, pan: tm.pan, isMuted: tm.isMuted, isSoloed: tm.isSoloed, isSoloSafe: tm.isSoloSafe, isIncluded: tm.isIncluded,
+                            routing: tm.routing, assignedBusName: tm.assignedBusName, includeInWaveform: tm.includeInWaveform,
+                            duration: tm.duration, waveformPeaksData: nil,
+                            relativeTransposedAudioPath: nil, transposedSemitones: tm.transposedSemitones,
+                            sourceFilePath: tm.sourceFilePath
+                        ))
+                        continue
                     }
                     let resolvedAudioURL: URL? = {
                         if hasValidCachedStem(for: tm.id) {
@@ -2088,17 +2709,17 @@ public final class PlaybackFileManager: @unchecked Sendable {
                     }()
                     if let srcAudio = resolvedAudioURL, fm.fileExists(atPath: srcAudio.path) {
                         if !hasValidCachedStem(for: tm.id) && srcAudio.pathExtension.lowercased() == "m4a" {
+                            try? fm.createDirectory(at: stemCacheDirectory, withIntermediateDirectories: true)
                             try? linkOrCopyFile(from: srcAudio, to: cachedStemURL(for: tm.id))
                         }
-                        if let csDir = cloudStemsDir {
-                            let dstStem = resolveCloudStemDestination(cloudStemsDir: csDir, songId: songEntry.id, trackId: tm.id)
-                            try fm.createDirectory(at: dstStem.deletingLastPathComponent(), withIntermediateDirectories: true)
-                            if !hasValidStemFile(at: dstStem) {
-                                try linkOrCopyFile(from: srcAudio, to: dstStem)
+                        if cloudStemsDir != nil {
+                            if !hasValidCachedStem(for: tm.id), let buf = try? readPCMBuffer(from: srcAudio) {
+                                try? fm.createDirectory(at: stemCacheDirectory, withIntermediateDirectories: true)
+                                try? writeCompressedStem(buf, to: cachedStemURL(for: tm.id))
                             }
                             updatedTracks.append(TrackFileMetadata(
                                 id: tm.id, name: tm.name, role: tm.role,
-                                relativeAudioPath: cloudStemRelativePath(songId: songEntry.id, trackId: tm.id),
+                                relativeAudioPath: cloudStemRelativePath(songId: stemSongId, trackId: tm.id),
                                 volume: tm.volume, pan: tm.pan, isMuted: tm.isMuted, isSoloed: tm.isSoloed, isSoloSafe: tm.isSoloSafe, isIncluded: tm.isIncluded,
                                 routing: tm.routing, assignedBusName: tm.assignedBusName, includeInWaveform: tm.includeInWaveform,
                                 duration: tm.duration, waveformPeaksData: nil,
@@ -2131,7 +2752,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
                 updatedEntry.tracks = updatedTracks
                 updatedEntries.append(updatedEntry)
                 if let csDir = cloudStemsDir {
-                    writeCloudStemPack(cloudStemsDir: csDir, songId: songEntry.id, tracks: updatedTracks)
+                    writeCloudStemPack(cloudStemsDir: csDir, songId: stemSongId, tracks: updatedTracks)
                 }
             }
 
@@ -2150,8 +2771,11 @@ public final class PlaybackFileManager: @unchecked Sendable {
             try encoder.encode(meta).write(to: stagingDir.appendingPathComponent("session.json"), options: .atomic)
         }
 
+        progressHandler?(1.0, "Finalizing...")
         try coordinatedReplaceDirectory(stagedDirectoryURL: stagingDir, destinationURL: destinationURL)
-        if !isSong {
+        if isSong {
+            LibraryBrowserManager.invalidateSongPackageCache(for: destinationURL)
+        } else {
             LibraryBrowserManager.invalidateSetlistPackageCache(for: destinationURL)
         }
     }
@@ -2218,6 +2842,13 @@ public final class PlaybackFileManager: @unchecked Sendable {
         }
         
         let stemSongId = song.sourceSongId ?? song.id
+        let packedCloudTrackIds: Set<String> = {
+            guard let csDir = cloudStemsDir,
+                  let manifest = readCloudPackManifest(cloudStemsDir: csDir, songId: stemSongId) else {
+                return []
+            }
+            return Set(manifest.byId.keys)
+        }()
 
         // Safe-Save Guard: Read existing song.json and peaks.bin (if updating an existing package)
         // so an unhydrated track in RAM never overwrites valid metadata or peaks.
@@ -2271,23 +2902,26 @@ public final class PlaybackFileManager: @unchecked Sendable {
             
             var relativePath = ""
             if !shouldSkipAudioExport {
-                if let csDir = cloudStemsDir {
-                    let csURL = self.resolveCloudStemDestination(cloudStemsDir: csDir, songId: stemSongId, trackId: track.id)
-                    do {
-                        try fileManager.createDirectory(at: csURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                        if !self.hasValidStemFile(at: csURL) {
-                            try self.writeOrLinkStem(track: track, buffer: buffers[track.id], to: csURL)
-                        }
+                if cloudStemsDir != nil {
+                    let alreadyInCloudPack = packedCloudTrackIds.contains(track.id.uuidString)
+                    if alreadyInCloudPack {
                         relativePath = self.cloudStemRelativePath(songId: stemSongId, trackId: track.id)
-                    } catch {
-                        if isUnhydratedPlaceholder,
-                           let preserved = existingRelPathById[track.id] ?? existingRelPathByName[track.name.lowercased()],
-                           !preserved.isEmpty {
-                            relativePath = preserved
-                        } else {
-                            recordExportError(error)
+                    } else if self.hasValidCachedStem(for: track.id) {
+                        relativePath = self.cloudStemRelativePath(songId: stemSongId, trackId: track.id)
+                    } else {
+                        do {
+                            try self.writeOrLinkStem(track: track, buffer: buffers[track.id], to: self.cachedStemURL(for: track.id))
+                            relativePath = self.cloudStemRelativePath(songId: stemSongId, trackId: track.id)
+                        } catch {
+                            if isUnhydratedPlaceholder,
+                               let preserved = existingRelPathById[track.id] ?? existingRelPathByName[track.name.lowercased()],
+                               !preserved.isEmpty {
+                                relativePath = preserved
+                            } else {
+                                recordExportError(error)
+                            }
+                            PeanutButterLog.storage.error("Failed to stage cloud stem \(track.name, privacy: .public) (preserved \(relativePath, privacy: .public)): \(error.localizedDescription, privacy: .public)")
                         }
-                        PeanutButterLog.storage.error("Failed to write cloud stem \(track.name, privacy: .public) (preserved \(relativePath, privacy: .public)): \(error.localizedDescription, privacy: .public)")
                     }
                 } else {
                     let stemURL = stemsDir.appendingPathComponent(stemFileName)
@@ -2397,6 +3031,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
                 try coordinatedReplaceFile(stagedFileURL: stagedZip, destinationURL: destinationURL)
             }
         }
+        LibraryBrowserManager.invalidateSongPackageCache(for: destinationURL)
     }
     
     /// Loads a .pbsong or .multitrack package, restoring all stem buffers, sections, tempo, and key in parallel
@@ -2464,12 +3099,16 @@ public final class PlaybackFileManager: @unchecked Sendable {
 
     /// Reads only `song.json` and `artwork.png` from a `.pbsong` package without downloading or decoding audio stems.
     public func loadSongMetadataOnly(from sourceURL: URL) throws -> Song {
-        return try loadSongMetadataFast(from: sourceURL, canonicalFormat: nil).song
+        return try loadSongMetadataFast(from: sourceURL, canonicalFormat: nil, deferCloudSidecars: true).song
     }
 
     /// Stage 1 fast song loader: reads `song.json` and `artwork.png` and builds lightweight stub tracks
     /// so the song card can appear immediately while audio stems download/decode in the background.
-    public func loadSongMetadataFast(from sourceURL: URL, canonicalFormat: AVAudioFormat?) throws -> FastHydratedSong {
+    public func loadSongMetadataFast(
+        from sourceURL: URL,
+        canonicalFormat: AVAudioFormat?,
+        deferCloudSidecars: Bool = false
+    ) throws -> FastHydratedSong {
         let fm = FileManager.default
         var isDir: ObjCBool = false
         var exists = fm.fileExists(atPath: sourceURL.path, isDirectory: &isDir)
@@ -2490,18 +3129,21 @@ public final class PlaybackFileManager: @unchecked Sendable {
         if isDir.boolValue {
             let metaURL = sourceURL.appendingPathComponent("song.json")
             if !LibraryBrowserManager.checkIsDownloaded(at: metaURL) {
-                LibraryBrowserManager.ensureCloudItemDownloaded(at: metaURL)
+                if let coordinated = LibraryBrowserManager.coordinateReadSmallCloudFile(at: metaURL, timeout: 15.0) {
+                    jsonData = coordinated
+                } else {
+                    jsonData = try Data(contentsOf: metaURL)
+                }
+            } else {
+                jsonData = try Data(contentsOf: metaURL)
             }
-            jsonData = try Data(contentsOf: metaURL)
             let artURL = sourceURL.appendingPathComponent("artwork.png")
             if fm.fileExists(atPath: artURL.path) {
                 if LibraryBrowserManager.checkIsDownloaded(at: artURL) {
                     loadedArtwork = try? Data(contentsOf: artURL)
-                } else {
+                } else if !deferCloudSidecars {
                     LibraryBrowserManager.triggerCloudDownload(at: artURL)
                 }
-            } else if fm.fileExists(atPath: sourceURL.appendingPathComponent(".artwork.png.icloud").path) {
-                LibraryBrowserManager.triggerCloudDownload(at: artURL)
             }
             rootFolder = sourceURL
             needsArchiveExtraction = false
@@ -2549,7 +3191,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
         let resolvedClickSource: ClickSource = hasUploadedClickFile ? (songMeta.clickSource ?? .uploaded) : .generated
         let resolvedGuideSource: GuideSource = hasUploadedGuideFile ? (songMeta.guideSource ?? .uploaded) : .generated
 
-        let sidecarPeaks = loadPeaksSidecarMap(from: rootFolder, triggerDownload: true)
+        let sidecarPeaks = loadPeaksSidecarMap(from: rootFolder, triggerDownload: !deferCloudSidecars)
 
         let stubFmt = canonicalFormat ?? AVAudioFormat(standardFormatWithSampleRate: 48000.0, channels: 2)!
         var stubTracks: [(StemTrack, AVAudioPCMBuffer)] = []
@@ -2589,7 +3231,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
             stubTracks.append((stemTrack, tinyBuf))
         }
 
-        let loadedVariants = readChartVariantSidecars(meta: songMeta, from: rootFolder)
+        let loadedVariants = readChartVariantSidecars(meta: songMeta, from: rootFolder, skipEvictedCloudFiles: deferCloudSidecars)
         let builtSong = buildSong(
             from: songMeta,
             artworkOverride: loadedArtwork ?? songMeta.artworkData,
@@ -2722,18 +3364,14 @@ public final class PlaybackFileManager: @unchecked Sendable {
             for songData in allSongsData {
                 let stemSongId = songData.song.sourceSongId ?? songData.song.id
                 if packedCloudTrackIdsBySong[stemSongId] != nil { continue }
-                let packURL = resolveCloudStemPackURL(cloudStemsDir: csDir, songId: stemSongId)
-                let sidecarURL = resolveCloudStemPackManifestURL(cloudStemsDir: csDir, songId: stemSongId)
-                if fileManager.fileExists(atPath: packURL.path),
-                   let packSize = (try? packURL.resourceValues(forKeys: [.fileSizeKey]).fileSize), packSize > 1024,
-                   let sidecarData = try? Data(contentsOf: sidecarURL),
-                   let existingManifest = try? JSONDecoder().decode(CloudStemPackManifest.self, from: sidecarData) {
+                if let existingManifest = readCloudPackManifest(cloudStemsDir: csDir, songId: stemSongId) {
                     packedCloudTrackIdsBySong[stemSongId] = Set(existingManifest.byId.keys)
                 } else {
                     packedCloudTrackIdsBySong[stemSongId] = []
                 }
             }
         }
+        let isAutoSaveMirror = (associatedSessionPath != nil) || (destinationURL.lastPathComponent == "AutoSaveSession.pbsession")
         
         for (songIndex, songData) in allSongsData.enumerated() {
             let songFolderName = Self.sessionSongFolderName(for: songData.song.id, usedNames: &usedSongFolders, fallbackIndex: songIndex)
@@ -2848,31 +3486,59 @@ public final class PlaybackFileManager: @unchecked Sendable {
                     } else {
                         do {
                             let stemSongId = song.sourceSongId ?? song.id
+                            let preserved = existingRelPathByTrackId[track.id]
+                                ?? existingRelPathBySongAndName["\(song.id.uuidString)::\(track.name.lowercased())"]
+                                ?? existingRelPathBySongAndName["\(stemSongId.uuidString)::\(track.name.lowercased())"]
                             let alreadyInCloudPack = (cloudStemsDir != nil) && (packedCloudTrackIdsBySong[stemSongId]?.contains(track.id.uuidString) == true)
-                            let skipExisting: Bool = {
-                                if alreadyInCloudPack { return true }
-                                guard self.hasValidStemFile(at: job.stemURL) else { return false }
-                                if cloudStemsDir != nil { return true }
-                                if canUpdateInPlace && self.hasValidCachedStem(for: track.id) {
-                                    return self.isSameFile(self.cachedStemURL(for: track.id), job.stemURL)
+                            if cloudStemsDir != nil {
+                                // Never write loose stems into live Cloud Drive directories; stage into local StemCache only.
+                                if !alreadyInCloudPack && !self.hasValidCachedStem(for: track.id) {
+                                    try self.writeOrLinkStem(track: track, buffer: job.buffer, to: self.cachedStemURL(for: track.id))
                                 }
-                                return false
-                            }()
-                            if !skipExisting {
-                                try fileManager.createDirectory(at: job.stemURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                                if canUpdateInPlace,
-                                   cloudStemsDir == nil,
-                                   !self.hasValidCachedStem(for: track.id),
-                                   track.fileURL == nil,
-                                   let oldRel = existingRelPathByTrackId[track.id] ?? existingRelPathBySongAndName["\(song.id.uuidString)::\(track.name.lowercased())"],
-                                   let oldLocalFile = Self.containedFileURL(baseDirectory: destinationURL, relativePath: oldRel),
-                                   fileManager.fileExists(atPath: oldLocalFile.path) {
-                                    try self.linkOrCopyFile(from: oldLocalFile, to: job.stemURL)
+                                relPath = job.relativePath
+                            } else if isAutoSaveMirror && isUnhydratedPlaceholder && !hasBackingAudio {
+                                let isCloudBacked: Bool = {
+                                    if preserved?.hasPrefix("cloudstems/") == true { return true }
+                                    if let fu = track.fileURL, LibraryBrowserManager.isCloudStorageURL(fu) { return true }
+                                    if let assoc = associatedSessionPath, LibraryBrowserManager.isURLInCloudLibrary(URL(fileURLWithPath: assoc)) { return true }
+                                    if let csDir = LibraryBrowserManager.cloudStemsDirectoryURL,
+                                       let manifest = self.readCloudPackManifest(cloudStemsDir: csDir, songId: stemSongId),
+                                       manifest.byId[track.id.uuidString] != nil {
+                                        return true
+                                    }
+                                    return false
+                                }()
+                                if isCloudBacked {
+                                    relPath = (preserved?.hasPrefix("cloudstems/") == true)
+                                        ? preserved!
+                                        : self.cloudStemRelativePath(songId: stemSongId, trackId: track.id)
                                 } else {
                                     try self.writeOrLinkStem(track: track, buffer: job.buffer, to: job.stemURL)
+                                    relPath = job.relativePath
                                 }
+                            } else {
+                                let skipExisting: Bool = {
+                                    guard self.hasValidStemFile(at: job.stemURL) else { return false }
+                                    if canUpdateInPlace && self.hasValidCachedStem(for: track.id) {
+                                        return self.isSameFile(self.cachedStemURL(for: track.id), job.stemURL)
+                                    }
+                                    return false
+                                }()
+                                if !skipExisting {
+                                    try fileManager.createDirectory(at: job.stemURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                                    if canUpdateInPlace,
+                                       !self.hasValidCachedStem(for: track.id),
+                                       track.fileURL == nil,
+                                       let oldRel = existingRelPathByTrackId[track.id] ?? existingRelPathBySongAndName["\(song.id.uuidString)::\(track.name.lowercased())"],
+                                       let oldLocalFile = Self.containedFileURL(baseDirectory: destinationURL, relativePath: oldRel),
+                                       fileManager.fileExists(atPath: oldLocalFile.path) {
+                                        try self.linkOrCopyFile(from: oldLocalFile, to: job.stemURL)
+                                    } else {
+                                        try self.writeOrLinkStem(track: track, buffer: job.buffer, to: job.stemURL)
+                                    }
+                                }
+                                relPath = job.relativePath
                             }
-                            relPath = job.relativePath
                         } catch {
                             let stemSongId = song.sourceSongId ?? song.id
                             let preserved = existingRelPathByTrackId[track.id]
@@ -2961,6 +3627,25 @@ public final class PlaybackFileManager: @unchecked Sendable {
         if cloudStemsDir == nil {
             for jobIdx in jobs.indices {
                 guard let primaryIdx = jobs[jobIdx].primaryJobIndex else { continue }
+                if let primaryRel = resultsBox[primaryIdx]?.relativeAudioPath,
+                   primaryRel.hasPrefix("cloudstems/") {
+                    if var meta = resultsBox[jobIdx] {
+                        meta = TrackFileMetadata(
+                            id: meta.id, name: meta.name, role: meta.role,
+                            relativeAudioPath: primaryRel,
+                            volume: meta.volume, pan: meta.pan, isMuted: meta.isMuted, isSoloed: meta.isSoloed,
+                            isSoloSafe: meta.isSoloSafe, isIncluded: meta.isIncluded,
+                            routing: meta.routing, assignedBusName: meta.assignedBusName,
+                            includeInWaveform: meta.includeInWaveform,
+                            duration: meta.duration, waveformPeaksData: meta.waveformPeaksData,
+                            relativeTransposedAudioPath: meta.relativeTransposedAudioPath,
+                            transposedSemitones: meta.transposedSemitones,
+                            sourceFilePath: meta.sourceFilePath
+                        )
+                        resultsBox[jobIdx] = meta
+                    }
+                    continue
+                }
                 let job = jobs[jobIdx]
                 let primaryURL = jobs[primaryIdx].stemURL
                 try fileManager.createDirectory(at: job.stemURL.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -3376,6 +4061,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
                 defaultDirectionalCues: songEntry.defaultDirectionalCues,
                 defaultAutomationPoints: songEntry.defaultAutomationPoints,
                 defaultSmpteCue: songEntry.defaultSmpteCue,
+                defaultProPresenterCues: songEntry.defaultProPresenterCues,
                 stemURLs: stemURLs,
                 timeSignatureChanges: songEntry.timeSignatureChanges,
                 tempoEvents: songEntry.tempoEvents,
@@ -3387,6 +4073,8 @@ public final class PlaybackFileManager: @unchecked Sendable {
                 smpteCue: songEntry.smpteCue,
                 proPresenterPlaylist: songEntry.proPresenterPlaylist,
                 proPresenterPlaylistItem: songEntry.proPresenterPlaylistItem,
+                proPresenterTarget: songEntry.proPresenterTarget,
+                proPresenterCues: songEntry.proPresenterCues,
                 transitionType: songEntry.transitionType,
                 continuePad: songEntry.continuePad,
                 continueClick: songEntry.continueClick,
@@ -3438,6 +4126,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
             song.timeSignatureChanges = songEntry.timeSignatureChanges
             song.tempoEvents = songEntry.tempoEvents
             song.keyChanges = songEntry.keyChanges
+            song.sourceSongId = songEntry.sourceSongId
             
             restoredSongs.append(song)
             songsPlaceholderData.append((song: song, tracks: placeholderTracks))
@@ -3563,13 +4252,8 @@ public final class PlaybackFileManager: @unchecked Sendable {
         rootFolder: URL,
         localLibraryIndex: [LocalLibrarySongEntry]? = nil
     ) {
-        let fm = FileManager.default
         let resolvedLocalIndex = localLibraryIndex ?? buildLocalLibraryStemIndex()
-        let inferredStemsRoot = rootFolder
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("Stems", isDirectory: true)
-        let stemsRoots = [LibraryBrowserManager.cloudStemsDirectoryURL, inferredStemsRoot].compactMap { $0 }
+        let stemsRoots = candidateCloudStemsRoots(for: rootFolder)
 
         for entry in songEntries {
             let satisfied = locallyAvailableTrackIds(for: entry, localLibraryIndex: resolvedLocalIndex)
@@ -3578,18 +4262,23 @@ public final class PlaybackFileManager: @unchecked Sendable {
             }
             guard hasUncached else { continue }
 
-            // 1. Trigger download of the single atomic `<songId>.pbstems` pack if present
+            // 1. Trigger download of the single atomic `<sId>.pbstems` pack if present for any candidate ID
+            var foundPackForSong = false
+            let candidateIds = candidatePackSongIds(for: entry)
             for stemsRoot in stemsRoots {
-                let packURL = resolveCloudStemPackURL(cloudStemsDir: stemsRoot, songId: entry.id)
-                let placeholder = stemsRoot.appendingPathComponent(".\(packURL.lastPathComponent).icloud")
-                if fm.fileExists(atPath: packURL.path) || fm.fileExists(atPath: placeholder.path) {
-                    if !LibraryBrowserManager.checkIsDownloaded(at: packURL) {
-                        LibraryBrowserManager.triggerCloudDownload(at: packURL)
+                for sId in candidateIds {
+                    let packURL = resolveCloudStemPackURL(cloudStemsDir: stemsRoot, songId: sId)
+                    if Self.cloudItemOrPlaceholderExists(at: packURL) {
+                        foundPackForSong = true
+                        if !LibraryBrowserManager.checkIsDownloaded(at: packURL) {
+                            LibraryBrowserManager.triggerCloudDownload(at: packURL)
+                        }
                     }
                 }
             }
 
-            // 2. Also trigger any legacy loose stem files if present
+            // 2. Only trigger legacy loose stem files when no atomic `.pbstems` pack exists
+            guard !foundPackForSong else { continue }
             for tm in entry.tracks where !tm.relativeAudioPath.isEmpty && !hasValidCachedStem(for: tm.id) && !satisfied.contains(tm.id) {
                 if let url = resolvePackageStemURL(relativePath: tm.relativeAudioPath, rootFolder: rootFolder, triggerDownload: false) {
                     if !LibraryBrowserManager.checkIsDownloaded(at: url) {
@@ -3600,6 +4289,12 @@ public final class PlaybackFileManager: @unchecked Sendable {
         }
     }
 
+    public struct SongAudioDecodeResult: @unchecked Sendable {
+        public let tracks: [(StemTrack, AVAudioPCMBuffer)]
+        public let transposedBuffers: [UUID: AVAudioPCMBuffer]
+        public let hydratedAudioTrackIds: Set<UUID>
+    }
+
     /// Stage 2 helper: Ensures archive stems are extracted if needed and decodes a single song's audio buffers in parallel.
     public func decodeSongEntryAudio(
         songEntry: SongPackageMetadata,
@@ -3608,13 +4303,45 @@ public final class PlaybackFileManager: @unchecked Sendable {
         canonicalFormat: AVAudioFormat?,
         localLibraryIndex: [LocalLibrarySongEntry]? = nil,
         keepPCMInMemory: Bool = true,
+        compactInt16: Bool = false,
         maxTrackConcurrency: Int? = nil,
         isCancelled: (() -> Bool)? = nil,
         progressHandler: ((Int, Int) -> Void)? = nil
     ) -> (tracks: [(StemTrack, AVAudioPCMBuffer)], transposedBuffers: [UUID: AVAudioPCMBuffer]) {
+        let res = decodeSongEntryAudioWithStatus(
+            songEntry: songEntry,
+            songIndex: songIndex,
+            rootFolder: rootFolder,
+            canonicalFormat: canonicalFormat,
+            localLibraryIndex: localLibraryIndex,
+            keepPCMInMemory: keepPCMInMemory,
+            compactInt16: compactInt16,
+            maxTrackConcurrency: maxTrackConcurrency,
+            isCancelled: isCancelled,
+            progressHandler: progressHandler
+        )
+        return (res.tracks, res.transposedBuffers)
+    }
+
+    /// Stage 2 helper that preserves all Stage-1 `StemTrack` entries (emitting 1-frame silent stubs on failure/cancel)
+    /// and reports exactly which audio track IDs successfully hydrated. Supports incremental retries via `alreadyHydratedTrackIds`.
+    public func decodeSongEntryAudioWithStatus(
+        songEntry: SongPackageMetadata,
+        songIndex: Int = 0,
+        rootFolder: URL,
+        canonicalFormat: AVAudioFormat?,
+        localLibraryIndex: [LocalLibrarySongEntry]? = nil,
+        keepPCMInMemory: Bool = true,
+        compactInt16: Bool = false,
+        alreadyHydratedTrackIds: Set<UUID> = [],
+        maxTrackConcurrency: Int? = nil,
+        isCancelled: (() -> Bool)? = nil,
+        progressHandler: ((Int, Int) -> Void)? = nil,
+        stageProgressHandler: ((CloudUnpackProgress) -> Void)? = nil
+    ) -> SongAudioDecodeResult {
         let songDir = Self.resolveSessionSongDirectory(rootFolder: rootFolder, songId: songEntry.id, fallbackIndex: songIndex)
         let preloadedPeaks = loadPeaksSidecarMap(from: songDir, triggerDownload: true, timeout: 6.0, isCancelled: isCancelled)
-        let (_, loadedTracks, loadedTransposed) = decodeSongEntry(
+        let result = decodeSongEntryInternal(
             songEntry: songEntry,
             rootFolder: rootFolder,
             chartSidecarFolder: songDir,
@@ -3623,11 +4350,18 @@ public final class PlaybackFileManager: @unchecked Sendable {
             preloadedPeaksByTrackId: preloadedPeaks,
             localLibraryIndex: localLibraryIndex,
             keepPCMInMemory: keepPCMInMemory,
+            compactInt16: compactInt16,
+            alreadyHydratedTrackIds: alreadyHydratedTrackIds,
             maxTrackConcurrency: maxTrackConcurrency,
             isCancelled: isCancelled,
-            progressHandler: progressHandler
+            progressHandler: progressHandler,
+            stageProgressHandler: stageProgressHandler
         )
-        return (loadedTracks, loadedTransposed)
+        return SongAudioDecodeResult(
+            tracks: result.tracks,
+            transposedBuffers: result.transposedBuffers,
+            hydratedAudioTrackIds: result.hydratedAudioTrackIds
+        )
     }
     
     public func extractFullArchiveForHydration(archiveURL: URL, toFolderURL: URL) throws {
@@ -3646,18 +4380,41 @@ public final class PlaybackFileManager: @unchecked Sendable {
     ) -> (byId: [UUID: URL], byName: [String: URL]) {
         let fm = FileManager.default
         let entries = localLibraryIndex ?? buildLocalLibraryStemIndex()
+        let exactSongIds = Set(candidatePackSongIds(for: songEntry))
+        let targetMaxDuration = songEntry.tracks.compactMap { $0.duration }.filter { $0 > 1.0 }.max()
 
         for entry in entries {
             let localMeta = entry.meta
             let pkgURL = entry.packageURL
 
-            let idMatches = localMeta.id == songEntry.id
+            let idMatches = exactSongIds.contains(localMeta.id) || (localMeta.sourceSongId.map { exactSongIds.contains($0) } ?? false)
             let titleMatches = localMeta.title.localizedCaseInsensitiveCompare(songEntry.title) == .orderedSame
             let artistMatches = localMeta.artist.isEmpty || songEntry.artist.isEmpty ||
                 localMeta.artist.localizedCaseInsensitiveCompare(songEntry.artist) == .orderedSame
             let bpmMatches = abs(localMeta.originalBPM - songEntry.originalBPM) < 0.5
+            let contentKeyConflicts: Bool = {
+                guard let a = localMeta.playbackContentKey, !a.isEmpty,
+                      let b = songEntry.playbackContentKey, !b.isEmpty else {
+                    return false
+                }
+                return a != b
+            }()
+            let contentKeyMatches: Bool = {
+                guard let a = localMeta.playbackContentKey, !a.isEmpty,
+                      let b = songEntry.playbackContentKey, !b.isEmpty else {
+                    return false
+                }
+                return a == b
+            }()
+            let durationMatches: Bool = {
+                guard let targetDur = targetMaxDuration,
+                      let localDur = localMeta.tracks.compactMap({ $0.duration }).filter({ $0 > 1.0 }).max() else {
+                    return false
+                }
+                return abs(localDur - targetDur) <= 1.0
+            }()
 
-            if idMatches || (titleMatches && artistMatches && bpmMatches) {
+            if idMatches || (titleMatches && artistMatches && bpmMatches && !contentKeyConflicts && (contentKeyMatches || durationMatches)) {
                 var byId: [UUID: URL] = [:]
                 var byName: [String: URL] = [:]
                 for lt in localMeta.tracks where !lt.relativeAudioPath.isEmpty {
@@ -3690,16 +4447,79 @@ public final class PlaybackFileManager: @unchecked Sendable {
         isCancelled: (() -> Bool)? = nil,
         progressHandler: ((Int, Int) -> Void)? = nil
     ) -> (song: Song, tracks: [(StemTrack, AVAudioPCMBuffer)], transposedBuffers: [UUID: AVAudioPCMBuffer]) {
+        let res = decodeSongEntryInternal(
+            songEntry: songEntry,
+            rootFolder: rootFolder,
+            chartSidecarFolder: chartSidecarFolder,
+            artworkOverride: artworkOverride,
+            canonicalFormat: canonicalFormat,
+            preloadedPeaksByTrackId: preloadedPeaksByTrackId,
+            localLibraryIndex: localLibraryIndex,
+            keepPCMInMemory: keepPCMInMemory,
+            alreadyHydratedTrackIds: [],
+            maxTrackConcurrency: maxTrackConcurrency,
+            isCancelled: isCancelled,
+            progressHandler: progressHandler
+        )
+        return (res.song, res.tracks, res.transposedBuffers)
+    }
+
+    private func decodeSongEntryInternal(
+        songEntry: SongPackageMetadata,
+        rootFolder: URL,
+        chartSidecarFolder: URL? = nil,
+        artworkOverride: Data?,
+        canonicalFormat: AVAudioFormat?,
+        preloadedPeaksByTrackId: [UUID: [Float]] = [:],
+        localLibraryIndex: [LocalLibrarySongEntry]? = nil,
+        keepPCMInMemory: Bool = true,
+        compactInt16: Bool = false,
+        alreadyHydratedTrackIds: Set<UUID> = [],
+        maxTrackConcurrency: Int? = nil,
+        isCancelled: (() -> Bool)? = nil,
+        progressHandler: ((Int, Int) -> Void)? = nil,
+        stageProgressHandler: ((CloudUnpackProgress) -> Void)? = nil
+    ) -> (song: Song, tracks: [(StemTrack, AVAudioPCMBuffer)], transposedBuffers: [UUID: AVAudioPCMBuffer], hydratedAudioTrackIds: Set<UUID>) {
         let fm = FileManager.default
         let trackCount = songEntry.tracks.count
         let localStems = resolveLocalLibraryStemURLs(for: songEntry, localLibraryIndex: localLibraryIndex)
         let satisfiedTrackIds = locallyAvailableTrackIds(for: songEntry, localLibraryIndex: localLibraryIndex)
+            .union(alreadyHydratedTrackIds)
         
         struct DecodedTrackItem {
             let track: StemTrack
             let buffer: AVAudioPCMBuffer
             let persistentURL: URL?
             let transposedBuffer: AVAudioPCMBuffer?
+            let didHydrateAudio: Bool
+        }
+        
+        let fallbackFormat = canonicalFormat ?? AVAudioFormat(standardFormatWithSampleRate: 48000.0, channels: 2)!
+        let fallbackSongDur = songEntry.sections.map { $0.endTime }.max() ?? 0.0
+
+        func makeStubItem(for tm: TrackFileMetadata, resolvedURL: URL?, didHydrate: Bool = false) -> DecodedTrackItem {
+            let tinyBuf = AVAudioPCMBuffer(pcmFormat: fallbackFormat, frameCapacity: 1)!
+            tinyBuf.frameLength = 1
+            let stemTrack = StemTrack(
+                id: tm.id,
+                name: tm.name,
+                role: tm.role,
+                fileURL: resolvedURL,
+                sourceFileURL: tm.sourceFilePath.map { URL(fileURLWithPath: $0) }
+                    ?? self.lookupLocalLosslessSourceURL(for: tm.id),
+                volume: tm.volume,
+                pan: tm.pan,
+                isMuted: tm.isMuted,
+                isSoloed: tm.isSoloed,
+                isSoloSafe: tm.isSoloSafe,
+                isIncluded: tm.isIncluded,
+                routing: tm.routing,
+                assignedBusName: tm.assignedBusName,
+                includeInWaveform: tm.includeInWaveform
+            )
+            stemTrack.duration = (tm.duration ?? 0.0) > 0 ? (tm.duration ?? fallbackSongDur) : fallbackSongDur
+            stemTrack.waveformPeaks = preloadedPeaksByTrackId[tm.id] ?? TrackFileMetadata.decodePeaks(tm.waveformPeaksData)
+            return DecodedTrackItem(track: stemTrack, buffer: tinyBuf, persistentURL: resolvedURL, transposedBuffer: nil, didHydrateAudio: didHydrate)
         }
         
         let decodedBox = UnsafeMutableBufferPointer<DecodedTrackItem?>.allocate(capacity: max(1, trackCount))
@@ -3709,36 +4529,36 @@ public final class PlaybackFileManager: @unchecked Sendable {
             decodedBox.deallocate()
         }
         
-        let fallbackFormat = canonicalFormat ?? AVAudioFormat(standardFormatWithSampleRate: 48000.0, channels: 2)!
         let progressLock = NSLock()
-        var completedTracks = 0
+        var completedTracks = alreadyHydratedTrackIds.count
         // Limit active blocking cloud download waits per song so 30+ stems don't expire their timeout while queued behind earlier stems
         let cloudDownloadSemaphore = DispatchSemaphore(value: 4)
         
         if trackCount > 0 {
             var packReportedProgress = false
-            // Unpack the single atomic `<songId>.pbstems` pack (if present) directly into StemCache first
-            // unless all tracks are already satisfied by local .pbsong packages or StemCache.
-            _ = self.unpackCloudStemPackIfNeeded(
-                for: songEntry,
-                rootFolder: rootFolder,
-                satisfiedTrackIds: satisfiedTrackIds,
-                isCancelled: isCancelled
-            ) { packFrac in
-                packReportedProgress = true
-                if let progressHandler = progressHandler {
-                    let scaled = max(0, min(800, Int((packFrac * 800.0).rounded())))
-                    progressHandler(scaled, 1000)
-                }
+            let hasMissingUnpackTrack = songEntry.tracks.contains {
+                !$0.relativeAudioPath.isEmpty && !alreadyHydratedTrackIds.contains($0.id) && !satisfiedTrackIds.contains($0.id)
+            }
+            if hasMissingUnpackTrack {
+                // Unpack the single atomic `<songId>.pbstems` pack (if present) directly into StemCache first
+                // unless all tracks are already satisfied by local .pbsong packages or StemCache.
+                _ = self.unpackCloudStemPackIfNeeded(
+                    for: songEntry,
+                    rootFolder: rootFolder,
+                    satisfiedTrackIds: satisfiedTrackIds,
+                    isCancelled: isCancelled,
+                    progressHandler: { packFrac in
+                        packReportedProgress = true
+                        if let progressHandler = progressHandler {
+                            let scaled = max(0, min(800, Int((packFrac * 800.0).rounded())))
+                            progressHandler(scaled, 1000)
+                        }
+                    },
+                    stageProgressHandler: stageProgressHandler
+                )
             }
 
-            // Queue any remaining uncached cloud stems upfront so FileProvider / Google Drive pipelines them immediately
-            for tm in songEntry.tracks where !tm.relativeAudioPath.isEmpty && !self.hasValidCachedStem(for: tm.id) && !satisfiedTrackIds.contains(tm.id) {
-                if let u = self.resolvePackageStemURL(relativePath: tm.relativeAudioPath, rootFolder: rootFolder, triggerDownload: false),
-                   !LibraryBrowserManager.checkIsDownloaded(at: u) {
-                    LibraryBrowserManager.triggerCloudDownload(at: u)
-                }
-            }
+            // Only queue legacy loose uncached cloud stems when no atomic `.pbstems` pack exists (handled per-track via materialize/coordinate)
 
             let defaultConcurrency = max(2, min(6, ProcessInfo.processInfo.activeProcessorCount / 2))
             let workerCount = max(1, min(trackCount, maxTrackConcurrency ?? defaultConcurrency))
@@ -3746,11 +4566,20 @@ public final class PlaybackFileManager: @unchecked Sendable {
             var nextIndex = 0
 
             func processTrack(at idx: Int) {
+                let tm = songEntry.tracks[idx]
+                if alreadyHydratedTrackIds.contains(tm.id) {
+                    let cachedURL = self.cachedStemURL(for: tm.id)
+                    let resolvedURL = self.hasValidCachedStem(for: tm.id)
+                        ? cachedURL
+                        : self.resolvePackageStemURL(relativePath: tm.relativeAudioPath, rootFolder: rootFolder, triggerDownload: false, skipCloudExistenceCheck: true)
+                    decodedBox[idx] = makeStubItem(for: tm, resolvedURL: resolvedURL, didHydrate: true)
+                    return
+                }
                 defer {
                     if let progressHandler = progressHandler {
                         progressLock.lock()
                         completedTracks += 1
-                        let done = completedTracks
+                        let done = min(trackCount, completedTracks)
                         progressLock.unlock()
                         if packReportedProgress {
                             let scaled = 800 + (done * 200) / trackCount
@@ -3760,33 +4589,16 @@ public final class PlaybackFileManager: @unchecked Sendable {
                         }
                     }
                 }
-                if isCancelled?() == true { return }
-                let tm = songEntry.tracks[idx]
+                if isCancelled?() == true {
+                    let resolvedURL = tm.relativeAudioPath.isEmpty ? nil : self.resolvePackageStemURL(relativePath: tm.relativeAudioPath, rootFolder: rootFolder, triggerDownload: false, skipCloudExistenceCheck: true)
+                    decodedBox[idx] = makeStubItem(for: tm, resolvedURL: resolvedURL, didHydrate: false)
+                    return
+                }
                 let cachedURL = self.cachedStemURL(for: tm.id)
                 
                 // Case 1: Generated Click / Guide track with no audio file on disk
                 if tm.relativeAudioPath.isEmpty {
-                    guard let tinyBuf = AVAudioPCMBuffer(pcmFormat: fallbackFormat, frameCapacity: 1) else { return }
-                    tinyBuf.frameLength = 1
-                    let fallbackSongDur = songEntry.sections.map { $0.endTime }.max() ?? 0.0
-                    let stemTrack = StemTrack(
-                        id: tm.id,
-                        name: tm.name,
-                        role: tm.role,
-                        fileURL: nil,
-                        volume: tm.volume,
-                        pan: tm.pan,
-                        isMuted: tm.isMuted,
-                        isSoloed: tm.isSoloed,
-                        isSoloSafe: tm.isSoloSafe,
-                        isIncluded: tm.isIncluded,
-                        routing: tm.routing,
-                        assignedBusName: tm.assignedBusName,
-                        includeInWaveform: tm.includeInWaveform
-                    )
-                    stemTrack.duration = (tm.duration ?? 0.0) > 0 ? (tm.duration ?? fallbackSongDur) : fallbackSongDur
-                    stemTrack.waveformPeaks = preloadedPeaksByTrackId[tm.id] ?? TrackFileMetadata.decodePeaks(tm.waveformPeaksData)
-                    decodedBox[idx] = DecodedTrackItem(track: stemTrack, buffer: tinyBuf, persistentURL: nil, transposedBuffer: nil)
+                    decodedBox[idx] = makeStubItem(for: tm, resolvedURL: nil, didHydrate: false)
                     return
                 }
                 
@@ -3803,23 +4615,32 @@ public final class PlaybackFileManager: @unchecked Sendable {
                     if !LibraryBrowserManager.checkIsDownloaded(at: pkgURL) {
                         cloudDownloadSemaphore.wait()
                         defer { cloudDownloadSemaphore.signal() }
-                        if isCancelled?() == true { return }
+                        if isCancelled?() == true {
+                            decodedBox[idx] = makeStubItem(for: tm, resolvedURL: pkgURL, didHydrate: false)
+                            return
+                        }
                         LibraryBrowserManager.ensureCloudItemDownloaded(at: pkgURL, timeout: 120.0, isCancelled: isCancelled)
                     }
-                    if isCancelled?() == true { return }
+                    if isCancelled?() == true {
+                        decodedBox[idx] = makeStubItem(for: tm, resolvedURL: pkgURL, didHydrate: false)
+                        return
+                    }
                     if fm.fileExists(atPath: pkgURL.path) {
                         sourceAudioURL = pkgURL
                     } else if let fallbackURL = self.resolvePackageStemURL(relativePath: tm.relativeAudioPath, rootFolder: rootFolder, triggerDownload: true),
                               fm.fileExists(atPath: fallbackURL.path) {
                         sourceAudioURL = fallbackURL
                     } else {
+                        decodedBox[idx] = makeStubItem(for: tm, resolvedURL: pkgURL, didHydrate: false)
                         return
                     }
                 } else {
+                    decodedBox[idx] = makeStubItem(for: tm, resolvedURL: nil, didHydrate: false)
                     return
                 }
                 
                 let tempoChanged = abs(songEntry.bpm - songEntry.originalBPM) > 0.005
+                let entryKeyChangeSig = songEntry.pitchKeyChangeSignature
                 if !keepPCMInMemory {
                     if !tempoChanged,
                        let transRel = tm.relativeTransposedAudioPath,
@@ -3833,7 +4654,8 @@ public final class PlaybackFileManager: @unchecked Sendable {
                             semitones: songEntry.transposeSemitones,
                             preserveVocalFormants: songEntry.preserveVocalFormants,
                             bpm: songEntry.bpm,
-                            originalBPM: songEntry.originalBPM
+                            originalBPM: songEntry.originalBPM,
+                            keyChangeSignature: entryKeyChangeSig
                         )
                         let destTransURL = cacheDir.appendingPathComponent("\(tm.id.uuidString).\(ext)")
                         if !fm.fileExists(atPath: destTransURL.path) {
@@ -3851,7 +4673,6 @@ public final class PlaybackFileManager: @unchecked Sendable {
                     if cacheReady {
                         guard let tinyBuf = AVAudioPCMBuffer(pcmFormat: fallbackFormat, frameCapacity: 1) else { return }
                         tinyBuf.frameLength = 1
-                        let fallbackSongDur = songEntry.sections.map { $0.endTime }.max() ?? 0.0
                         let stemTrack = StemTrack(
                             id: tm.id,
                             name: tm.name,
@@ -3870,14 +4691,8 @@ public final class PlaybackFileManager: @unchecked Sendable {
                             includeInWaveform: tm.includeInWaveform
                         )
                         stemTrack.duration = (tm.duration ?? 0.0) > 0 ? (tm.duration ?? fallbackSongDur) : fallbackSongDur
-                        var resolvedPeaks = preloadedPeaksByTrackId[tm.id] ?? TrackFileMetadata.decodePeaks(tm.waveformPeaksData)
-                        if resolvedPeaks.isEmpty && tm.includeInWaveform,
-                           let rawBuf = try? self.readPCMBuffer(from: cachedURL),
-                           rawBuf.frameLength > 100 {
-                            resolvedPeaks = Self.extractPeaks(from: rawBuf, samplesCount: 4000)
-                        }
-                        stemTrack.waveformPeaks = resolvedPeaks
-                        decodedBox[idx] = DecodedTrackItem(track: stemTrack, buffer: tinyBuf, persistentURL: cachedURL, transposedBuffer: nil)
+                        stemTrack.waveformPeaks = preloadedPeaksByTrackId[tm.id] ?? TrackFileMetadata.decodePeaks(tm.waveformPeaksData)
+                        decodedBox[idx] = DecodedTrackItem(track: stemTrack, buffer: tinyBuf, persistentURL: cachedURL, transposedBuffer: nil, didHydrateAudio: true)
                         return
                     }
                 }
@@ -3892,14 +4707,20 @@ public final class PlaybackFileManager: @unchecked Sendable {
                             defer { cloudDownloadSemaphore.signal() }
                             LibraryBrowserManager.ensureCloudItemDownloaded(at: pkgURL, timeout: 120.0, isCancelled: isCancelled)
                         }
-                        if isCancelled?() == true { return }
+                        if isCancelled?() == true {
+                            decodedBox[idx] = makeStubItem(for: tm, resolvedURL: pkgURL, didHydrate: false)
+                            return
+                        }
                         if fm.fileExists(atPath: pkgURL.path) {
                             decodedRaw = try? self.readPCMBuffer(from: pkgURL)
                         }
                     }
                 } else if decodedRaw == nil {
                     for _ in 0..<3 {
-                        if isCancelled?() == true { return }
+                        if isCancelled?() == true {
+                            decodedBox[idx] = makeStubItem(for: tm, resolvedURL: sourceAudioURL, didHydrate: false)
+                            return
+                        }
                         if LibraryBrowserManager.isCloudStorageURL(sourceAudioURL) && !LibraryBrowserManager.checkIsDownloaded(at: sourceAudioURL) {
                             cloudDownloadSemaphore.wait()
                             LibraryBrowserManager.ensureCloudItemDownloaded(at: sourceAudioURL, timeout: 60.0, isCancelled: isCancelled)
@@ -3912,26 +4733,31 @@ public final class PlaybackFileManager: @unchecked Sendable {
                         }
                     }
                 }
-                guard let rawBuffer = decodedRaw else { return }
+                guard let rawBuffer = decodedRaw else {
+                    decodedBox[idx] = makeStubItem(for: tm, resolvedURL: packageAudioURL ?? sourceAudioURL, didHydrate: false)
+                    return
+                }
                 let finalBuffer: AVAudioPCMBuffer
                 if let targetFmt = canonicalFormat {
-                    finalBuffer = Self.normalizeBuffer(rawBuffer, to: targetFmt)
+                    finalBuffer = Self.normalizeBuffer(rawBuffer, to: targetFmt, compactInt16: keepPCMInMemory && compactInt16)
                 } else {
-                    finalBuffer = rawBuffer
+                    finalBuffer = (keepPCMInMemory && compactInt16) ? CompactPCMBuffer.compressToCompactInt16(rawBuffer) : rawBuffer
                 }
                 
                 // Read optional pre-rendered transposed/time-stretched buffer if saved in package or disk cache
                 var transposedBuffer: AVAudioPCMBuffer? = nil
                 if keepPCMInMemory {
-                    if !tempoChanged, let transRel = tm.relativeTransposedAudioPath, !transRel.isEmpty, tm.transposedSemitones == songEntry.transposeSemitones {
+                    if !tempoChanged, entryKeyChangeSig.isEmpty, let transRel = tm.relativeTransposedAudioPath, !transRel.isEmpty, tm.transposedSemitones == songEntry.transposeSemitones {
                         if let transAudioURL = self.resolvePackageStemURL(relativePath: transRel, rootFolder: rootFolder),
                            fm.fileExists(atPath: transAudioURL.path),
                            let rawTrans = try? self.readPCMBuffer(from: transAudioURL),
                            rawTrans.frameLength > 100 {
-                            transposedBuffer = canonicalFormat != nil ? Self.normalizeBuffer(rawTrans, to: canonicalFormat!) : rawTrans
+                            transposedBuffer = canonicalFormat != nil
+                                ? Self.normalizeBuffer(rawTrans, to: canonicalFormat!, compactInt16: compactInt16)
+                                : (compactInt16 ? CompactPCMBuffer.compressToCompactInt16(rawTrans) : rawTrans)
                         }
                     }
-                    if transposedBuffer == nil && (songEntry.transposeSemitones != 0 || tempoChanged) {
+                    if transposedBuffer == nil && (songEntry.transposeSemitones != 0 || tempoChanged || !entryKeyChangeSig.isEmpty) {
                         let cat = StemCategory.category(for: tm.name, role: tm.role)
                         let isClickOrGuideRole = (cat == .click || cat == .guide || tm.role == .click || tm.role == .guide)
                         let isGeneratedClickOrGuide = (cat == .click && songEntry.clickSource == .generated)
@@ -3939,21 +4765,83 @@ public final class PlaybackFileManager: @unchecked Sendable {
                             || (isClickOrGuideRole && tm.relativeAudioPath.isEmpty)
                         let shouldCheckCache = tempoChanged ? !isGeneratedClickOrGuide : !isClickOrGuideRole
                         if shouldCheckCache {
-                            let cacheDir = self.transposedStemCacheDirectory(
-                                songId: songEntry.id,
-                                semitones: songEntry.transposeSemitones,
-                                preserveVocalFormants: songEntry.preserveVocalFormants,
-                                bpm: songEntry.bpm,
-                                originalBPM: songEntry.originalBPM
-                            )
-                            let diskWavURL = cacheDir.appendingPathComponent("\(tm.id.uuidString).wav")
-                            let diskM4aURL = cacheDir.appendingPathComponent("\(tm.id.uuidString).m4a")
-                            let diskTransURL = fm.fileExists(atPath: diskWavURL.path) ? diskWavURL : diskM4aURL
-                            if fm.fileExists(atPath: diskTransURL.path) {
-                                if let rawTrans = try? self.readPCMBuffer(from: diskTransURL), rawTrans.frameLength > 100 {
-                                    transposedBuffer = canonicalFormat != nil ? Self.normalizeBuffer(rawTrans, to: canonicalFormat!) : rawTrans
-                                } else {
-                                    try? fm.removeItem(at: diskTransURL)
+                            // 1. Check content-addressed per-stem cache first (recording ownership on hit)
+                            if let targetFmt = canonicalFormat {
+                                let origBPM = songEntry.originalBPM > 0 ? songEntry.originalBPM : songEntry.bpm
+                                let tempoScale = songEntry.bpm / max(20.0, origBPM)
+                                let isVocal = (!isClickOrGuideRole && (cat == .vocals || tm.assignedBusName.lowercased() == "vocals"))
+                                let losslessCandidate: URL? = {
+                                    let candidates: [URL?] = [
+                                        tm.sourceFilePath.map { URL(fileURLWithPath: $0) },
+                                        self.lookupLocalLosslessSourceURL(for: tm.id),
+                                        MultitrackAudioEngine.isLosslessAudioURL(sourceAudioURL) ? sourceAudioURL : nil
+                                    ]
+                                    for c in candidates {
+                                        if let u = c, MultitrackAudioEngine.isLosslessAudioURL(u), fm.fileExists(atPath: u.path) {
+                                            return u
+                                        }
+                                    }
+                                    return nil
+                                }()
+                                let hashSourceURL = losslessCandidate ?? sourceAudioURL
+                                if let desc = self.makeContentStemCacheDescriptor(
+                                    sourceFileURL: hashSourceURL,
+                                    canonicalFormat: targetFmt,
+                                    inputFrames: Int(finalBuffer.frameLength),
+                                    semitones: songEntry.transposeSemitones,
+                                    isVocal: isVocal,
+                                    isClickOrGuide: isClickOrGuideRole,
+                                    preserveVocalFormants: songEntry.preserveVocalFormants,
+                                    tempoScale: tempoScale,
+                                    hasPitchKeyChanges: !entryKeyChangeSig.isEmpty,
+                                    keyChangeSignature: entryKeyChangeSig
+                                ) {
+                                    let owners = ContentAddressedTransposedCache.ownerSongIds(for: songEntry)
+                                    if let loaded = self.contentTransposedCache.loadStem(
+                                        forCacheKey: desc.cacheKey,
+                                        canonicalFormat: targetFmt,
+                                        compactInt16: compactInt16,
+                                        ownerSongIds: owners
+                                    ) {
+                                        let mKey = ContentAddressedTransposedCache.songTransformManifestKey(
+                                            songId: songEntry.id,
+                                            sampleRateHz: Int(targetFmt.sampleRate.rounded()),
+                                            semitones: songEntry.transposeSemitones,
+                                            preserveVocalFormants: songEntry.preserveVocalFormants,
+                                            bpm: songEntry.bpm,
+                                            originalBPM: songEntry.originalBPM,
+                                            keyChangeSignature: entryKeyChangeSig
+                                        )
+                                        self.contentTransposedCache.recordSongTrackMapping(
+                                            manifestKey: mKey,
+                                            trackId: tm.id,
+                                            cacheKey: desc.cacheKey
+                                        )
+                                        transposedBuffer = loaded
+                                    }
+                                }
+                            }
+                            // 2. Fallback to legacy per-song transposed_* directory
+                            if transposedBuffer == nil {
+                                let cacheDir = self.transposedStemCacheDirectory(
+                                    songId: songEntry.id,
+                                    semitones: songEntry.transposeSemitones,
+                                    preserveVocalFormants: songEntry.preserveVocalFormants,
+                                    bpm: songEntry.bpm,
+                                    originalBPM: songEntry.originalBPM,
+                                    keyChangeSignature: entryKeyChangeSig
+                                )
+                                let diskWavURL = cacheDir.appendingPathComponent("\(tm.id.uuidString).wav")
+                                let diskM4aURL = cacheDir.appendingPathComponent("\(tm.id.uuidString).m4a")
+                                let diskTransURL = fm.fileExists(atPath: diskWavURL.path) ? diskWavURL : diskM4aURL
+                                if fm.fileExists(atPath: diskTransURL.path) {
+                                    if let rawTrans = try? self.readPCMBuffer(from: diskTransURL), rawTrans.frameLength > 100 {
+                                        transposedBuffer = canonicalFormat != nil
+                                            ? Self.normalizeBuffer(rawTrans, to: canonicalFormat!, compactInt16: compactInt16)
+                                            : (compactInt16 ? CompactPCMBuffer.compressToCompactInt16(rawTrans) : rawTrans)
+                                    } else {
+                                        try? fm.removeItem(at: diskTransURL)
+                                    }
                                 }
                             }
                         }
@@ -4018,7 +4906,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
                 } else {
                     bufferToReturn = finalBuffer
                 }
-                decodedBox[idx] = DecodedTrackItem(track: stemTrack, buffer: bufferToReturn, persistentURL: persistentURL, transposedBuffer: transposedBuffer)
+                decodedBox[idx] = DecodedTrackItem(track: stemTrack, buffer: bufferToReturn, persistentURL: persistentURL, transposedBuffer: transposedBuffer, didHydrateAudio: true)
             }
 
             DispatchQueue.concurrentPerform(iterations: workerCount) { _ in
@@ -4040,19 +4928,33 @@ public final class PlaybackFileManager: @unchecked Sendable {
         var loadedTracks: [(StemTrack, AVAudioPCMBuffer)] = []
         loadedTracks.reserveCapacity(trackCount)
         var loadedTransposed: [UUID: AVAudioPCMBuffer] = [:]
+        var hydratedAudioTrackIds = Set<UUID>()
         var stemURLs: [URL] = []
         var hasUploadedClickFile = false
         var hasUploadedGuideFile = false
         
         for idx in 0..<trackCount {
-            guard let item = decodedBox[idx] else { continue }
+            let tm = songEntry.tracks[idx]
+            let item: DecodedTrackItem
+            if let decoded = decodedBox[idx] {
+                item = decoded
+            } else {
+                // Non-destructive backfill: cancellation or early exit must never drop Stage-1 StemTracks
+                let resolvedURL = tm.relativeAudioPath.isEmpty
+                    ? nil
+                    : self.resolvePackageStemURL(relativePath: tm.relativeAudioPath, rootFolder: rootFolder, triggerDownload: false, skipCloudExistenceCheck: true)
+                item = makeStubItem(for: tm, resolvedURL: resolvedURL, didHydrate: alreadyHydratedTrackIds.contains(tm.id))
+            }
             let cat = StemCategory.category(for: item.track.name, role: item.track.role)
-            if cat == .click && item.persistentURL != nil {
+            if cat == .click && (item.persistentURL != nil || !tm.relativeAudioPath.isEmpty) {
                 hasUploadedClickFile = true
-            } else if cat == .guide && item.persistentURL != nil {
+            } else if cat == .guide && (item.persistentURL != nil || !tm.relativeAudioPath.isEmpty) {
                 hasUploadedGuideFile = true
             }
             loadedTracks.append((item.track, item.buffer))
+            if item.didHydrateAudio && !tm.relativeAudioPath.isEmpty {
+                hydratedAudioTrackIds.insert(item.track.id)
+            }
             if let trBuf = item.transposedBuffer {
                 loadedTransposed[item.track.id] = trBuf
             }
@@ -4074,7 +4976,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
             chartVariantsOverride: loadedVariants
         )
         
-        return (song, loadedTracks, loadedTransposed)
+        return (song, loadedTracks, loadedTransposed, hydratedAudioTrackIds)
     }
 
     private static func resolvedGuideVoiceSettings(for songEntry: SongPackageMetadata) -> (voice: GuideVoice, usesDefault: Bool) {
@@ -4119,7 +5021,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
     ) -> Song {
         let resolvedGuide = Self.resolvedGuideVoiceSettings(for: songEntry)
         let resolvedFallback = Self.resolvedFallbackSettings(for: songEntry)
-        return Song(
+        var song = Song(
             id: songEntry.id,
             title: songEntry.title,
             artist: songEntry.artist,
@@ -4138,6 +5040,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
             defaultDirectionalCues: songEntry.defaultDirectionalCues,
             defaultAutomationPoints: songEntry.defaultAutomationPoints,
             defaultSmpteCue: songEntry.defaultSmpteCue,
+            defaultProPresenterCues: songEntry.defaultProPresenterCues,
             stemURLs: stemURLs,
             timeSignatureChanges: songEntry.timeSignatureChanges,
             tempoEvents: songEntry.tempoEvents,
@@ -4149,6 +5052,8 @@ public final class PlaybackFileManager: @unchecked Sendable {
             smpteCue: songEntry.smpteCue,
             proPresenterPlaylist: songEntry.proPresenterPlaylist,
             proPresenterPlaylistItem: songEntry.proPresenterPlaylistItem,
+            proPresenterTarget: songEntry.proPresenterTarget,
+            proPresenterCues: songEntry.proPresenterCues,
             transitionType: songEntry.transitionType,
             continuePad: songEntry.continuePad,
             continueClick: songEntry.continueClick,
@@ -4197,6 +5102,8 @@ public final class PlaybackFileManager: @unchecked Sendable {
             chartsUpdatedAt: songEntry.chartsUpdatedAt,
             playbackContentKey: songEntry.playbackContentKey
         )
+        song.sourceSongId = songEntry.sourceSongId
+        return song
     }
     
     private func makeSongPackageMetadata(
@@ -4236,6 +5143,9 @@ public final class PlaybackFileManager: @unchecked Sendable {
             defaultSmpteCue: song.defaultSmpteCue,
             proPresenterPlaylist: song.proPresenterPlaylist,
             proPresenterPlaylistItem: song.proPresenterPlaylistItem,
+            proPresenterTarget: song.proPresenterTarget,
+            proPresenterCues: song.proPresenterCues,
+            defaultProPresenterCues: song.defaultProPresenterCues,
             transitionType: song.transitionType,
             continuePad: song.continuePad,
             continueClick: song.continueClick,
@@ -4298,7 +5208,8 @@ public final class PlaybackFileManager: @unchecked Sendable {
             },
             skipInJellyCharts: song.skipInJellyCharts ? true : nil,
             chartsUpdatedAt: song.chartsUpdatedAt,
-            playbackContentKey: song.playbackContentKey
+            playbackContentKey: song.playbackContentKey,
+            sourceSongId: song.sourceSongId
         )
     }
 
@@ -4347,7 +5258,11 @@ public final class PlaybackFileManager: @unchecked Sendable {
         }
     }
 
-    internal func readChartVariantSidecars(meta: SongPackageMetadata, from songFolder: URL) -> [SongChartVariant] {
+    internal func readChartVariantSidecars(
+        meta: SongPackageMetadata,
+        from songFolder: URL,
+        skipEvictedCloudFiles: Bool = false
+    ) -> [SongChartVariant] {
         guard let variantMetas = meta.chartVariants, !variantMetas.isEmpty else {
             return []
         }
@@ -4356,12 +5271,32 @@ public final class PlaybackFileManager: @unchecked Sendable {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
 
+        func readSidecarData(_ url: URL) -> Data? {
+            let isCloud = LibraryBrowserManager.isCloudStorageURL(url)
+            if skipEvictedCloudFiles {
+                guard fm.fileExists(atPath: url.path) else { return nil }
+                if isCloud && !LibraryBrowserManager.checkIsDownloaded(at: url) {
+                    return nil
+                }
+                return try? Data(contentsOf: url)
+            }
+            if !isCloud {
+                guard fm.fileExists(atPath: url.path) else { return nil }
+                return try? Data(contentsOf: url)
+            }
+            guard Self.cloudItemOrPlaceholderExists(at: url) else { return nil }
+            if fm.fileExists(atPath: url.path), LibraryBrowserManager.checkIsDownloaded(at: url),
+               let local = try? Data(contentsOf: url) {
+                return local
+            }
+            return LibraryBrowserManager.coordinateReadSmallCloudFile(at: url, timeout: 6.0)
+        }
+
         var loaded: [SongChartVariant] = []
         for vm in variantMetas {
             let chartURL = chartsDir.appendingPathComponent("\(vm.id.uuidString).jellychart")
             var decodedChart: SongChart?
-            if fm.fileExists(atPath: chartURL.path),
-               let data = try? Data(contentsOf: chartURL) {
+            if let data = readSidecarData(chartURL) {
                 decodedChart = try? decoder.decode(SongChart.self, from: data)
             }
             if decodedChart == nil, vm.isDefault, let legacy = meta.chart {
@@ -4373,8 +5308,8 @@ public final class PlaybackFileManager: @unchecked Sendable {
             let pdfURL = chartsDir.appendingPathComponent("\(vm.id.uuidString).pdf")
             var pdfData: Data? = nil
             if vm.hasPdf || chart.sourceFormat == .pdf {
-                if fm.fileExists(atPath: pdfURL.path) {
-                    pdfData = try? Data(contentsOf: pdfURL)
+                if let data = readSidecarData(pdfURL) {
+                    pdfData = data
                 } else if vm.isDefault {
                     pdfData = meta.chartPdfData
                 }
@@ -4382,8 +5317,8 @@ public final class PlaybackFileManager: @unchecked Sendable {
 
             let xmlURL = chartsDir.appendingPathComponent("\(vm.id.uuidString).musicxml")
             var xmlData: Data? = nil
-            if (vm.hasMusicXml || chart.sourceFormat == .musicXml), fm.fileExists(atPath: xmlURL.path) {
-                xmlData = try? Data(contentsOf: xmlURL)
+            if (vm.hasMusicXml || chart.sourceFormat == .musicXml) {
+                xmlData = readSidecarData(xmlURL)
             }
 
             loaded.append(
@@ -4536,7 +5471,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
     
     // MARK: - Audio Buffer & Compression Utilities
     
-    private func isMonoBuffer(_ buffer: AVAudioPCMBuffer) -> Bool {
+    private func isMonoBuffer(_ buffer: AVAudioPCMBuffer, tolerance: Float = 1.5e-4) -> Bool {
         guard buffer.format.channelCount == 2,
               let ch0 = buffer.floatChannelData?[0],
               let ch1 = buffer.floatChannelData?[1] else {
@@ -4544,56 +5479,207 @@ public final class PlaybackFileManager: @unchecked Sendable {
         }
         let frames = Int(buffer.frameLength)
         guard frames > 0 else { return true }
-        let step = max(1, frames / 2048)
+        let step = max(1, frames / 8192)
         for i in stride(from: 0, to: frames, by: step) {
-            if abs(ch0[i] - ch1[i]) > 1e-5 {
+            if abs(ch0[i] - ch1[i]) > tolerance {
                 return false
             }
         }
         return true
     }
+
+    /// Allocates a dedicated Float32 staging copy and applies a conservative 16-bit TPDF dither-floor
+    /// silence gate (`peak <= 12 / 32768`, 50 ms blocks, ±100 ms hold, 15 ms half-cosine fades)
+    /// without ever mutating `source`.
+    private func makeGatedStagingBuffer(from source: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        let totalFrames = Int(source.frameLength)
+        let channels = Int(source.format.channelCount)
+        guard let srcData = source.floatChannelData,
+              channels > 0,
+              let staging = AVAudioPCMBuffer(pcmFormat: source.format, frameCapacity: source.frameLength) else {
+            return nil
+        }
+        staging.frameLength = source.frameLength
+        guard let dstData = staging.floatChannelData else {
+            return nil
+        }
+        let byteCount = totalFrames * MemoryLayout<Float>.size
+        if byteCount > 0 {
+            for ch in 0..<channels {
+                memcpy(dstData[ch], srcData[ch], byteCount)
+            }
+        }
+        guard totalFrames > 0 else {
+            return staging
+        }
+
+        let sampleRate = max(1.0, staging.format.sampleRate)
+        let blockSize = max(1, Int((0.05 * sampleRate).rounded()))
+        let numBlocks = (totalFrames + blockSize - 1) / blockSize
+        let threshold: Float = 12.0 / 32768.0 // ~-68.7 dBFS peak (above 16-bit TPDF dither)
+
+        var rawActive = [Bool](repeating: false, count: numBlocks)
+        for b in 0..<numBlocks {
+            let start = b * blockSize
+            let count = min(blockSize, totalFrames - start)
+            guard count > 0 else { continue }
+            for ch in 0..<channels {
+                var peak: Float = 0.0
+                vDSP_maxmgv(dstData[ch].advanced(by: start), 1, &peak, vDSP_Length(count))
+                if peak > threshold {
+                    rawActive[b] = true
+                    break
+                }
+            }
+        }
+
+        // Dilate active blocks by ±2 blocks (±100 ms pre-attack / post-decay hold)
+        var active = [Bool](repeating: false, count: numBlocks)
+        for b in 0..<numBlocks where rawActive[b] {
+            let lo = max(0, b - 2)
+            let hi = min(numBlocks - 1, b + 2)
+            for k in lo...hi {
+                active[k] = true
+            }
+        }
+
+        let fadeFrames = max(1, Int((0.015 * sampleRate).rounded()))
+        var b = 0
+        while b < numBlocks {
+            guard !active[b] else {
+                b += 1
+                continue
+            }
+            let runStartBlock = b
+            while b < numBlocks && !active[b] {
+                b += 1
+            }
+            let runEndBlock = b
+            let regionStart = runStartBlock * blockSize
+            let regionEnd = min(totalFrames, runEndBlock * blockSize)
+            let regionLen = regionEnd - regionStart
+            guard regionLen > 0 else { continue }
+
+            let hasLeadingActive = runStartBlock > 0
+            let hasTrailingActive = runEndBlock < numBlocks
+            let fadeOutLen: Int
+            let fadeInLen: Int
+            if hasLeadingActive && hasTrailingActive {
+                fadeOutLen = min(fadeFrames, regionLen / 2)
+                fadeInLen = min(fadeFrames, regionLen - fadeOutLen)
+            } else if hasLeadingActive {
+                fadeOutLen = min(fadeFrames, regionLen)
+                fadeInLen = 0
+            } else if hasTrailingActive {
+                fadeOutLen = 0
+                fadeInLen = min(fadeFrames, regionLen)
+            } else {
+                fadeOutLen = 0
+                fadeInLen = 0
+            }
+
+            let zeroStart = regionStart + fadeOutLen
+            let zeroEnd = regionEnd - fadeInLen
+            let denomOut = Float(fadeOutLen + 1)
+            let denomIn = Float(fadeInLen + 1)
+
+            for ch in 0..<channels {
+                let ptr = dstData[ch]
+                if fadeOutLen > 0 {
+                    for i in 0..<fadeOutLen {
+                        let t = Float(i + 1) / denomOut
+                        ptr[regionStart + i] *= 0.5 * (1.0 + cos(Float.pi * t))
+                    }
+                }
+                if zeroEnd > zeroStart {
+                    vDSP_vclr(ptr.advanced(by: zeroStart), 1, vDSP_Length(zeroEnd - zeroStart))
+                }
+                if fadeInLen > 0 {
+                    let fadeInStart = regionEnd - fadeInLen
+                    for i in 0..<fadeInLen {
+                        let t = Float(i + 1) / denomIn
+                        ptr[fadeInStart + i] *= 0.5 * (1.0 - cos(Float.pi * t))
+                    }
+                }
+            }
+        }
+        return staging
+    }
     
-    /// Writes a high-efficiency AAC `.m4a` file (160 kbps mono for identical L/R stems, 256 kbps stereo for stereo stems)
+    /// Writes a high-efficiency True VBR AAC (`q118`) `.m4a` file using a non-mutating dither-floor
+    /// silence gate and post-gate dither-tolerant mono detection, flushing the `moov` atom and
+    /// priming/remainder trim metadata to disk before returning.
+    /// Falls back to Apple Lossless (`kAudioFormatAppleLossless`) for `.m4a` destinations if AAC fails.
     public func writeCompressedStem(_ inputBuffer: AVAudioPCMBuffer, to fileURL: URL) throws {
         let buffer = CompactPCMBuffer.expandToFloat32(inputBuffer)
         let sampleRate = buffer.format.sampleRate
-        let writeMono = isMonoBuffer(buffer)
-        
+        let isM4A = fileURL.pathExtension.lowercased() == "m4a"
+        let fm = FileManager.default
+        if fm.fileExists(atPath: fileURL.path) {
+            try? fm.removeItem(at: fileURL)
+        }
+
         if sampleRate >= 44100.0 && sampleRate <= 48000.0 {
             do {
-                if writeMono, buffer.format.channelCount > 1,
+                let stagingBuffer = makeGatedStagingBuffer(from: buffer) ?? buffer
+                let writeMono = isMonoBuffer(stagingBuffer)
+                if writeMono, stagingBuffer.format.channelCount > 1,
                    let monoFormat = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1),
-                   let monoBuffer = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: buffer.frameLength) {
-                    monoBuffer.frameLength = buffer.frameLength
-                    if let src = buffer.floatChannelData?[0], let dst = monoBuffer.floatChannelData?[0] {
-                        memcpy(dst, src, Int(buffer.frameLength) * MemoryLayout<Float>.size)
+                   let monoBuffer = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: stagingBuffer.frameLength) {
+                    monoBuffer.frameLength = stagingBuffer.frameLength
+                    if let src = stagingBuffer.floatChannelData?[0], let dst = monoBuffer.floatChannelData?[0] {
+                        memcpy(dst, src, Int(stagingBuffer.frameLength) * MemoryLayout<Float>.size)
                     }
+                    // True VBR AAC: NEVER pass AVEncoderBitRateKey alongside AVAudioBitRateStrategy_Variable
                     let settings: [String: Any] = [
                         AVFormatIDKey: kAudioFormatMPEG4AAC,
                         AVSampleRateKey: sampleRate,
                         AVNumberOfChannelsKey: 1,
-                        AVEncoderBitRateKey: 160_000
+                        AVEncoderBitRateStrategyKey: AVAudioBitRateStrategy_Variable,
+                        AVEncoderAudioQualityForVBRKey: 118
                     ]
-                    let audioFile = try AVAudioFile(forWriting: fileURL, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
-                    try audioFile.write(from: monoBuffer)
+                    var audioFile: AVAudioFile? = try AVAudioFile(forWriting: fileURL, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
+                    try audioFile?.write(from: monoBuffer)
+                    audioFile = nil
                     return
                 } else {
-                    let channels = Int(buffer.format.channelCount)
+                    let channels = Int(stagingBuffer.format.channelCount)
                     let settings: [String: Any] = [
                         AVFormatIDKey: kAudioFormatMPEG4AAC,
                         AVSampleRateKey: sampleRate,
                         AVNumberOfChannelsKey: channels,
-                        AVEncoderBitRateKey: channels == 1 ? 160_000 : 256_000
+                        AVEncoderBitRateStrategyKey: AVAudioBitRateStrategy_Variable,
+                        AVEncoderAudioQualityForVBRKey: 118
                     ]
-                    let audioFile = try AVAudioFile(forWriting: fileURL, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
-                    try audioFile.write(from: buffer)
+                    var audioFile: AVAudioFile? = try AVAudioFile(forWriting: fileURL, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
+                    try audioFile?.write(from: stagingBuffer)
+                    audioFile = nil
                     return
                 }
             } catch {
-                // Fall back to 16-bit PCM if AAC fails for any reason
+                try? fm.removeItem(at: fileURL)
+                PeanutButterLog.storage.error("True VBR AAC write failed for \(fileURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
             }
         }
-        
+
+        if isM4A {
+            do {
+                let channels = Int(buffer.format.channelCount)
+                let alacSettings: [String: Any] = [
+                    AVFormatIDKey: kAudioFormatAppleLossless,
+                    AVSampleRateKey: sampleRate,
+                    AVNumberOfChannelsKey: channels,
+                    AVEncoderBitDepthHintKey: 16
+                ]
+                var audioFile: AVAudioFile? = try AVAudioFile(forWriting: fileURL, settings: alacSettings, commonFormat: .pcmFormatFloat32, interleaved: false)
+                try audioFile?.write(from: buffer)
+                audioFile = nil
+                return
+            } catch {
+                try? fm.removeItem(at: fileURL)
+            }
+        }
+
         try writePCMBuffer(buffer, to: fileURL)
     }
     
@@ -4612,21 +5698,102 @@ public final class PlaybackFileManager: @unchecked Sendable {
         try audioFile.write(from: floatBuffer)
     }
     
+    public static func losslessProvenance(forFileAt url: URL) -> LosslessBufferProvenance? {
+        let targetURL = unwrappedCloudTargetURL(for: url)
+        guard MultitrackAudioEngine.isLosslessAudioURL(targetURL),
+              let attrs = try? FileManager.default.attributesOfItem(atPath: targetURL.path),
+              let sizeNum = attrs[.size] as? NSNumber,
+              let modDate = attrs[.modificationDate] as? Date else {
+            return nil
+        }
+        return LosslessBufferProvenance(
+            standardizedSourcePath: targetURL.standardizedFileURL.path,
+            fileSize: sizeNum.uint64Value,
+            modTime: modDate.timeIntervalSinceReferenceDate
+        )
+    }
+
+    public static func losslessProvenance(for buffer: AVAudioPCMBuffer) -> LosslessBufferProvenance? {
+        guard !CompactPCMBuffer.isCompactInt16(buffer), buffer.floatChannelData != nil else {
+            return nil
+        }
+        return (objc_getAssociatedObject(buffer, &losslessBufferProvenanceAssocKey) as? LosslessBufferProvenanceBox)?.provenance
+    }
+
+    public static func setLosslessProvenance(_ provenance: LosslessBufferProvenance?, on buffer: AVAudioPCMBuffer) {
+        if let provenance, !CompactPCMBuffer.isCompactInt16(buffer), buffer.floatChannelData != nil {
+            objc_setAssociatedObject(
+                buffer,
+                &losslessBufferProvenanceAssocKey,
+                LosslessBufferProvenanceBox(provenance),
+                .OBJC_ASSOCIATION_RETAIN_NONATOMIC
+            )
+        } else {
+            objc_setAssociatedObject(
+                buffer,
+                &losslessBufferProvenanceAssocKey,
+                nil,
+                .OBJC_ASSOCIATION_RETAIN_NONATOMIC
+            )
+        }
+    }
+
+    public static func clearLosslessProvenance(on buffer: AVAudioPCMBuffer) {
+        setLosslessProvenance(nil, on: buffer)
+    }
+
+    public static func tagLosslessProvenanceIfEligible(_ buffer: AVAudioPCMBuffer, sourceURL: URL) {
+        guard let provenance = losslessProvenance(forFileAt: sourceURL) else {
+            clearLosslessProvenance(on: buffer)
+            return
+        }
+        setLosslessProvenance(provenance, on: buffer)
+    }
+
+    /// Returns `true` only when `buffer` is uncompressed Float32 at `canonicalFormat` whose
+    /// recorded lossless provenance matches the current on-disk file at `losslessURL`.
+    public static func canReuseInMemoryLosslessBuffer(
+        _ buffer: AVAudioPCMBuffer,
+        for losslessURL: URL,
+        canonicalFormat: AVAudioFormat
+    ) -> Bool {
+        guard !CompactPCMBuffer.isCompactInt16(buffer),
+              buffer.floatChannelData != nil,
+              abs(buffer.format.sampleRate - canonicalFormat.sampleRate) < 1.0,
+              buffer.format.channelCount == canonicalFormat.channelCount,
+              let ramProvenance = losslessProvenance(for: buffer),
+              let diskProvenance = losslessProvenance(forFileAt: losslessURL) else {
+            return false
+        }
+        return ramProvenance == diskProvenance
+    }
+
     public func readPCMBuffer(from fileURL: URL) throws -> AVAudioPCMBuffer {
+        let targetURL = Self.unwrappedCloudTargetURL(for: fileURL)
+
+        func readDirect(from url: URL) throws -> AVAudioPCMBuffer {
+            let audioFile = try AVAudioFile(forReading: url)
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: audioFile.processingFormat, frameCapacity: AVAudioFrameCount(audioFile.length)) else {
+                throw NSError(domain: "PlaybackFileManager", code: -4, userInfo: [NSLocalizedDescriptionKey: "Failed to allocate audio buffer for \(url.lastPathComponent)"])
+            }
+            try audioFile.read(into: buffer)
+            Self.tagLosslessProvenanceIfEligible(buffer, sourceURL: url)
+            return buffer
+        }
+
+        // Fast path: skip NSFileCoordinator XPC overhead for purely local files (including StemCache).
+        if !LibraryBrowserManager.isCloudStorageURL(targetURL) {
+            return try readDirect(from: targetURL)
+        }
+
         var coordError: NSError?
         var readError: Error?
         var resultBuffer: AVAudioPCMBuffer?
 
-        // Coordinate reading so FileProvider-backed cloud drives (Google Drive, iCloud Drive,
-        // Dropbox, OneDrive) materialize the full audio file before AVAudioFile opens it.
-        NSFileCoordinator(filePresenter: nil).coordinate(readingItemAt: fileURL, options: [], error: &coordError) { coordinatedURL in
+        // Coordinate reading only for FileProvider-backed cloud drives so the file is materialized before opening.
+        NSFileCoordinator(filePresenter: nil).coordinate(readingItemAt: targetURL, options: [], error: &coordError) { coordinatedURL in
             do {
-                let audioFile = try AVAudioFile(forReading: coordinatedURL)
-                guard let buffer = AVAudioPCMBuffer(pcmFormat: audioFile.processingFormat, frameCapacity: AVAudioFrameCount(audioFile.length)) else {
-                    throw NSError(domain: "PlaybackFileManager", code: -4, userInfo: [NSLocalizedDescriptionKey: "Failed to allocate audio buffer for \(coordinatedURL.lastPathComponent)"])
-                }
-                try audioFile.read(into: buffer)
-                resultBuffer = buffer
+                resultBuffer = try readDirect(from: coordinatedURL)
             } catch {
                 readError = error
             }
@@ -4636,7 +5803,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
             throw err
         }
         guard let buffer = resultBuffer else {
-            throw NSError(domain: "PlaybackFileManager", code: -4, userInfo: [NSLocalizedDescriptionKey: "Empty audio buffer for \(fileURL.lastPathComponent)"])
+            throw NSError(domain: "PlaybackFileManager", code: -4, userInfo: [NSLocalizedDescriptionKey: "Empty audio buffer for \(targetURL.lastPathComponent)"])
         }
         return buffer
     }
@@ -4653,6 +5820,10 @@ public final class PlaybackFileManager: @unchecked Sendable {
            inputBuffer.format.channelCount == targetFormat.channelCount {
             return inputBuffer
         }
+
+        let preservedLosslessProvenance = (!compactInt16 && !CompactPCMBuffer.isCompactInt16(inputBuffer))
+            ? Self.losslessProvenance(for: inputBuffer)
+            : nil
 
         let buffer = CompactPCMBuffer.expandToFloat32(inputBuffer)
         let stereoBuffer: AVAudioPCMBuffer
@@ -4679,9 +5850,19 @@ public final class PlaybackFileManager: @unchecked Sendable {
         if stereoBuffer.format.sampleRate == targetFormat.sampleRate && stereoBuffer.format.channelCount == targetFormat.channelCount {
             normalized = stereoBuffer
         } else {
-            normalized = MasteringAudioResampler.convertBuffer(stereoBuffer, to: targetFormat, quality: .livePlayback) ?? stereoBuffer
+            normalized = MasteringAudioResampler.convertBuffer(
+                stereoBuffer,
+                to: targetFormat,
+                quality: preservedLosslessProvenance != nil ? .mastering : .livePlayback
+            ) ?? stereoBuffer
         }
-        return compactInt16 ? CompactPCMBuffer.compressToCompactInt16(normalized) : normalized
+        if compactInt16 {
+            return CompactPCMBuffer.compressToCompactInt16(normalized)
+        }
+        if let preservedLosslessProvenance {
+            Self.setLosslessProvenance(preservedLosslessProvenance, on: normalized)
+        }
+        return normalized
     }
     
     /// SIMD-accelerated peak extraction via `vDSP_maxmgv` safe for concurrent worker threads
@@ -5402,6 +6583,386 @@ public final class PlaybackFileManager: @unchecked Sendable {
         return path.range(of: regex, options: .regularExpression) != nil
     }
 
+    private static func preadExact(
+        fd: Int32,
+        offset: UInt64,
+        buffer: UnsafeMutableRawPointer,
+        count: Int
+    ) throws {
+        var totalRead = 0
+        while totalRead < count {
+            let n = Darwin.pread(fd, buffer.advanced(by: totalRead), count - totalRead, off_t(offset) + off_t(totalRead))
+            if n > 0 {
+                totalRead += n
+            } else if n == 0 {
+                throw ArchiveSecurityError.invalidArchive
+            } else if errno == EINTR {
+                continue
+            } else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+        }
+    }
+
+    private static func preadData(fd: Int32, offset: UInt64, count: Int) throws -> Data {
+        guard count > 0 else { return Data() }
+        var data = Data(count: count)
+        try data.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            try preadExact(fd: fd, offset: offset, buffer: base, count: count)
+        }
+        return data
+    }
+
+    private static func writeAll(fd: Int32, buffer: UnsafeRawPointer, count: Int) throws {
+        var totalWritten = 0
+        while totalWritten < count {
+            let n = Darwin.write(fd, buffer.advanced(by: totalWritten), count - totalWritten)
+            if n > 0 {
+                totalWritten += n
+            } else if n < 0 && errno == EINTR {
+                continue
+            } else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+        }
+    }
+
+    private static func inflateRawDeflateFromFD(
+        fd: Int32,
+        entry: ValidatedZipEntry,
+        inBuffer: UnsafeMutablePointer<UInt8>,
+        outBuffer: UnsafeMutablePointer<UInt8>,
+        bufferCapacity: Int,
+        onProduced: (_ ptr: UnsafePointer<UInt8>, _ count: Int) throws -> Void
+    ) throws -> UInt64 {
+        if entry.compressedSize == 0 {
+            guard entry.declaredUncompressedSize == 0 else {
+                throw ArchiveSecurityError.invalidArchive
+            }
+            return 0
+        }
+        var strm = z_stream()
+        let initStatus = inflateInit2_(&strm, -MAX_WBITS, zlibVersion(), Int32(MemoryLayout<z_stream>.size))
+        guard initStatus == Z_OK else {
+            throw ArchiveSecurityError.invalidArchive
+        }
+        defer { inflateEnd(&strm) }
+
+        var readOffset = entry.dataOffset
+        var remaining = entry.compressedSize
+        var reachedStreamEnd = false
+        var entryInflated: UInt64 = 0
+
+        while remaining > 0 && !reachedStreamEnd {
+            let toRead = Int(min(UInt64(bufferCapacity), remaining))
+            try preadExact(fd: fd, offset: readOffset, buffer: inBuffer, count: toRead)
+            readOffset += UInt64(toRead)
+            remaining -= UInt64(toRead)
+
+            strm.next_in = inBuffer
+            strm.avail_in = uInt(toRead)
+            var trailingInputAfterEnd = false
+
+            while (strm.avail_in > 0 || !reachedStreamEnd) && !reachedStreamEnd {
+                strm.next_out = outBuffer
+                strm.avail_out = uInt(bufferCapacity)
+                let status = inflate(&strm, Z_NO_FLUSH)
+                let produced = bufferCapacity - Int(strm.avail_out)
+                if produced > 0 {
+                    let (nextEntry, entryOverflow) = entryInflated.addingReportingOverflow(UInt64(produced))
+                    if entryOverflow {
+                        throw ArchiveSecurityError.uncompressedSizeExceeded(UInt64.max)
+                    }
+                    entryInflated = nextEntry
+                    try onProduced(outBuffer, produced)
+                }
+                if status == Z_STREAM_END {
+                    reachedStreamEnd = true
+                    if strm.avail_in > 0 {
+                        trailingInputAfterEnd = true
+                    }
+                    break
+                } else if status != Z_OK && status != Z_BUF_ERROR {
+                    throw ArchiveSecurityError.invalidArchive
+                }
+                if strm.avail_in == 0 && produced < bufferCapacity {
+                    break
+                }
+                if produced == 0 && strm.avail_in > 0 && status == Z_BUF_ERROR {
+                    break
+                }
+            }
+            if trailingInputAfterEnd {
+                throw ArchiveSecurityError.invalidArchive
+            }
+        }
+        guard reachedStreamEnd && remaining == 0 else {
+            throw ArchiveSecurityError.invalidArchive
+        }
+        return entryInflated
+    }
+
+    /// Directly extracts only missing `.m4a` stems from a pinned `O_RDONLY` `.pbstems` file descriptor
+    /// into `StemCache` in parallel (up to 4 workers, 1 MB buffers) using thread-safe `Darwin.pread`,
+    /// committing each file with atomic POSIX `rename()`.
+    internal func extractCloudStemPackParallel(
+        fromFileDescriptor fd: Int32,
+        songEntry: SongPackageMetadata,
+        stemsRoot: URL,
+        songId: UUID,
+        satisfiedTrackIds: Set<UUID> = [],
+        isCancelled: (() -> Bool)? = nil,
+        progressHandler: ((Double) -> Void)? = nil
+    ) throws {
+        _ = fcntl(fd, F_RDAHEAD, 1)
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        let entries = try Self.parseValidatedZipEntries(
+            handle: handle,
+            maxUncompressedBytes: Self.defaultMaxArchiveUncompressedBytes,
+            maxEntries: Self.defaultMaxArchiveEntries
+        )
+
+        var entriesByFileName: [String: ValidatedZipEntry] = [:]
+        var tracksJsonEntry: ValidatedZipEntry? = nil
+        for entry in entries where !entry.isDirectory {
+            let rel = Self.normalizedZipRelativePath(entry.name)
+            if rel.hasPrefix("__MACOSX/") || rel.isEmpty { continue }
+            if rel == "tracks.json" {
+                tracksJsonEntry = entry
+            } else if rel.lowercased().hasSuffix(".m4a") {
+                entriesByFileName[rel] = entry
+            }
+        }
+
+        // Read manifest from inside the pinned archive first, falling back to `.tracks.json` sidecar
+        var manifest: CloudStemPackManifest? = nil
+        if let jsonEntry = tracksJsonEntry {
+            if jsonEntry.compressionMethod == 0 {
+                if let data = try? Self.preadData(fd: fd, offset: jsonEntry.dataOffset, count: Int(jsonEntry.compressedSize)) {
+                    manifest = try? JSONDecoder().decode(CloudStemPackManifest.self, from: data)
+                }
+            } else {
+                let bufCap = 64 * 1024
+                let inBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: bufCap)
+                let outBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: bufCap)
+                defer {
+                    inBuf.deallocate()
+                    outBuf.deallocate()
+                }
+                var collected = Data()
+                let _ = try? Self.inflateRawDeflateFromFD(
+                    fd: fd,
+                    entry: jsonEntry,
+                    inBuffer: inBuf,
+                    outBuffer: outBuf,
+                    bufferCapacity: bufCap
+                ) { ptr, count in
+                    collected.append(ptr, count: count)
+                }
+                if !collected.isEmpty {
+                    manifest = try? JSONDecoder().decode(CloudStemPackManifest.self, from: collected)
+                }
+            }
+        }
+        if manifest == nil {
+            manifest = readCloudPackManifest(cloudStemsDir: stemsRoot, songId: songId)
+        }
+
+        // Build deduplicated selective extraction list (skip entries already valid in StemCache or satisfied locally)
+        struct ExtractionTask {
+            let entry: ValidatedZipEntry
+            let primaryTrackId: UUID
+            var remappedTrackIds: [UUID]
+        }
+
+        var taskIndexByEntryName: [String: Int] = [:]
+        var tasks: [ExtractionTask] = []
+        var linkOnlyPairs: [(sourceId: UUID, destId: UUID)] = []
+
+        func registerTarget(fileName: String, trackId: UUID) {
+            guard !hasValidCachedStem(for: trackId), !satisfiedTrackIds.contains(trackId) else { return }
+            guard let entry = entriesByFileName[fileName] else { return }
+            if let existingIdx = taskIndexByEntryName[fileName] {
+                if tasks[existingIdx].primaryTrackId != trackId && !tasks[existingIdx].remappedTrackIds.contains(trackId) {
+                    tasks[existingIdx].remappedTrackIds.append(trackId)
+                }
+                return
+            }
+            let baseName = URL(fileURLWithPath: fileName).deletingPathExtension().lastPathComponent
+            if let baseUUID = UUID(uuidString: baseName), baseUUID != trackId, hasValidCachedStem(for: baseUUID) {
+                linkOnlyPairs.append((sourceId: baseUUID, destId: trackId))
+                return
+            }
+            taskIndexByEntryName[fileName] = tasks.count
+            tasks.append(ExtractionTask(entry: entry, primaryTrackId: trackId, remappedTrackIds: []))
+        }
+
+        // 1. All uncached <uuid>.m4a entries inside the pack
+        for (fileName, _) in entriesByFileName {
+            let baseName = URL(fileURLWithPath: fileName).deletingPathExtension().lastPathComponent
+            if let tId = UUID(uuidString: baseName) {
+                registerTarget(fileName: fileName, trackId: tId)
+            }
+        }
+
+        // 2. Manifest id & track-name remappings for caller songEntry
+        if let manifest = manifest {
+            for (idStr, matchedFileName) in manifest.byId {
+                if let tId = UUID(uuidString: idStr) {
+                    registerTarget(fileName: matchedFileName, trackId: tId)
+                }
+            }
+            for tm in songEntry.tracks where !tm.relativeAudioPath.isEmpty {
+                if let matchedFileName = manifest.byId[tm.id.uuidString] ?? manifest.byName[tm.name.lowercased()] {
+                    registerTarget(fileName: matchedFileName, trackId: tm.id)
+                }
+            }
+        }
+
+        let fm = FileManager.default
+        try fm.createDirectory(at: stemCacheDirectory, withIntermediateDirectories: true)
+
+        // Immediately satisfy any link-only remapped tracks whose source UUID was already cached
+        for pair in linkOnlyPairs {
+            let srcURL = cachedStemURL(for: pair.sourceId)
+            let dstURL = cachedStemURL(for: pair.destId)
+            if hasValidCachedStem(for: pair.sourceId) && !hasValidCachedStem(for: pair.destId) {
+                try? linkOrCopyFile(from: srcURL, to: dstURL)
+            }
+        }
+
+        guard !tasks.isEmpty else {
+            progressHandler?(1.0)
+            return
+        }
+
+        let workerCount = max(1, min(4, tasks.count))
+        let nextIdxLock = NSLock()
+        var nextIdx = 0
+        var completedCount = 0
+        var firstError: Error? = nil
+
+        let ioChunkSize = 1_048_576 // 1 MB per worker
+        DispatchQueue.concurrentPerform(iterations: workerCount) { _ in
+            let readBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: ioChunkSize)
+            defer { readBuf.deallocate() }
+            var inflateOutBuf: UnsafeMutablePointer<UInt8>? = nil
+            defer { inflateOutBuf?.deallocate() }
+
+            while true {
+                if isCancelled?() == true { return }
+                nextIdxLock.lock()
+                if firstError != nil || nextIdx >= tasks.count {
+                    nextIdxLock.unlock()
+                    return
+                }
+                let idx = nextIdx
+                nextIdx += 1
+                nextIdxLock.unlock()
+
+                let task = tasks[idx]
+                let destURL = cachedStemURL(for: task.primaryTrackId)
+                let tmpURL = stemCacheDirectory.appendingPathComponent("tmp_\(UUID().uuidString).m4a")
+                let outFD = Darwin.open(tmpURL.path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+                guard outFD >= 0 else {
+                    nextIdxLock.lock()
+                    if firstError == nil {
+                        firstError = NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                    }
+                    nextIdxLock.unlock()
+                    return
+                }
+
+                var didSucceed = false
+                defer {
+                    Darwin.close(outFD)
+                    if !didSucceed {
+                        Darwin.unlink(tmpURL.path)
+                    }
+                }
+
+                do {
+                    if task.entry.compressionMethod == 0 {
+                        var offset = task.entry.dataOffset
+                        var remaining = task.entry.compressedSize
+                        while remaining > 0 {
+                            if isCancelled?() == true { return }
+                            let toRead = Int(min(UInt64(ioChunkSize), remaining))
+                            try Self.preadExact(fd: fd, offset: offset, buffer: readBuf, count: toRead)
+                            try Self.writeAll(fd: outFD, buffer: readBuf, count: toRead)
+                            offset += UInt64(toRead)
+                            remaining -= UInt64(toRead)
+                        }
+                    } else {
+                        if inflateOutBuf == nil {
+                            inflateOutBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: ioChunkSize)
+                        }
+                        let _ = try Self.inflateRawDeflateFromFD(
+                            fd: fd,
+                            entry: task.entry,
+                            inBuffer: readBuf,
+                            outBuffer: inflateOutBuf!,
+                            bufferCapacity: ioChunkSize
+                        ) { ptr, count in
+                            try Self.writeAll(fd: outFD, buffer: ptr, count: count)
+                        }
+                    }
+                    if Darwin.rename(tmpURL.path, destURL.path) != 0 {
+                        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                    }
+                    didSucceed = true
+                } catch {
+                    nextIdxLock.lock()
+                    if firstError == nil {
+                        firstError = error
+                    }
+                    nextIdxLock.unlock()
+                    return
+                }
+
+                nextIdxLock.lock()
+                completedCount += 1
+                let done = completedCount
+                nextIdxLock.unlock()
+                progressHandler?(Double(done) / Double(tasks.count))
+            }
+        }
+
+        if let err = firstError {
+            throw err
+        }
+        if isCancelled?() == true {
+            return
+        }
+
+        // Link any secondary remapped track IDs from their extracted primary stem
+        for task in tasks where !task.remappedTrackIds.isEmpty {
+            let srcURL = cachedStemURL(for: task.primaryTrackId)
+            guard hasValidCachedStem(for: task.primaryTrackId) else { continue }
+            for remappedId in task.remappedTrackIds where !hasValidCachedStem(for: remappedId) {
+                try? linkOrCopyFile(from: srcURL, to: cachedStemURL(for: remappedId))
+            }
+        }
+    }
+
+    private func extractValidatedZip(
+        fromFileDescriptor fd: Int32,
+        toFolderURL: URL,
+        entryPatterns: [String]?,
+        maxUncompressedBytes: UInt64,
+        maxEntries: Int
+    ) throws {
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        try extractValidatedZip(
+            from: handle,
+            toFolderURL: toFolderURL,
+            entryPatterns: entryPatterns,
+            maxUncompressedBytes: maxUncompressedBytes,
+            maxEntries: maxEntries
+        )
+    }
+
     private func extractValidatedZip(
         archiveURL: URL,
         toFolderURL: URL,
@@ -5409,9 +6970,25 @@ public final class PlaybackFileManager: @unchecked Sendable {
         maxUncompressedBytes: UInt64,
         maxEntries: Int
     ) throws {
-        let fm = FileManager.default
         let handle = try FileHandle(forReadingFrom: archiveURL)
         defer { try? handle.close() }
+        try extractValidatedZip(
+            from: handle,
+            toFolderURL: toFolderURL,
+            entryPatterns: entryPatterns,
+            maxUncompressedBytes: maxUncompressedBytes,
+            maxEntries: maxEntries
+        )
+    }
+
+    private func extractValidatedZip(
+        from handle: FileHandle,
+        toFolderURL: URL,
+        entryPatterns: [String]?,
+        maxUncompressedBytes: UInt64,
+        maxEntries: Int
+    ) throws {
+        let fm = FileManager.default
 
         let entries = try Self.parseValidatedZipEntries(
             handle: handle,
@@ -5566,9 +7143,12 @@ public final class PlaybackFileManager: @unchecked Sendable {
     /// Automatically migrates any legacy loose `<CloudRoot>/Stems/<songId>/` directories or manually
     /// dropped `.pbsong` packages with embedded `stems/` in `<CloudRoot>/Songs/` into atomic
     /// `<CloudRoot>/Stems/<songId>.pbstems` packs + `<songId>.tracks.json` manifests.
-    public func migrateLegacyCloudStemsInBackground() {
-        Task.detached(priority: .utility) {
-            guard let cloudRoot = LibraryBrowserManager.cloudRootDirectoryURL else { return }
+    public func migrateLegacyCloudStemsInBackground(
+        cloudRootOverride: URL? = nil,
+        synchronous: Bool = false
+    ) {
+        let work: @Sendable () -> Void = {
+            guard let cloudRoot = cloudRootOverride ?? LibraryBrowserManager.cloudRootDirectoryURL else { return }
             let fm = FileManager.default
             let songsDir = cloudRoot.appendingPathComponent("Songs", isDirectory: true)
             let setlistsDir = cloudRoot.appendingPathComponent("Setlists", isDirectory: true)
@@ -5579,33 +7159,39 @@ public final class PlaybackFileManager: @unchecked Sendable {
             let encoder = JSONEncoder()
             var tracksBySongId: [UUID: [TrackFileMetadata]] = [:]
 
-            // 1. Scan Cloud Songs (and migrate any manually dropped `.pbsong` with embedded `stems/`)
+            // 1. Scan Cloud Songs (only inspect packages whose `song.json` is already materialized locally
+            //    AND that actually contain a local embedded `stems/` folder or a local loose `Stems/<id>/` folder).
             if let songItems = try? fm.contentsOfDirectory(at: songsDir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
                 for pkgURL in songItems where pkgURL.pathExtension.lowercased() == "pbsong" || pkgURL.pathExtension.lowercased() == "multitrack" {
                     let isDir = (try? pkgURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
                     guard isDir else { continue }
+                    let embeddedStemsDir = pkgURL.appendingPathComponent("stems", isDirectory: true)
                     let jsonURL = pkgURL.appendingPathComponent("song.json")
+                    guard fm.fileExists(atPath: jsonURL.path),
+                          LibraryBrowserManager.checkIsDownloaded(at: jsonURL) else { continue }
                     guard let data = try? Data(contentsOf: jsonURL),
                           var meta = try? decoder.decode(SongPackageMetadata.self, from: data) else { continue }
 
+                    let stemSongId = meta.sourceSongId ?? meta.id
+                    let looseDir = stemsDir.appendingPathComponent(stemSongId.uuidString, isDirectory: true)
+                    let hasEmbeddedStems = fm.fileExists(atPath: embeddedStemsDir.path)
+                    let hasLooseDir = fm.fileExists(atPath: looseDir.path)
+                    guard hasEmbeddedStems || hasLooseDir else { continue }
+
                     var didUpdateJSON = false
-                    let embeddedStemsDir = pkgURL.appendingPathComponent("stems", isDirectory: true)
                     var updatedTracks: [TrackFileMetadata] = []
                     for var tm in meta.tracks {
                         if !tm.relativeAudioPath.isEmpty && !tm.relativeAudioPath.hasPrefix("cloudstems/") {
                             if let embeddedURL = Self.containedFileURL(baseDirectory: pkgURL, relativePath: tm.relativeAudioPath),
                                self.hasValidStemFile(at: embeddedURL) {
+                                // Stage migrated embedded stems into local StemCache (never loose inside Cloud/Stems/)
                                 if !self.hasValidCachedStem(for: tm.id) {
+                                    try? fm.createDirectory(at: self.stemCacheDirectory, withIntermediateDirectories: true)
                                     try? self.linkOrCopyFile(from: embeddedURL, to: self.cachedStemURL(for: tm.id))
-                                }
-                                let dstStem = self.resolveCloudStemDestination(cloudStemsDir: stemsDir, songId: meta.id, trackId: tm.id)
-                                try? fm.createDirectory(at: dstStem.deletingLastPathComponent(), withIntermediateDirectories: true)
-                                if !self.hasValidStemFile(at: dstStem) {
-                                    try? self.linkOrCopyFile(from: embeddedURL, to: dstStem)
                                 }
                                 tm = TrackFileMetadata(
                                     id: tm.id, name: tm.name, role: tm.role,
-                                    relativeAudioPath: self.cloudStemRelativePath(songId: meta.id, trackId: tm.id),
+                                    relativeAudioPath: self.cloudStemRelativePath(songId: stemSongId, trackId: tm.id),
                                     volume: tm.volume, pan: tm.pan, isMuted: tm.isMuted, isSoloed: tm.isSoloed, isSoloSafe: tm.isSoloSafe, isIncluded: tm.isIncluded,
                                     routing: tm.routing, assignedBusName: tm.assignedBusName, includeInWaveform: tm.includeInWaveform,
                                     duration: tm.duration, waveformPeaksData: tm.waveformPeaksData,
@@ -5626,41 +7212,70 @@ public final class PlaybackFileManager: @unchecked Sendable {
                             try? fm.removeItem(at: embeddedStemsDir)
                         }
                     }
-                    var merged = tracksBySongId[meta.id] ?? []
+                    var merged = tracksBySongId[stemSongId] ?? []
                     let existingIds = Set(merged.map { $0.id })
                     for t in meta.tracks where !t.relativeAudioPath.isEmpty && !existingIds.contains(t.id) {
                         merged.append(t)
                     }
-                    tracksBySongId[meta.id] = merged
+                    tracksBySongId[stemSongId] = merged
                 }
             }
 
-            // 2. Scan Cloud Setlists to collect track metadata for songs only present in setlists
-            if let setlistItems = try? fm.contentsOfDirectory(at: setlistsDir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
+            // 2. Scan Cloud Setlists ONLY when loose `Stems/<songId>/` directories exist locally
+            let localLooseSongIds: Set<UUID> = {
+                guard let items = try? fm.contentsOfDirectory(at: stemsDir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else {
+                    return []
+                }
+                var ids = Set<UUID>()
+                for item in items {
+                    let isDir = (try? item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                    if isDir, let parsed = UUID(uuidString: item.lastPathComponent) {
+                        ids.insert(parsed)
+                    }
+                }
+                return ids
+            }()
+
+            if !localLooseSongIds.isEmpty,
+               let setlistItems = try? fm.contentsOfDirectory(at: setlistsDir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
                 for sessURL in setlistItems where sessURL.pathExtension.lowercased() == "pbsession" {
                     let isDir = (try? sessURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
                     guard isDir else { continue }
                     let jsonURL = sessURL.appendingPathComponent("session.json")
+                    guard fm.fileExists(atPath: jsonURL.path),
+                          LibraryBrowserManager.checkIsDownloaded(at: jsonURL) else { continue }
                     guard let data = try? Data(contentsOf: jsonURL),
                           let sessMeta = try? decoder.decode(SessionPackageMetadata.self, from: data) else { continue }
                     for songEntry in sessMeta.songEntries {
-                        var merged = tracksBySongId[songEntry.id] ?? []
+                        let stemSongId = songEntry.sourceSongId ?? songEntry.id
+                        guard localLooseSongIds.contains(stemSongId) || localLooseSongIds.contains(songEntry.id) else { continue }
+                        let targetId = localLooseSongIds.contains(stemSongId) ? stemSongId : songEntry.id
+                        var merged = tracksBySongId[targetId] ?? []
                         let existingIds = Set(merged.map { $0.id })
                         for t in songEntry.tracks where !t.relativeAudioPath.isEmpty && !existingIds.contains(t.id) {
                             merged.append(t)
                         }
-                        tracksBySongId[songEntry.id] = merged
+                        tracksBySongId[targetId] = merged
                     }
                 }
             }
 
-            // 3. Build `<songId>.pbstems` for any song that has a loose `Stems/<songId>/` folder or lacks a `.pbstems` pack
+            // 3. Build `<songId>.pbstems` ONLY for songs with a legacy loose `Stems/<songId>/` folder
+            //    or verified-missing pack (never treating evicted `.<songId>.pbstems.icloud` as missing).
             for (songId, tracks) in tracksBySongId {
                 let packURL = self.resolveCloudStemPackURL(cloudStemsDir: stemsDir, songId: songId)
                 let looseDir = stemsDir.appendingPathComponent(songId.uuidString, isDirectory: true)
-                if fm.fileExists(atPath: looseDir.path) || !fm.fileExists(atPath: packURL.path) {
+                let packExistsOrEvicted = Self.cloudItemOrPlaceholderExists(at: packURL)
+                if fm.fileExists(atPath: looseDir.path) || !packExistsOrEvicted {
                     self.writeCloudStemPack(cloudStemsDir: stemsDir, songId: songId, tracks: tracks)
                 }
+            }
+        }
+        if synchronous {
+            work()
+        } else {
+            Task.detached(priority: .utility) {
+                work()
             }
         }
     }

@@ -62,6 +62,22 @@ extension MultitrackAudioEngine {
             showDownloadingWarning = true
             return
         }
+        if let transferState = songCloudTransferStates[currentSong.id] {
+            switch transferState {
+            case .failed(let missingCount, let message):
+                downloadFailedWarningMessage = missingCount > 0
+                    ? "\(message) Retry downloading before playing so all stems are available."
+                    : message
+                showDownloadFailedWarning = true
+                return
+            case .cancelled:
+                downloadFailedWarningMessage = "Downloading audio stems for \"\(currentSong.title)\" was cancelled. Retry downloading before playing."
+                showDownloadFailedWarning = true
+                return
+            default:
+                break
+            }
+        }
         if isCurrentSongResampling {
             pendingPlayAfterHydration = true
             pendingPlaySectionAfterHydration = section
@@ -118,6 +134,13 @@ extension MultitrackAudioEngine {
                 playlist: currentSong.proPresenterPlaylist,
                 playlistItem: currentSong.proPresenterPlaylistItem
             )
+        }
+        if !isProPresenterOutputMuted, let proPTarget = currentSong.proPresenterTarget {
+            let isMidSong = downbeatTime > 0.05
+            ProPresenterAPIClient.shared.fireSongStart(target: proPTarget, isMidSongStart: isMidSong)
+            if isMidSong {
+                chaseProPresenterCue(at: downbeatTime)
+            }
         }
         
         scheduledStartOffset = preTime
@@ -186,6 +209,22 @@ extension MultitrackAudioEngine {
         if isCurrentSongDownloading {
             showDownloadingWarning = true
             return
+        }
+        if let transferState = songCloudTransferStates[currentSong.id] {
+            switch transferState {
+            case .failed(let missingCount, let message):
+                downloadFailedWarningMessage = missingCount > 0
+                    ? "\(message) Retry downloading before playing so all stems are available."
+                    : message
+                showDownloadFailedWarning = true
+                return
+            case .cancelled:
+                downloadFailedWarningMessage = "Downloading audio stems for \"\(currentSong.title)\" was cancelled. Retry downloading before playing."
+                showDownloadFailedWarning = true
+                return
+            default:
+                break
+            }
         }
         if isCurrentSongResampling {
             pendingPlayAfterHydration = true
@@ -753,6 +792,22 @@ extension MultitrackAudioEngine {
             showDownloadingWarning = true
             return
         }
+        if let transferState = songCloudTransferStates[currentSong.id] {
+            switch transferState {
+            case .failed(let missingCount, let message):
+                downloadFailedWarningMessage = missingCount > 0
+                    ? "\(message) Retry downloading before playing so all stems are available."
+                    : message
+                showDownloadFailedWarning = true
+                return
+            case .cancelled:
+                downloadFailedWarningMessage = "Downloading audio stems for \"\(currentSong.title)\" was cancelled. Retry downloading before playing."
+                showDownloadFailedWarning = true
+                return
+            default:
+                break
+            }
+        }
         if isCurrentSongResampling {
             pendingPlayAfterHydration = true
             pendingPlaySectionAfterHydration = nil
@@ -1019,6 +1074,13 @@ extension MultitrackAudioEngine {
             )
             let activeBPM = currentSong.activeMarker(at: playbackOffsetSeconds)?.instantaneousBPM ?? currentSong.bpm
             MIDICueEngine.shared.startMIDIClock(bpm: activeBPM, isResume: playbackOffsetSeconds > 0.01)
+        }
+        if !isProPresenterOutputMuted, let proPTarget = currentSong.proPresenterTarget {
+            let isMidSong = playbackOffsetSeconds > 0.05
+            ProPresenterAPIClient.shared.fireSongStart(target: proPTarget, isMidSongStart: isMidSong)
+            if isMidSong {
+                chaseProPresenterCue(at: playbackOffsetSeconds)
+            }
         }
         
         startAudioClockTransportTimer()
@@ -1344,6 +1406,7 @@ extension MultitrackAudioEngine {
         // Sample-accurate queued section jump completed on CoreAudio render thread
         if didJumpToQueuedSection {
             queuedNextSection = nil
+            chaseProPresenterCue(at: currentSec)
             if !currentSong.excludesClickAndGuide {
                 if currentSong.guideSource == .generated {
                     regenerateGuideTrack()
@@ -1434,6 +1497,18 @@ extension MultitrackAudioEngine {
             for cue in matched {
                 MIDICueEngine.shared.fire(cue: cue)
             }
+        }
+
+        // Fire any ProPresenter 7+ API Cues crossed during this tick
+        if !isPreRollActive && !isProPresenterOutputMuted && !currentSong.proPresenterCues.isEmpty {
+            let includeStart = (prevSec == scheduledStartOffset) || justFinishedPreRoll
+            fireProPresenterCuesInRange(
+                from: prevSec,
+                to: currentSec,
+                includeStart: includeStart,
+                isLooping: isLoopActive,
+                loopSection: loopedSection
+            )
         }
         
         // Execute timeline automation transitions & parameter ramps
@@ -1855,6 +1930,9 @@ extension MultitrackAudioEngine {
             )
             let activeBPM = currentSong.activeMarker(at: 0.0)?.instantaneousBPM ?? currentSong.bpm
             MIDICueEngine.shared.startMIDIClock(bpm: activeBPM, isResume: false)
+        }
+        if !isProPresenterOutputMuted, let proPTarget = currentSong.proPresenterTarget {
+            ProPresenterAPIClient.shared.fireSongStart(target: proPTarget, isMidSongStart: false)
         }
 
         startAudioClockTransportTimer()
@@ -2453,6 +2531,18 @@ extension MultitrackAudioEngine {
                 .sorted { $0.time < $1.time }
             for cue in catchUpCues {
                 MIDICueEngine.shared.fire(cue: cue)
+            }
+        }
+        if !isProPresenterOutputMuted {
+            let proPTarget = currentSong.proPresenterTarget
+            if let proPTarget {
+                ProPresenterAPIClient.shared.fireSongStart(target: proPTarget, isMidSongStart: false)
+            }
+            let catchUpProPCues = currentSong.proPresenterCues
+                .filter { $0.time >= 0.0 && $0.time <= currentSeconds && !isProPresenterCueTrimmedOut($0) }
+                .sorted { $0.time < $1.time }
+            for cue in catchUpProPCues {
+                ProPresenterAPIClient.shared.fire(cue: cue, songTarget: proPTarget, kind: .timelineCue)
             }
         }
         

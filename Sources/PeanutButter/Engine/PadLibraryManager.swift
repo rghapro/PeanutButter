@@ -138,6 +138,48 @@ public final class PadLibraryManager: ObservableObject, @unchecked Sendable {
         }
     }
     
+    static func listFilesUnwrappingICloud(in folderURL: URL) -> [URL] {
+        let fm = FileManager.default
+        let items = (try? fm.contentsOfDirectory(at: folderURL, includingPropertiesForKeys: [.isDirectoryKey], options: [])) ?? []
+        var seen = Set<String>()
+        var result: [URL] = []
+        for item in items {
+            let name = item.lastPathComponent
+            if name == ".DS_Store" { continue }
+            if name.hasPrefix(".") && !name.hasSuffix(".icloud") { continue }
+            let unwrapped = PlaybackFileManager.unwrappedCloudTargetURL(for: item)
+            let key = unwrapped.standardizedFileURL.path
+            if seen.insert(key).inserted {
+                result.append(unwrapped)
+            }
+        }
+        return result
+    }
+
+    public func warmCloudPacksAsync() {
+        let packsSnapshot = availablePacks.filter { !$0.isBundled && $0.folderPath != nil }
+        guard !packsSnapshot.isEmpty else { return }
+        Task.detached(priority: .utility) {
+            for pack in packsSnapshot {
+                guard let fp = pack.folderPath else { continue }
+                let folderURL = URL(fileURLWithPath: fp, isDirectory: true)
+                guard LibraryBrowserManager.isCloudStorageURL(folderURL) else { continue }
+                for file in Self.listFilesUnwrappingICloud(in: folderURL) {
+                    let isDir = (try? file.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                    if isDir { continue }
+                    if !LibraryBrowserManager.checkIsDownloaded(at: file) {
+                        _ = LibraryBrowserManager.materializeCloudFilePinned(
+                            at: file,
+                            stallTimeout: 30.0,
+                            maxTotalTimeout: 120.0,
+                            openPinnedFD: false
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     public func reloadPacks() {
         customPadCacheLock.lock()
         customPadBufferCache.removeAll()
@@ -155,22 +197,20 @@ public final class PadLibraryManager: ObservableObject, @unchecked Sendable {
             return dirs
         }()
         for entry in scanDirectories {
-            if let subdirs = try? fm.contentsOfDirectory(at: entry.url, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
-                for sub in subdirs {
-                    var isDir: ObjCBool = false
-                    if fm.fileExists(atPath: sub.path, isDirectory: &isDir), isDir.boolValue {
-                        let folderName = sub.lastPathComponent
-                        guard !customFoldersScanned.contains(folderName.lowercased()) else { continue }
-                        customFoldersScanned.insert(folderName.lowercased())
-                        let pack = PadSoundPack(
-                            id: Self.opaqueCustomPackId(forFolderPath: sub.path),
-                            name: folderName,
-                            subtitle: entry.subtitle,
-                            folderPath: sub.path,
-                            isBundled: false
-                        )
-                        packs.append(pack)
-                    }
+            for sub in Self.listFilesUnwrappingICloud(in: entry.url) {
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: sub.path, isDirectory: &isDir), isDir.boolValue {
+                    let folderName = sub.lastPathComponent
+                    guard !customFoldersScanned.contains(folderName.lowercased()) else { continue }
+                    customFoldersScanned.insert(folderName.lowercased())
+                    let pack = PadSoundPack(
+                        id: Self.opaqueCustomPackId(forFolderPath: sub.path),
+                        name: folderName,
+                        subtitle: entry.subtitle,
+                        folderPath: sub.path,
+                        isBundled: false
+                    )
+                    packs.append(pack)
                 }
             }
         }
@@ -336,15 +376,32 @@ public final class PadLibraryManager: ObservableObject, @unchecked Sendable {
         }
     }
     
-    public func getPadBuffer(for key: String, packId: String? = nil, format: AVAudioFormat) -> AVAudioPCMBuffer? {
+    static func findPadFileURL(for normalizedKey: String, in folderURL: URL) -> URL? {
+        let targetLower = normalizedKey.lowercased()
+        let files = listFilesUnwrappingICloud(in: folderURL)
+        for file in files {
+            let fname = file.deletingPathExtension().lastPathComponent.lowercased()
+            let tokens = fname.components(separatedBy: CharacterSet(charactersIn: " _-."))
+            if tokens.contains(targetLower) || fname.hasPrefix("\(targetLower) ") || fname.hasPrefix("\(targetLower)_") || fname == targetLower {
+                return file
+            }
+        }
+        return nil
+    }
+
+    public func padBufferOrTriggerAsyncDownload(
+        for key: String,
+        packId: String? = nil,
+        format: AVAudioFormat,
+        onReady: @escaping @Sendable (AVAudioPCMBuffer) -> Void
+    ) -> AVAudioPCMBuffer? {
         let chosenId = packId ?? activePackId
         let pack = resolvePack(for: chosenId) ?? activePack
         let normKey = AudioSampleBank.normalizeKeyForPad(key)
-        
+
         if pack.isBundled || pack.folderPath == nil {
             return AudioSampleBank.shared.getPadSample(for: normKey, packId: pack.id, format: format)
         }
-        
         guard let folderPath = pack.folderPath else {
             return AudioSampleBank.shared.getPadSample(for: normKey, packId: "simple", format: format)
         }
@@ -356,32 +413,46 @@ public final class PadLibraryManager: ObservableObject, @unchecked Sendable {
             return cached
         }
         customPadCacheLock.unlock()
-        
-        let fm = FileManager.default
+
         let folderURL = URL(fileURLWithPath: folderPath)
-        
-        guard let files = try? fm.contentsOfDirectory(at: folderURL, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
+        guard let file = Self.findPadFileURL(for: normKey, in: folderURL) else {
             return AudioSampleBank.shared.getPadSample(for: normKey, packId: "simple", format: format)
         }
-        
-        // Find best match for key
-        let targetLower = normKey.lowercased()
-        for file in files {
-            let fname = file.deletingPathExtension().lastPathComponent.lowercased()
-            // Check exact key tokens: e.g. "c full mix", "pad c", "key_c", "c.wav"
-            let tokens = fname.components(separatedBy: CharacterSet(charactersIn: " _-."))
-            if tokens.contains(targetLower) || fname.hasPrefix("\(targetLower) ") || fname.hasPrefix("\(targetLower)_") || fname == targetLower {
-                if let buf = AudioSampleBank.shared.loadAndConvertBuffer(at: file, targetFormat: format) {
-                    let normalized = AudioSampleBank.normalizePadBufferRMS(buf)
-                    customPadCacheLock.lock()
-                    customPadBufferCache[cacheKey] = normalized
-                    customPadCacheLock.unlock()
-                    return normalized
+
+        if LibraryBrowserManager.isCloudStorageURL(file) && !LibraryBrowserManager.checkIsDownloaded(at: file) && Thread.isMainThread {
+            let fmtCopy = format
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let mat = LibraryBrowserManager.materializeCloudFilePinned(
+                    at: file,
+                    stallTimeout: 30.0,
+                    maxTotalTimeout: 120.0,
+                    openPinnedFD: false
+                )
+                guard mat.success,
+                      let buf = AudioSampleBank.shared.loadAndConvertBuffer(at: file, targetFormat: fmtCopy) else {
+                    return
                 }
+                let normalized = AudioSampleBank.normalizePadBufferRMS(buf)
+                self?.customPadCacheLock.withLock {
+                    self?.customPadBufferCache[cacheKey] = normalized
+                }
+                onReady(normalized)
             }
+            return AudioSampleBank.shared.getPadSample(for: normKey, packId: "simple", format: format)
         }
-        
-        // Fallback to bundled Simple pad if key not found in custom pack
+
+        if let buf = AudioSampleBank.shared.loadAndConvertBuffer(at: file, targetFormat: format) {
+            let normalized = AudioSampleBank.normalizePadBufferRMS(buf)
+            customPadCacheLock.lock()
+            customPadBufferCache[cacheKey] = normalized
+            customPadCacheLock.unlock()
+            return normalized
+        }
+
         return AudioSampleBank.shared.getPadSample(for: normKey, packId: "simple", format: format)
+    }
+
+    public func getPadBuffer(for key: String, packId: String? = nil, format: AVAudioFormat) -> AVAudioPCMBuffer? {
+        return padBufferOrTriggerAsyncDownload(for: key, packId: packId, format: format) { _ in }
     }
 }

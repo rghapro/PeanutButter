@@ -29,7 +29,7 @@ let package = Package(
                 .define("NO_THREADING", to: "1"),
                 .define("NO_THREAD_CHECKS", to: "1"),
                 .define("HAVE_VDSP", to: "1"),
-                .unsafeFlags(["-O3"])
+                .unsafeFlags(["-O3", "-fno-math-errno"])
             ],
             linkerSettings: [
                 .linkedFramework("Accelerate")
@@ -69,7 +69,10 @@ let package = Package(
                 "PeanutButter",
                 .product(name: "JellyChartKit", package: "JellyChartKit")
             ],
-            path: "Tests/PeanutButterTests"
+            path: "Tests/PeanutButterTests",
+            exclude: [
+                "Fixtures"
+            ]
         )
     ],
     cxxLanguageStandard: .cxx17

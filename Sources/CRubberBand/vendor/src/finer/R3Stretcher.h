@@ -211,8 +211,69 @@ protected:
         }
     };
 
+    // PeanutButter Workstream 1D: Small sorted inline lookup table (capacity 4)
+    // replacing per-hop std::map<int, shared_ptr<...>> tree lookups for <= 3 FFT sizes.
+    template <typename V, int Capacity = 4>
+    class SmallScaleMap {
+    public:
+        using Entry = std::pair<int, V>;
+
+        SmallScaleMap() : m_count(0) { }
+
+        void clear() {
+            for (int i = 0; i < m_count; ++i) {
+                m_entries[i].second = V();
+            }
+            m_count = 0;
+        }
+
+        V &operator[](int key) {
+            int pos = 0;
+            while (pos < m_count && m_entries[pos].first < key) {
+                ++pos;
+            }
+            if (pos < m_count && m_entries[pos].first == key) {
+                return m_entries[pos].second;
+            }
+            for (int i = m_count; i > pos; --i) {
+                m_entries[i] = std::move(m_entries[i - 1]);
+            }
+            m_entries[pos] = Entry(key, V());
+            ++m_count;
+            return m_entries[pos].second;
+        }
+
+        V &at(int key) {
+            for (int i = 0; i < m_count; ++i) {
+                if (m_entries[i].first == key) {
+                    return m_entries[i].second;
+                }
+            }
+            return m_entries[0].second;
+        }
+
+        const V &at(int key) const {
+            for (int i = 0; i < m_count; ++i) {
+                if (m_entries[i].first == key) {
+                    return m_entries[i].second;
+                }
+            }
+            return m_entries[0].second;
+        }
+
+        Entry *begin() { return m_entries; }
+        Entry *end() { return m_entries + m_count; }
+        const Entry *begin() const { return m_entries; }
+        const Entry *end() const { return m_entries + m_count; }
+        int size() const { return m_count; }
+
+    private:
+        Entry m_entries[Capacity];
+        int m_count;
+    };
+
     struct ChannelData {
-        std::map<int, std::shared_ptr<ChannelScaleData>> scales;
+        SmallScaleMap<std::shared_ptr<ChannelScaleData>, 4> scales;
         FixedVector<process_t> windowSource;
         ClassificationReadaheadData readahead;
         bool haveReadahead;
@@ -331,7 +392,7 @@ protected:
     std::atomic<double> m_formantScale;
     
     std::vector<std::shared_ptr<ChannelData>> m_channelData;
-    std::map<int, std::shared_ptr<ScaleData>> m_scaleData;
+    SmallScaleMap<std::shared_ptr<ScaleData>, 4> m_scaleData;
     Guide m_guide;
     Guide::Configuration m_guideConfiguration;
     ChannelAssembly m_channelAssembly;

@@ -25,6 +25,7 @@
 #define RUBBERBAND_VECTOR_OPS_COMPLEX_H
 
 #include "VectorOps.h"
+#include <cstdint>
 
 
 namespace RubberBand {
@@ -177,6 +178,75 @@ inline void v_polar_to_cartesian_interleaved(float *const R__ dst,
 
 #endif
 
+// PeanutButter Workstream 1B: Batched Accelerate vvsincos + vDSP_vmul specializations
+// for v_polar_to_cartesian (with pointer-overlap guard) and v_cartesian_to_magnitudes.
+#ifdef HAVE_VDSP
+inline bool v_ptrs_overlap(const void *a, const void *b, size_t bytes)
+{
+    uintptr_t pa = reinterpret_cast<uintptr_t>(a);
+    uintptr_t pb = reinterpret_cast<uintptr_t>(b);
+    return (pa < pb + bytes) && (pb < pa + bytes);
+}
+
+#ifndef USE_POMMIER_MATHFUN
+template<>
+inline void v_polar_to_cartesian(float *const R__ real,
+                                 float *const R__ imag,
+                                 const float *const R__ mag,
+                                 const float *const R__ phase,
+                                 const int count)
+{
+    if (count <= 0) return;
+    const size_t bytes = static_cast<size_t>(count) * sizeof(float);
+    if (v_ptrs_overlap(real, imag, bytes) ||
+        v_ptrs_overlap(real, mag, bytes) ||
+        v_ptrs_overlap(imag, mag, bytes) ||
+        v_ptrs_overlap(real, phase, bytes) ||
+        v_ptrs_overlap(imag, phase, bytes)) {
+        for (int i = 0; i < count; ++i) {
+            float r, im;
+            c_phasor<float>(&r, &im, phase[i]);
+            float m = mag[i];
+            real[i] = r * m;
+            imag[i] = im * m;
+        }
+        return;
+    }
+    vvsincosf(imag, real, phase, &count);
+    vDSP_vmul(real, 1, mag, 1, real, 1, count);
+    vDSP_vmul(imag, 1, mag, 1, imag, 1, count);
+}
+#endif
+
+template<>
+inline void v_polar_to_cartesian(double *const R__ real,
+                                 double *const R__ imag,
+                                 const double *const R__ mag,
+                                 const double *const R__ phase,
+                                 const int count)
+{
+    if (count <= 0) return;
+    const size_t bytes = static_cast<size_t>(count) * sizeof(double);
+    if (v_ptrs_overlap(real, imag, bytes) ||
+        v_ptrs_overlap(real, mag, bytes) ||
+        v_ptrs_overlap(imag, mag, bytes) ||
+        v_ptrs_overlap(real, phase, bytes) ||
+        v_ptrs_overlap(imag, phase, bytes)) {
+        for (int i = 0; i < count; ++i) {
+            double r, im;
+            c_phasor<double>(&r, &im, phase[i]);
+            double m = mag[i];
+            real[i] = r * m;
+            imag[i] = im * m;
+        }
+        return;
+    }
+    vvsincos(imag, real, phase, &count);
+    vDSP_vmulD(real, 1, mag, 1, real, 1, count);
+    vDSP_vmulD(imag, 1, mag, 1, imag, 1, count);
+}
+#endif
+
 template<typename S, typename T> // S source, T target
 void v_cartesian_to_polar(T *const R__ mag,
                           T *const R__ phase,
@@ -264,6 +334,36 @@ void v_cartesian_interleaved_to_magnitudes(T *const R__ mag,
         mag[i] = T(sqrt(src[i*2] * src[i*2] + src[i*2+1] * src[i*2+1]));
     }
 }
+
+#ifdef HAVE_VDSP
+template<>
+inline void v_cartesian_to_magnitudes(float *const R__ mag,
+                                      const float *const R__ real,
+                                      const float *const R__ imag,
+                                      const int count)
+{
+    if (count <= 0) return;
+    DSPSplitComplex c;
+    c.realp = const_cast<float *>(real);
+    c.imagp = const_cast<float *>(imag);
+    vDSP_zvmags(&c, 1, mag, 1, count);
+    vvsqrtf(mag, mag, &count);
+}
+
+template<>
+inline void v_cartesian_to_magnitudes(double *const R__ mag,
+                                      const double *const R__ real,
+                                      const double *const R__ imag,
+                                      const int count)
+{
+    if (count <= 0) return;
+    DSPDoubleSplitComplex c;
+    c.realp = const_cast<double *>(real);
+    c.imagp = const_cast<double *>(imag);
+    vDSP_zvmagsD(&c, 1, mag, 1, count);
+    vvsqrt(mag, mag, &count);
+}
+#endif
 
 #ifdef HAVE_IPP
 template<>

@@ -340,4 +340,66 @@ struct PracticeModeExportTests {
         #expect(try Data(contentsOf: pianoVariantPdfURL) == pianoPdfData)
         #expect(!fm.fileExists(atPath: chordProVariantPdfURL.path))
     }
+
+    @Test func testPracticeBouncerEncodesMonoAndStereoTrueVBR() throws {
+        #expect(PracticeAudioBouncer.practiceAACVBRQuality == 73)
+
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("pb_practice_vbr_\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let sampleRate = 48_000.0
+        let frameCount = AVAudioFrameCount(sampleRate * 1.0)
+        let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2)!
+
+        let monoBuf = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount))
+        monoBuf.frameLength = frameCount
+        let stereoBuf = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount))
+        stereoBuf.frameLength = frameCount
+
+        for i in 0..<Int(frameCount) {
+            let sL = 0.25 * sin(2.0 * Float.pi * 440.0 * Float(i) / Float(sampleRate))
+            let sR = 0.25 * sin(2.0 * Float.pi * 660.0 * Float(i) / Float(sampleRate))
+            monoBuf.floatChannelData?[0][i] = sL
+            monoBuf.floatChannelData?[1][i] = sL
+            stereoBuf.floatChannelData?[0][i] = sL
+            stereoBuf.floatChannelData?[1][i] = sR
+        }
+
+        let song = Song(
+            title: "VBR Test Song",
+            artist: "Test Artist",
+            bpm: 120.0,
+            musicalKey: "C",
+            sections: [SongSection(name: "Intro", startTime: 0.0, duration: 1.0)]
+        )
+        let monoTrack = StemTrack(name: "Click", role: .click)
+        let stereoTrack = StemTrack(name: "Keys", role: .stem)
+        let cacheRoot = tempRoot.appendingPathComponent("cache", isDirectory: true)
+
+        let (entry, stemURLs) = try PracticeAudioBouncer.bakeSongStems(
+            song: song,
+            trackBuffers: [(monoTrack, monoBuf), (stereoTrack, stereoBuf)],
+            sampleRate: sampleRate,
+            cacheRootURL: cacheRoot
+        )
+
+        #expect(entry.stems.count == 2)
+        let monoURL = try #require(stemURLs[entry.stems[0].id.lowercased()])
+        let stereoURL = try #require(stemURLs[entry.stems[1].id.lowercased()])
+
+        let monoFile = try AVAudioFile(forReading: monoURL)
+        let stereoFile = try AVAudioFile(forReading: stereoURL)
+
+        #expect(monoFile.fileFormat.channelCount == 1)
+        #expect(stereoFile.fileFormat.channelCount == 2)
+        #expect(monoFile.fileFormat.sampleRate == sampleRate)
+        #expect(stereoFile.fileFormat.sampleRate == sampleRate)
+
+        let monoDur = Double(monoFile.length) / monoFile.fileFormat.sampleRate
+        let stereoDur = Double(stereoFile.length) / stereoFile.fileFormat.sampleRate
+        #expect(abs(monoDur - stereoDur) < 0.02)
+        #expect(abs(monoDur - 1.0) < 0.05)
+    }
 }

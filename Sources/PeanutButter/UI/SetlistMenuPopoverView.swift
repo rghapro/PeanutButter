@@ -1846,11 +1846,37 @@ public struct SetlistMenuPopoverView: View {
                                                         .help("A newer version of this Cloud Setlist is available")
                                                     } else {
                                                         HStack(spacing: 4) {
-                                                            if item.source == .cloud && !item.isDownloaded {
-                                                                Image(systemName: "icloud.and.arrow.down")
-                                                                    .font(.system(size: 10))
-                                                                    .foregroundColor(.orange)
-                                                                    .help("In Cloud - will download automatically when opened")
+                                                            if let dl = library.activeOfflineDownloads[item.url.standardizedFileURL] {
+                                                                HStack(spacing: 3) {
+                                                                    if let p = dl.progress {
+                                                                        Text("\(Int(p * 100))%")
+                                                                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                                                            .foregroundColor(Color(red: 0.30, green: 0.88, blue: 0.98))
+                                                                    } else {
+                                                                        ProgressView()
+                                                                            .controlSize(.mini)
+                                                                            .scaleEffect(0.65)
+                                                                    }
+                                                                    Button(action: {
+                                                                        library.cancelOfflineDownload(for: item.url)
+                                                                    }) {
+                                                                        Image(systemName: "xmark.circle.fill")
+                                                                            .font(.system(size: 10))
+                                                                            .foregroundColor(Color(white: 0.7))
+                                                                    }
+                                                                    .buttonStyle(.plain)
+                                                                    .help("Cancel offline download")
+                                                                }
+                                                            } else if item.source == .cloud && !item.isDownloaded {
+                                                                Button(action: {
+                                                                    library.downloadSetlistForOffline(item)
+                                                                }) {
+                                                                    Image(systemName: "icloud.and.arrow.down")
+                                                                        .font(.system(size: 10.5))
+                                                                        .foregroundColor(.orange)
+                                                                }
+                                                                .buttonStyle(.plain)
+                                                                .help("Download Setlist for Offline Use")
                                                             }
                                                             storageLocationBadge(item.source == .cloud ? .cloud : .local)
                                                         }
@@ -1924,7 +1950,13 @@ public struct SetlistMenuPopoverView: View {
                                                     from: src,
                                                     to: dest,
                                                     isSong: false,
-                                                    overrideSetlistName: uniqueName
+                                                    overrideSetlistName: uniqueName,
+                                                    progressHandler: { frac, detail in
+                                                        let pct = Int((min(1.0, max(0.0, frac)) * 100.0).rounded())
+                                                        Task { @MainActor in
+                                                            statusMessage = "Duplicating (\(pct)%) · \(detail)"
+                                                        }
+                                                    }
                                                 )
                                                 await MainActor.run {
                                                     statusMessage = nil
@@ -2081,9 +2113,46 @@ public struct SetlistMenuPopoverView: View {
 
                             Spacer()
 
-                            Image(systemName: setlistHasCloudUpdate(item) ? "arrow.triangle.2.circlepath" : (item.isDownloaded ? "checkmark.square" : "icloud.and.arrow.down"))
-                                .font(.system(size: 14))
-                                .foregroundColor(setlistHasCloudUpdate(item) ? Color(red: 0.30, green: 0.88, blue: 0.98) : (item.isDownloaded ? Color(white: 0.55) : .orange))
+                            if setlistHasCloudUpdate(item) {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                                    .font(.system(size: 14))
+                                    .foregroundColor(Color(red: 0.30, green: 0.88, blue: 0.98))
+                            } else if let dl = library.activeOfflineDownloads[item.url.standardizedFileURL] {
+                                HStack(spacing: 6) {
+                                    if let p = dl.progress {
+                                        Text("\(Int(p * 100))%")
+                                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                            .foregroundColor(Color(red: 0.30, green: 0.88, blue: 0.98))
+                                    } else {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                            .scaleEffect(0.75)
+                                    }
+                                    Button(action: {
+                                        library.cancelOfflineDownload(for: item.url)
+                                    }) {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.system(size: 13))
+                                            .foregroundColor(Color(white: 0.7))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("Cancel offline download")
+                                }
+                            } else if item.source == .cloud && !item.isDownloaded {
+                                Button(action: {
+                                    library.downloadSetlistForOffline(item)
+                                }) {
+                                    Image(systemName: "icloud.and.arrow.down")
+                                        .font(.system(size: 14))
+                                        .foregroundColor(.orange)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Download Setlist for Offline Use")
+                            } else {
+                                Image(systemName: "checkmark.square")
+                                    .font(.system(size: 14))
+                                    .foregroundColor(Color(white: 0.55))
+                            }
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 12)
@@ -2201,6 +2270,57 @@ public struct SetlistMenuPopoverView: View {
                         // Bottom Actions
                         VStack(spacing: 0) {
                             if item.source == .cloud {
+                                if let dl = library.activeOfflineDownloads[item.url.standardizedFileURL] {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        HStack {
+                                            Text(dl.detail)
+                                                .font(.system(size: 12, weight: .semibold))
+                                                .foregroundColor(.white)
+                                            Spacer()
+                                            if let p = dl.progress {
+                                                Text("\(Int(p * 100))%")
+                                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                                    .foregroundColor(Color(red: 0.30, green: 0.88, blue: 0.98))
+                                            }
+                                            Button("Cancel") {
+                                                library.cancelOfflineDownload(for: item.url)
+                                            }
+                                            .buttonStyle(.plain)
+                                            .font(.system(size: 11.5, weight: .semibold))
+                                            .foregroundColor(Color(white: 0.78))
+                                        }
+                                        ProgressView(value: dl.progress ?? 0.0, total: 1.0)
+                                            .progressViewStyle(.linear)
+                                            .tint(Color(red: 0.30, green: 0.88, blue: 0.98))
+                                    }
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 10)
+                                    .background(Color(red: 0.12, green: 0.20, blue: 0.25))
+
+                                    rowDivider
+                                } else if !item.isDownloaded {
+                                    Button(action: {
+                                        library.downloadSetlistForOffline(item)
+                                    }) {
+                                        HStack(spacing: 8) {
+                                            Image(systemName: "icloud.and.arrow.down")
+                                                .font(.system(size: 12.5, weight: .semibold))
+                                                .foregroundColor(.orange)
+                                            Text("Download Setlist for Offline")
+                                                .font(.system(size: 13.5, weight: .regular))
+                                                .foregroundColor(.orange)
+                                            Spacer()
+                                        }
+                                        .padding(.horizontal, 16)
+                                        .padding(.vertical, 12)
+                                        .background(Color(red: 0.16, green: 0.17, blue: 0.18))
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    rowDivider
+                                }
+
                                 Button(action: {
                                     library.removeSetlistFromDevice(item)
                                     navigate(to: .setlistsBrowser, forward: false)
@@ -2238,6 +2358,19 @@ public struct SetlistMenuPopoverView: View {
                             .buttonStyle(.plain)
                         }
                         .padding(.top, 14)
+                        .onChange(of: library.activeOfflineDownloads[item.url.standardizedFileURL] == nil) { finished in
+                            if finished, let latest = library.setlists.first(where: { $0.url.standardizedFileURL == item.url.standardizedFileURL }) {
+                                selectedLibrarySetlist = latest
+                                Task.detached(priority: .userInitiated) {
+                                    let previews = LibraryBrowserManager.loadSetlistSongsPreview(for: latest)
+                                    await MainActor.run {
+                                        if self.selectedLibrarySetlist?.id == latest.id {
+                                            self.selectedSetlistSongs = previews
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         .padding(.bottom, 12)
                     }
                 }

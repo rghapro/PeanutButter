@@ -69,28 +69,96 @@ public:
                                  int *nearest,
                                  int *next = nullptr)
     {
+        if (rangeCount <= 0) return;
         int nPeaks = 0;
         int n = rangeStart + rangeCount;
         GreaterThan greater;
 
-        for (int i = rangeStart; i < n; ++i) {
-            T x = v[i];
-            bool good = true;
-            for (int k = i - p; k <= i + p; ++k) {
-                if (k < rangeStart || k == i) continue;
-                if (k >= n) break;
-                if (k < i && !greater(x, v[k])) {
-                    good = false;
-                    break;
-                }
-                if (k > i && greater(v[k], x)) {
-                    good = false;
-                    break;
+        if (p == 1) {
+            int i = rangeStart;
+            if (i < n) {
+                if (i + 1 >= n || !greater(v[i + 1], v[i])) {
+                    m_locations[nPeaks++] = i;
+                    i += 2;
+                } else {
+                    ++i;
                 }
             }
-            if (good) {
+            const int lastInterior = n - 1;
+            while (i < lastInterior) {
+                const T x = v[i];
+                if (greater(x, v[i - 1]) && !greater(v[i + 1], x)) {
+                    m_locations[nPeaks++] = i;
+                    i += 2; // v[i+1] <= v[i], so i+1 cannot be a peak
+                } else {
+                    ++i;
+                }
+            }
+            if (i == lastInterior && i > rangeStart && greater(v[i], v[i - 1])) {
                 m_locations[nPeaks++] = i;
             }
+        } else {
+            for (int i = rangeStart; i < n; ) {
+                const T x = v[i];
+                // Fast-reject via immediate neighbors before full window scan
+                if ((i > rangeStart && !greater(x, v[i - 1])) ||
+                    (i + 1 < n && greater(v[i + 1], x))) {
+                    ++i;
+                    continue;
+                }
+                bool good = true;
+                const int leftStart = (i - p > rangeStart) ? (i - p) : rangeStart;
+                for (int k = leftStart; k < i - 1; ++k) {
+                    if (!greater(x, v[k])) {
+                        good = false;
+                        break;
+                    }
+                }
+                if (good) {
+                    const int rightEnd = (i + p < n - 1) ? (i + p) : (n - 1);
+                    for (int k = i + 2; k <= rightEnd; ++k) {
+                        if (greater(v[k], x)) {
+                            good = false;
+                            break;
+                        }
+                    }
+                }
+                if (good) {
+                    m_locations[nPeaks++] = i;
+                    i += p + 1; // none of i+1..i+p can satisfy greater(v[m], v[i])
+                } else {
+                    ++i;
+                }
+            }
+        }
+
+        if (!next && nearest) {
+            if (nPeaks == 0) {
+                for (int i = rangeStart; i < n; ++i) {
+                    nearest[i] = i;
+                }
+                return;
+            }
+            int firstPeak = m_locations[0];
+            for (int i = rangeStart; i <= firstPeak; ++i) {
+                nearest[i] = firstPeak;
+            }
+            int prevPeak = firstPeak;
+            for (int j = 1; j < nPeaks; ++j) {
+                int currPeak = m_locations[j];
+                int mid = (prevPeak + currPeak + 1) / 2;
+                for (int i = prevPeak + 1; i < mid; ++i) {
+                    nearest[i] = prevPeak;
+                }
+                for (int i = mid; i <= currPeak; ++i) {
+                    nearest[i] = currPeak;
+                }
+                prevPeak = currPeak;
+            }
+            for (int i = prevPeak + 1; i < n; ++i) {
+                nearest[i] = prevPeak;
+            }
+            return;
         }
 
         int pp = rangeStart - 1;

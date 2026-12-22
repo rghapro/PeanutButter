@@ -114,17 +114,19 @@ public enum CompactPCMBuffer {
         var scratch = [Float](repeating: 0.0, count: chunkSize)
         var minVal: Float = -32767.0
         var maxVal: Float = 32767.0
-        var rngState: UInt32 = 0x1234_5678
-
-        @inline(__always)
-        func nextUniform() -> Float {
-            rngState ^= rngState << 13
-            rngState ^= rngState >> 17
-            rngState ^= rngState << 5
-            return Float(rngState & 0x00FF_FFFF) / 16777216.0
-        }
 
         for ch in 0..<chCount {
+            // Reset deterministic PRNG per channel so bit-identical dual-mono channels (L == R)
+            // receive identical TPDF dither and preserve AudioPitchRenderer's memcmp == 0 mono fast path.
+            var rngState: UInt32 = 0x1234_5678
+            @inline(__always)
+            func nextUniform() -> Float {
+                rngState ^= rngState << 13
+                rngState ^= rngState >> 17
+                rngState ^= rngState << 5
+                return Float(rngState & 0x00FF_FFFF) / 16777216.0
+            }
+
             let src = srcChannels[ch]
             let dst = dstChannels[ch]
             var offset = 0
@@ -146,6 +148,7 @@ public enum CompactPCMBuffer {
             }
         }
 
+        PlaybackFileManager.clearLosslessProvenance(on: dstBuffer)
         objc_setAssociatedObject(
             dstBuffer,
             &peakScaleKey,

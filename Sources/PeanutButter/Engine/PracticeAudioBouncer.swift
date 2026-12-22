@@ -219,8 +219,12 @@ public final class PracticeAudioBouncer: ObservableObject {
 
     // MARK: - Revision Hashing & Timeline Mapping
 
+    /// Apple Core Audio True VBR AAC-LC quality (0-127 scale) for `.jellypractice` and LAN practice stems.
+    public nonisolated static let practiceAACVBRQuality: Int = 73
+
     public nonisolated static func revisionHash(for song: Song, tracks: [StemTrack]) -> String {
         var components: [String] = [
+            "enc=vbr_mono_aac_q\(practiceAACVBRQuality)",
             "id=\(song.id.uuidString.lowercased())",
             "tr=\(song.transposeSemitones)",
             String(format: "bpm=%.4f", song.bpm),
@@ -581,7 +585,17 @@ public final class PracticeAudioBouncer: ObservableObject {
         if fm.fileExists(atPath: url.path) {
             try fm.removeItem(at: url)
         }
-        guard let pcmFormat = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2),
+        let isMono: Bool = {
+            guard left.count == right.count else { return false }
+            for i in 0..<left.count {
+                if abs(left[i] - right[i]) > 1e-6 {
+                    return false
+                }
+            }
+            return true
+        }()
+        let channelCount: AVAudioChannelCount = isMono ? 1 : 2
+        guard let pcmFormat = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: channelCount),
               let pcmBuffer = AVAudioPCMBuffer(pcmFormat: pcmFormat, frameCapacity: AVAudioFrameCount(left.count)) else {
             throw NSError(
                 domain: "PracticeAudioBouncer",
@@ -596,20 +610,30 @@ public final class PracticeAudioBouncer: ObservableObject {
                     dst[0].update(from: base, count: left.count)
                 }
             }
-            right.withUnsafeBufferPointer { srcR in
-                if let base = srcR.baseAddress {
-                    dst[1].update(from: base, count: right.count)
+            if !isMono {
+                right.withUnsafeBufferPointer { srcR in
+                    if let base = srcR.baseAddress {
+                        dst[1].update(from: base, count: right.count)
+                    }
                 }
             }
         }
+        // True VBR AAC-LC: NEVER pass AVEncoderBitRateKey alongside AVAudioBitRateStrategy_Variable
         let settings: [String: Any] = [
             AVFormatIDKey: kAudioFormatMPEG4AAC,
             AVSampleRateKey: sampleRate,
-            AVNumberOfChannelsKey: 2,
-            AVEncoderBitRateKey: 128_000
+            AVNumberOfChannelsKey: Int(channelCount),
+            AVEncoderBitRateStrategyKey: AVAudioBitRateStrategy_Variable,
+            AVEncoderAudioQualityForVBRKey: practiceAACVBRQuality
         ]
-        let audioFile = try AVAudioFile(forWriting: url, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
-        try audioFile.write(from: pcmBuffer)
+        var audioFile: AVAudioFile? = try AVAudioFile(
+            forWriting: url,
+            settings: settings,
+            commonFormat: .pcmFormatFloat32,
+            interleaved: false
+        )
+        try audioFile?.write(from: pcmBuffer)
+        audioFile = nil
     }
 
     // MARK: - Store-Mode .jellypractice ZIP Export

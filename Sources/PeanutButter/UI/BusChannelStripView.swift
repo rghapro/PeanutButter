@@ -3,6 +3,7 @@ import AppKit
 
 /// Channel strip for Sub-Mix Busses when the mixer is switched to BUSES mode (matching Playback)
 public struct BusChannelStripView: View {
+    @Environment(\.consoleLayoutMetrics) private var layout
     @ObservedObject var bus: AudioBus
     @ObservedObject private var deviceManager = AudioDeviceManager.shared
     var isExpanded: Bool = false
@@ -13,8 +14,8 @@ public struct BusChannelStripView: View {
     @State private var isNormalDragFader: Bool = false
 
     // Fader calibration
-    private let capHeight: CGFloat = 34
-    private let capWidth: CGFloat = 42
+    private var capHeight: CGFloat { layout.faderCapHeight }
+    private var capWidth: CGFloat { layout.faderCapWidth }
     
     private var displayedBusName: String {
         bus.abbreviatedName
@@ -59,16 +60,16 @@ public struct BusChannelStripView: View {
                 ZStack {
                     Circle()
                         .fill(bus.isSoloed ? Color(red: 0.98, green: 0.72, blue: 0.12) : Color(white: 0.18))
-                        .frame(width: 24, height: 24)
+                        .frame(width: layout.soloButtonSize, height: layout.soloButtonSize)
                     
                     if bus.isSoloSafe {
                         Circle()
                             .stroke(Color(red: 0.98, green: 0.72, blue: 0.12), lineWidth: 2.0)
-                            .frame(width: 24, height: 24)
+                            .frame(width: layout.soloButtonSize, height: layout.soloButtonSize)
                     }
                     
                     Text("S")
-                        .font(.system(size: 11, weight: .black))
+                        .font(.system(size: layout.scaledFont(11), weight: .black))
                         .foregroundColor(bus.isSoloed ? .black : (bus.isSoloSafe ? Color(red: 0.98, green: 0.72, blue: 0.12) : Color(white: 0.6)))
                 }
             }
@@ -119,24 +120,24 @@ public struct BusChannelStripView: View {
                 ZStack {
                     RoundedRectangle(cornerRadius: 3)
                         .fill(Color(white: 0.12))
-                        .frame(width: 50, height: 12)
+                        .frame(width: layout.panBarWidth, height: layout.panBarHeight)
                         .overlay(
                             RoundedRectangle(cornerRadius: 3)
                                 .stroke(Color(white: 0.22), lineWidth: 0.8)
                         )
                     
                     Text(bus.physicalOutputChannel)
-                        .font(.system(size: 7, weight: .black, design: .monospaced))
+                        .font(.system(size: layout.scaledFont(7), weight: .black, design: .monospaced))
                         .foregroundColor(Color.white.opacity(0.85))
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
                         .padding(.horizontal, 4)
                 }
-                .frame(width: 50, height: 12)
+                .frame(width: layout.panBarWidth, height: layout.panBarHeight)
                 .contentShape(Rectangle())
             }
             .menuStyle(.borderlessButton)
-            .frame(width: 50, height: 12)
+            .frame(width: layout.panBarWidth, height: layout.panBarHeight)
             .help("Bus Output: \(bus.physicalOutputChannel)")
             
             // 3. Fader Slot & Dual Metering with Dynamic Full-Height Geometry
@@ -256,18 +257,18 @@ public struct BusChannelStripView: View {
                 onParametersChanged()
             }) {
                 Text(displayedBusName)
-                    .font(.system(size: 10.5, weight: .bold))
+                    .font(.system(size: layout.scaledFont(10.5), weight: .bold))
                     .foregroundColor(busNameColor)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .frame(width: 76, height: 24)
+                    .frame(width: layout.stripLabelWidth, height: layout.scaled(24))
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .frame(width: 82, height: 36)
+            .frame(width: layout.stripInnerWidth, height: layout.stripFooterHeight)
             .help(bus.isMuted ? "Unmute Bus: \(bus.name)" : "Mute Bus: \(bus.name)")
         }
-        .frame(width: 84)
+        .frame(width: layout.stripWidth)
         .frame(maxHeight: .infinity)
         .padding(.top, 8)
         .padding(.bottom, 14)

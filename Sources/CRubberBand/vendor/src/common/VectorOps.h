@@ -851,6 +851,26 @@ inline T v_mean(const T *const R__ ptr, const int count)
     return t;
 }
 
+#ifdef HAVE_VDSP
+template<>
+inline float v_mean(const float *const R__ ptr, const int count)
+{
+    if (count <= 0) return 0.f;
+    float result = 0.f;
+    vDSP_meanv(ptr, 1, &result, count);
+    return result;
+}
+
+template<>
+inline double v_mean(const double *const R__ ptr, const int count)
+{
+    if (count <= 0) return 0.0;
+    double result = 0.0;
+    vDSP_meanvD(ptr, 1, &result, count);
+    return result;
+}
+#endif
+
 template<typename T>
 inline T v_mean_channels(const T *const R__ *const R__ ptr,
                          const int channels,

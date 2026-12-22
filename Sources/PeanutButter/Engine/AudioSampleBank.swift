@@ -797,15 +797,30 @@ public final class AudioSampleBank: @unchecked Sendable {
     // MARK: - PCM Buffer Loader & Converter
     
     public func loadAndConvertBuffer(at fileURL: URL, targetFormat: AVAudioFormat) -> AVAudioPCMBuffer? {
-        let cacheKey = "\(fileURL.path)_\(Int(targetFormat.sampleRate))_\(targetFormat.channelCount)"
+        let targetURL = PlaybackFileManager.unwrappedCloudTargetURL(for: fileURL)
+        let cacheKey = "\(targetURL.path)_\(Int(targetFormat.sampleRate))_\(targetFormat.channelCount)"
         lock.lock()
         if let cached = bufferCache[cacheKey] {
             lock.unlock()
             return cached
         }
         lock.unlock()
+
+        // Never block @MainActor mid-service to materialize an evicted cloud sample pack.
+        if LibraryBrowserManager.isCloudStorageURL(targetURL) && !LibraryBrowserManager.checkIsDownloaded(at: targetURL) {
+            if Thread.isMainThread {
+                return nil
+            }
+            let mat = LibraryBrowserManager.materializeCloudFilePinned(
+                at: targetURL,
+                stallTimeout: 30.0,
+                maxTotalTimeout: 120.0,
+                openPinnedFD: false
+            )
+            guard mat.success else { return nil }
+        }
         
-        guard let audioFile = try? AVAudioFile(forReading: fileURL) else { return nil }
+        guard let audioFile = try? AVAudioFile(forReading: targetURL) else { return nil }
         let srcFormat = audioFile.processingFormat
         let frameCount = AVAudioFrameCount(audioFile.length)
         guard frameCount > 0,

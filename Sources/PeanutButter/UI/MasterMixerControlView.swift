@@ -3,9 +3,11 @@ import AppKit
 
 /// Right-hand control sidebar and Master output strip from MultiTracks Playback
 public struct MasterMixerControlView: View {
+    @Environment(\.consoleLayoutMetrics) private var layout
     @ObservedObject var engine: MultitrackAudioEngine
     @ObservedObject private var midiManager = MIDIMappingManager.shared
     @ObservedObject private var keyboardManager = KeyboardMappingManager.shared
+    @ObservedObject private var proPresenter = ProPresenterAPIClient.shared
     let onOpenBussesSheet: () -> Void
     let onTogglePadPlayer: () -> Void
     
@@ -13,8 +15,8 @@ public struct MasterMixerControlView: View {
     @State private var didCommandResetMaster: Bool = false
     @State private var isNormalDragMaster: Bool = false
     
-    private let capHeight: CGFloat = 34
-    private let capWidth: CGFloat = 42
+    private var capHeight: CGFloat { layout.faderCapHeight }
+    private var capWidth: CGFloat { layout.faderCapWidth }
     
     public init(
         engine: MultitrackAudioEngine,
@@ -38,12 +40,12 @@ public struct MasterMixerControlView: View {
                     }) {
                         VStack(spacing: 1.5) {
                             Text("CLEAR")
-                                .font(.system(size: 10, weight: .black))
+                                .font(.system(size: layout.scaledFont(10), weight: .black))
                             Text("SOLOS")
-                                .font(.system(size: 9, weight: .black))
+                                .font(.system(size: layout.scaledFont(9), weight: .black))
                         }
                         .foregroundColor(Color(red: 0.98, green: 0.72, blue: 0.12))
-                        .frame(width: 54, height: 42)
+                        .frame(width: layout.railButtonWidth, height: layout.railButtonHeight)
                         .background(Color(red: 0.98, green: 0.72, blue: 0.12).opacity(0.22))
                         .overlay(
                             RoundedRectangle(cornerRadius: 4)
@@ -62,9 +64,9 @@ public struct MasterMixerControlView: View {
                     }
                 }) {
                     Image(systemName: "slider.vertical.3")
-                        .font(.system(size: 17, weight: .bold))
+                        .font(.system(size: layout.scaledFont(17), weight: .bold))
                         .foregroundColor(engine.mixerMode == .tracks ? .white : Color(white: 0.55))
-                        .frame(width: 54, height: 42)
+                        .frame(width: layout.railButtonWidth, height: layout.railButtonHeight)
                         .background(Color(white: 0.15))
                         .cornerRadius(4)
                 }
@@ -77,9 +79,9 @@ public struct MasterMixerControlView: View {
                     }
                 }) {
                     Text("BUSES")
-                        .font(.system(size: 11, weight: .black))
+                        .font(.system(size: layout.scaledFont(11), weight: .black))
                         .foregroundColor(engine.mixerMode == .busses ? .white : Color(white: 0.55))
-                        .frame(width: 54, height: 42)
+                        .frame(width: layout.railButtonWidth, height: layout.railButtonHeight)
                         .background(Color(white: 0.15))
                         .cornerRadius(4)
                 }
@@ -98,12 +100,12 @@ public struct MasterMixerControlView: View {
                 }) {
                     VStack(spacing: 1.5) {
                         Text("PAD")
-                            .font(.system(size: 10, weight: .black))
+                            .font(.system(size: layout.scaledFont(10), weight: .black))
                         Text("PLAYER")
-                            .font(.system(size: 9, weight: .black))
+                            .font(.system(size: layout.scaledFont(9), weight: .black))
                     }
                     .foregroundColor(engine.mixerMode == .padPlayer ? .white : Color(white: 0.55))
-                    .frame(width: 54, height: 42)
+                    .frame(width: layout.railButtonWidth, height: layout.railButtonHeight)
                     .background(Color(white: 0.15))
                     .cornerRadius(4)
                 }
@@ -118,12 +120,12 @@ public struct MasterMixerControlView: View {
                 }) {
                     VStack(spacing: 1.5) {
                         Text("MUTE")
-                            .font(.system(size: 10, weight: .black))
+                            .font(.system(size: layout.scaledFont(10), weight: .black))
                         Text("MIDI")
-                            .font(.system(size: 9, weight: .black))
+                            .font(.system(size: layout.scaledFont(9), weight: .black))
                     }
                     .foregroundColor(engine.isMIDIMuted ? Color.red : Color(white: 0.55))
-                    .frame(width: 54, height: 42)
+                    .frame(width: layout.railButtonWidth, height: layout.railButtonHeight)
                     .background(engine.isMIDIMuted ? Color.red.opacity(0.22) : Color(white: 0.15))
                     .overlay(
                         RoundedRectangle(cornerRadius: 4)
@@ -131,7 +133,11 @@ public struct MasterMixerControlView: View {
                     )
                     .cornerRadius(4)
                 }
-                .help("Mute all outgoing MIDI cues")
+                .help(
+                    proPresenter.shouldMuteWithMIDIMute
+                        ? "Mute all outgoing MIDI and ProPresenter API cues"
+                        : "Mute all outgoing MIDI cues"
+                )
                 
                 // Single Loop Button (1x)
                 MIDIMappableButton(targetId: "toggle_single_loop", isMappingMode: engine.isEditMIDIMappingMode, action: {
@@ -139,15 +145,15 @@ public struct MasterMixerControlView: View {
                 }) {
                     ZStack {
                         Image(systemName: "repeat")
-                            .font(.system(size: 14, weight: .bold))
-                            .offset(x: -6)
+                            .font(.system(size: layout.scaledFont(14), weight: .bold))
+                            .offset(x: -layout.scaled(6))
                         
                         Text("1x")
-                            .font(.system(size: 10.5, weight: .black, design: .monospaced))
-                            .offset(x: 10, y: -3)
+                            .font(.system(size: layout.scaledFont(10.5), weight: .black, design: .monospaced))
+                            .offset(x: layout.scaled(10), y: -layout.scaled(3))
                     }
                     .foregroundColor(engine.isLoopActive && engine.loopMode == .single ? .white : Color(white: 0.55))
-                    .frame(width: 54, height: 42)
+                    .frame(width: layout.railButtonWidth, height: layout.railButtonHeight)
                     .background(Color(white: 0.15))
                     .cornerRadius(4)
                 }
@@ -159,15 +165,15 @@ public struct MasterMixerControlView: View {
                 }) {
                     ZStack {
                         Image(systemName: "repeat")
-                            .font(.system(size: 14, weight: .bold))
-                            .offset(x: -6)
+                            .font(.system(size: layout.scaledFont(14), weight: .bold))
+                            .offset(x: -layout.scaled(6))
                         
                         Image(systemName: "infinity")
-                            .font(.system(size: 12, weight: .bold))
-                            .offset(x: 10, y: -3)
+                            .font(.system(size: layout.scaledFont(12), weight: .bold))
+                            .offset(x: layout.scaled(10), y: -layout.scaled(3))
                     }
                     .foregroundColor(engine.isLoopActive && engine.loopMode == .infinite ? .white : Color(white: 0.55))
-                    .frame(width: 54, height: 42)
+                    .frame(width: layout.railButtonWidth, height: layout.railButtonHeight)
                     .background(Color(white: 0.15))
                     .cornerRadius(4)
                 }
@@ -175,7 +181,7 @@ public struct MasterMixerControlView: View {
                 
                 Spacer()
             }
-            .frame(width: 54)
+            .frame(width: layout.railButtonWidth)
             .padding(.top, 8)
             .padding(.bottom, 14)
             
@@ -325,11 +331,11 @@ public struct MasterMixerControlView: View {
                 
                 // Track Label
                 Text("Master")
-                    .font(.system(size: 10.5, weight: .bold))
+                    .font(.system(size: layout.scaledFont(10.5), weight: .bold))
                     .foregroundColor(Color(white: 0.85))
-                    .frame(width: 76, height: 20)
+                    .frame(width: layout.stripLabelWidth, height: layout.scaled(20))
             }
-            .frame(width: 84)
+            .frame(width: layout.stripWidth)
             .frame(maxHeight: .infinity)
             .padding(.top, 8)
             .padding(.bottom, 14)

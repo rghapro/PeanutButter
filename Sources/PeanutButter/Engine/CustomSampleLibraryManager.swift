@@ -97,7 +97,7 @@ public struct CustomClickPack: Identifiable, Codable, Hashable, Sendable {
               let url = PlaybackFileManager.containedFileURL(baseDirectory: folderURL, relativePath: filename) else {
             return nil
         }
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+        return PlaybackFileManager.cloudItemOrPlaceholderExists(at: url) ? url : nil
     }
 }
 
@@ -179,7 +179,7 @@ public struct CustomGuidePack: Identifiable, Codable, Hashable, Sendable {
         } else {
             return nil
         }
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+        return PlaybackFileManager.cloudItemOrPlaceholderExists(at: url) ? url : nil
     }
 
     public func displayLabel(forNormalizedPhrase key: String) -> String {
@@ -848,15 +848,79 @@ public final class CustomSampleLibraryManager: ObservableObject, @unchecked Send
     }
     #endif
 
-    private func scanClickDirectory(_ root: URL, isCloud: Bool) -> [CustomClickPack] {
+    private static func listDirectoryUnwrappingICloud(at directory: URL, recursive: Bool = false) -> [URL] {
         let fm = FileManager.default
-        guard let subdirs = try? fm.contentsOfDirectory(
-            at: root,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return []
+        var rawItems: [URL] = []
+        if recursive, let enumerator = fm.enumerator(
+            at: directory,
+            includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey],
+            options: []
+        ) {
+            for case let url as URL in enumerator {
+                rawItems.append(url)
+            }
+        } else {
+            rawItems = (try? fm.contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey],
+                options: []
+            )) ?? []
         }
+
+        var seen = Set<String>()
+        var result: [URL] = []
+        for url in rawItems {
+            let name = url.lastPathComponent
+            if name == ".DS_Store" { continue }
+            if name.hasPrefix(".") && !name.hasSuffix(".icloud") { continue }
+            let unwrapped = PlaybackFileManager.unwrappedCloudTargetURL(for: url)
+            let key = unwrapped.standardizedFileURL.path
+            if seen.insert(key).inserted {
+                result.append(unwrapped)
+            }
+        }
+        return result
+    }
+
+    /// Materializes evicted cloud custom Click and Guide audio files off-main on a utility task.
+    public func warmCloudPacksAsync() {
+        let clicks = lock.withLock { Array(clickPackIndex.values).filter { $0.isCloud } }
+        let guides = lock.withLock { Array(guidePackIndex.values).filter { $0.isCloud } }
+        guard !clicks.isEmpty || !guides.isEmpty else { return }
+        Task.detached(priority: .utility) {
+            var urls: [URL] = []
+            for pack in clicks {
+                for sub in [ClickSubdivision.accent, .quarter, .eighth, .sixteenth] {
+                    if let u = pack.resolvedURL(for: sub) {
+                        urls.append(u)
+                    }
+                }
+            }
+            for pack in guides {
+                for key in pack.phraseFiles.keys {
+                    if let u = pack.fileURL(forNormalizedPhrase: key) {
+                        urls.append(u)
+                    }
+                }
+            }
+            var seen = Set<String>()
+            for u in urls {
+                let target = PlaybackFileManager.unwrappedCloudTargetURL(for: u)
+                if seen.insert(target.standardizedFileURL.path).inserted,
+                   !LibraryBrowserManager.checkIsDownloaded(at: target) {
+                    _ = LibraryBrowserManager.materializeCloudFilePinned(
+                        at: target,
+                        stallTimeout: 30.0,
+                        maxTotalTimeout: 120.0,
+                        openPinnedFD: false
+                    )
+                }
+            }
+        }
+    }
+
+    private func scanClickDirectory(_ root: URL, isCloud: Bool) -> [CustomClickPack] {
+        let subdirs = Self.listDirectoryUnwrappingICloud(at: root, recursive: false)
 
         let sortedDirs = subdirs.sorted {
             $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
@@ -868,7 +932,13 @@ public final class CustomSampleLibraryManager: ObservableObject, @unchecked Send
             guard isDir else { continue }
             
             let manifestURL = dir.appendingPathComponent("pack.json")
-            if let data = try? Data(contentsOf: manifestURL),
+            let manifestData: Data?
+            if isCloud && PlaybackFileManager.cloudItemOrPlaceholderExists(at: manifestURL) && !LibraryBrowserManager.checkIsDownloaded(at: manifestURL) {
+                manifestData = LibraryBrowserManager.coordinateReadSmallCloudFile(at: manifestURL, timeout: 6.0)
+            } else {
+                manifestData = try? Data(contentsOf: manifestURL)
+            }
+            if let data = manifestData,
                let manifest = try? JSONDecoder().decode(CustomClickPackManifest.self, from: data) {
                 let pack = CustomClickPack(
                     id: manifest.id,
@@ -933,14 +1003,7 @@ public final class CustomSampleLibraryManager: ObservableObject, @unchecked Send
     }
     
     private func scanGuideDirectory(_ root: URL, isCloud: Bool, isBundled: Bool = false) -> [CustomGuidePack] {
-        let fm = FileManager.default
-        guard let subdirs = try? fm.contentsOfDirectory(
-            at: root,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return []
-        }
+        let subdirs = Self.listDirectoryUnwrappingICloud(at: root, recursive: false)
 
         let sortedDirs = subdirs.sorted {
             $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
@@ -952,7 +1015,13 @@ public final class CustomSampleLibraryManager: ObservableObject, @unchecked Send
             guard isDir else { continue }
             
             let manifestURL = dir.appendingPathComponent("pack.json")
-            if let data = try? Data(contentsOf: manifestURL),
+            let manifestData: Data?
+            if isCloud && PlaybackFileManager.cloudItemOrPlaceholderExists(at: manifestURL) && !LibraryBrowserManager.checkIsDownloaded(at: manifestURL) {
+                manifestData = LibraryBrowserManager.coordinateReadSmallCloudFile(at: manifestURL, timeout: 6.0)
+            } else {
+                manifestData = try? Data(contentsOf: manifestURL)
+            }
+            if let data = manifestData,
                let manifest = try? JSONDecoder().decode(CustomGuidePackManifest.self, from: data) {
                 let pack = CustomGuidePack(
                     id: manifest.id,
@@ -1764,22 +1833,8 @@ public final class CustomSampleLibraryManager: ObservableObject, @unchecked Send
     }
     
     private func audioFiles(in directory: URL, recursive: Bool = false) -> [URL] {
-        let fm = FileManager.default
-        if recursive, let enumerator = fm.enumerator(
-            at: directory,
-            includingPropertiesForKeys: [.isRegularFileKey],
-            options: [.skipsHiddenFiles]
-        ) {
-            var found: [URL] = []
-            for case let url as URL in enumerator {
-                if Self.supportedAudioExtensions.contains(url.pathExtension.lowercased()) {
-                    found.append(url)
-                }
-            }
-            return found
-        }
-        let items = (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
-        return items.filter { Self.supportedAudioExtensions.contains($0.pathExtension.lowercased()) }
+        return Self.listDirectoryUnwrappingICloud(at: directory, recursive: recursive)
+            .filter { Self.supportedAudioExtensions.contains($0.pathExtension.lowercased()) }
     }
     
     private func writeClickManifest(_ pack: CustomClickPack) {

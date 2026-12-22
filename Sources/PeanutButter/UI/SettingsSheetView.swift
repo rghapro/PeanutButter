@@ -9,6 +9,7 @@ public struct SettingsSheetView: View {
         case busesRoutingAndMIDI = "Buses, Routing & MIDI"
         case redundancyAndSMPTE = "Redundancy & SMPTE"
         case remoteAndJelly = "Remote & Sync"
+        case proPresenter = "ProPresenter"
         case cloudAndUpdates = "Cloud & Updates"
 
         public var id: String { rawValue }
@@ -20,6 +21,7 @@ public struct SettingsSheetView: View {
             case .busesRoutingAndMIDI: return "slider.vertical.3"
             case .redundancyAndSMPTE: return "waveform.path.ecg"
             case .remoteAndJelly: return "antenna.radiowaves.left.and.right"
+            case .proPresenter: return "tv"
             case .cloudAndUpdates: return "icloud"
             }
         }
@@ -31,10 +33,16 @@ public struct SettingsSheetView: View {
     @ObservedObject private var customSamples = CustomSampleLibraryManager.shared
     @ObservedObject private var padLibrary = PadLibraryManager.shared
     @ObservedObject private var updateManager = AppUpdateManager.shared
+    @ObservedObject private var proPresenter = ProPresenterAPIClient.shared
 
     @Binding var isPresented: Bool
     @Binding var selectedTab: SettingsTab
     let onStatus: (String) -> Void
+
+    @State private var proPPortText: String = "\(ProPresenterAPIClient.shared.port)"
+    @State private var proPAutoMatchSource: Int = 0
+    @State private var proPAutoMatchStatus: String? = nil
+    @State private var isProPAutoMatching: Bool = false
 
     @State private var isCustomPreRoll: Bool = false
     @State private var customPreRollText: String = ""
@@ -48,6 +56,7 @@ public struct SettingsSheetView: View {
 
     // Jelly Cloud Share (Google Drive Join Link & QR)
     @AppStorage("PB_JellyGDriveShareLink") private var jellyGDriveShareLink: String = ""
+    @AppStorage(ConsoleUIScaleMode.defaultsKey) private var consoleUIScaleModeRaw: String = ConsoleUIScaleMode.auto.rawValue
     @AppStorage("PB_JellyGDriveFolderName") private var jellyGDriveCachedFolderName: String = ""
     @AppStorage("PB_JellyGDriveSetlistCount") private var jellyGDriveCachedSetlistCount: Int = -1
     @State private var isVerifyingJellyGDrive: Bool = false
@@ -146,6 +155,8 @@ public struct SettingsSheetView: View {
                                 redundancyAndSMPTETab
                             case .remoteAndJelly:
                                 remoteAndJellyTab
+                            case .proPresenter:
+                                proPresenterTab
                             case .cloudAndUpdates:
                                 cloudAndUpdatesTab
                             }
@@ -164,6 +175,7 @@ public struct SettingsSheetView: View {
         .onAppear {
             isCustomPreRoll = ![1, 2, 4, 8].contains(engine.sectionPreRollLengthBars)
             customPreRollText = "\(engine.sectionPreRollLengthBars)"
+            proPPortText = "\(proPresenter.port)"
             GuideAudioGenerator.shared.refreshInstalledVoiceListAsync { voices in
                 let filtered = voices.filter { !$0.isNovelty }
                 if filtered != installedVoices {
@@ -174,6 +186,7 @@ public struct SettingsSheetView: View {
         .onDisappear {
             remoteServer.commitPendingPassword()
             remoteServer.commitPendingChartsPasscode()
+            proPresenter.stopBonjourDiscovery()
         }
     }
 
@@ -273,6 +286,32 @@ public struct SettingsSheetView: View {
                             .foregroundColor(Color(white: 0.55))
                     }
                 }
+            }
+
+            settingsCard {
+                HStack {
+                    Image(systemName: "display")
+                        .font(.system(size: 12))
+                        .foregroundColor(Color(red: 0.35, green: 0.72, blue: 1.0))
+                        .frame(width: 20)
+                    Text("Interface Size")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(.white)
+                    Spacer()
+                    Picker("", selection: $consoleUIScaleModeRaw) {
+                        ForEach(ConsoleUIScaleMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode.rawValue)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 270)
+                }
+
+                Text("Auto scales the console proportionally for larger displays (such as 16-inch MacBooks and external monitors) while keeping the 14-inch layout at 100%.")
+                    .font(.system(size: 11))
+                    .foregroundColor(Color(white: 0.56))
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             settingsCard {
@@ -1174,6 +1213,7 @@ public struct SettingsSheetView: View {
 
             if library.isCloudConnected, let cloudURL = library.cloudRootURL {
                 jellyCloudShareCard(cloudRootURL: cloudURL)
+                deviceStorageCard
             }
 
             settingsCard {
@@ -1213,6 +1253,424 @@ public struct SettingsSheetView: View {
                     }
                     .controlSize(.small)
                 }
+            }
+        }
+    }
+
+    // MARK: - ProPresenter 7+ Network API
+
+    private var proPresenterStatusText: String {
+        if !proPresenter.isEnabled { return "Disabled" }
+        if proPresenter.suppressOutputForBackupRig { return "Backup Rig (Suppressed)" }
+        switch proPresenter.connectionState {
+        case .disconnected: return "Not Connected"
+        case .checking: return "Checking..."
+        case .connected(let desc): return "Connected: \(desc)"
+        case .error: return "Unreachable"
+        }
+    }
+
+    private var proPresenterStatusColor: Color {
+        if !proPresenter.isEnabled { return Color(white: 0.55) }
+        if proPresenter.suppressOutputForBackupRig { return Color(red: 0.98, green: 0.72, blue: 0.25) }
+        switch proPresenter.connectionState {
+        case .disconnected: return Color(white: 0.65)
+        case .checking: return .cyan
+        case .connected: return Color(red: 0.25, green: 0.90, blue: 0.45)
+        case .error: return Color(red: 0.98, green: 0.35, blue: 0.38)
+        }
+    }
+
+    private var proPresenterTab: some View {
+        let greenTint = Color(red: 0.20, green: 0.85, blue: 0.40)
+
+        return VStack(alignment: .leading, spacing: 12) {
+            sectionTitle("ProPresenter 7+ Network API")
+
+            // 1. Connection Card
+            settingsCard {
+                HStack {
+                    Image(systemName: "tv")
+                        .font(.system(size: 12))
+                        .foregroundColor(proPresenter.isEnabled ? greenTint : Color(white: 0.65))
+                        .frame(width: 20)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Enable ProPresenter API")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(.white)
+                        Text("Native HTTP LAN integration for ProPresenter 7.9 through v21+")
+                            .font(.system(size: 11))
+                            .foregroundColor(Color(white: 0.58))
+                    }
+                    Spacer()
+                    Text(proPresenterStatusText)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(proPresenterStatusColor)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(proPresenterStatusColor.opacity(0.14))
+                        .cornerRadius(999)
+                    Toggle("", isOn: $proPresenter.isEnabled)
+                        .labelsHidden()
+                        .toggleStyle(SwitchToggleStyle(tint: greenTint))
+                }
+
+                Divider().background(Color(white: 0.20))
+
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Host / IP")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(Color(white: 0.65))
+                        TextField("127.0.0.1", text: $proPresenter.host)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12, design: .monospaced))
+                            .frame(maxWidth: .infinity)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Port")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(Color(white: 0.65))
+                        TextField("50001", text: $proPPortText)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12, design: .monospaced))
+                            .frame(width: 88)
+                            .onChange(of: proPPortText) { _, newValue in
+                                let digits = newValue.filter { $0.isNumber }
+                                if digits != newValue {
+                                    proPPortText = digits
+                                }
+                                if let val = Int(digits), val >= 1 && val <= 65535 {
+                                    proPresenter.port = val
+                                }
+                            }
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(" ")
+                            .font(.system(size: 11))
+                        Button("Test & Refresh") {
+                            Task {
+                                _ = await proPresenter.testConnection()
+                            }
+                        }
+                        .controlSize(.small)
+                    }
+                }
+                .disabled(!proPresenter.isEnabled)
+                .opacity(proPresenter.isEnabled ? 1.0 : 0.45)
+
+                Text("Find your port in ProPresenter → Settings → Network → Port")
+                    .font(.system(size: 11))
+                    .foregroundColor(Color(white: 0.52))
+
+                if case .error(let errMsg) = proPresenter.connectionState, proPresenter.isEnabled {
+                    Text("Connection error: \(errMsg)")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(Color(red: 0.98, green: 0.35, blue: 0.38))
+                }
+
+                if let lastStatus = proPresenter.lastTriggerDebugStatus, !lastStatus.isEmpty {
+                    Text("Last trigger: \(lastStatus)")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundColor(lastStatus.hasPrefix("ERR") || lastStatus.hasPrefix("4") || lastStatus.hasPrefix("5")
+                            ? Color(red: 0.98, green: 0.45, blue: 0.45)
+                            : Color(white: 0.56))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                Divider().background(Color(white: 0.20))
+
+                HStack(spacing: 10) {
+                    Text("LAN Discovery")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(proPresenter.isEnabled ? Color(white: 0.85) : Color(white: 0.45))
+                    Spacer()
+                    if proPresenter.isScanningNetwork {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                    if !proPresenter.discoveredInstances.isEmpty {
+                        Menu("Found (\(proPresenter.discoveredInstances.count))") {
+                            ForEach(proPresenter.discoveredInstances) { instance in
+                                Button("\(instance.name) (\(instance.host):\(instance.port))") {
+                                    proPresenter.host = instance.host
+                                    proPresenter.port = instance.port
+                                    proPPortText = "\(instance.port)"
+                                    Task {
+                                        _ = await proPresenter.testConnection()
+                                    }
+                                }
+                            }
+                        }
+                        .controlSize(.small)
+                    }
+                    Button(proPresenter.isScanningNetwork ? "Stop Scan" : "Scan LAN") {
+                        if proPresenter.isScanningNetwork {
+                            proPresenter.stopBonjourDiscovery()
+                        } else {
+                            proPresenter.startBonjourDiscovery()
+                        }
+                    }
+                    .controlSize(.small)
+                    .disabled(!proPresenter.isEnabled)
+                }
+                .opacity(proPresenter.isEnabled ? 1.0 : 0.45)
+            }
+
+            // 2. Setlist Auto-Match Card
+            if proPresenter.isEnabled {
+                settingsCard {
+                    HStack {
+                        Image(systemName: "wand.and.stars")
+                            .font(.system(size: 12))
+                            .foregroundColor(.cyan)
+                            .frame(width: 20)
+                        Text("Setlist Auto-Match")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(.white)
+                        Spacer()
+                        Picker("", selection: $proPAutoMatchSource) {
+                            Text("Playlist").tag(0)
+                            Text("Library").tag(1)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(width: 160)
+                    }
+
+                    Divider().background(Color(white: 0.20))
+
+                    HStack(spacing: 10) {
+                        if proPAutoMatchSource == 0 {
+                            Text("Playlist")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundColor(Color(white: 0.85))
+                            Spacer()
+                            Picker("", selection: Binding(
+                                get: { proPresenter.selectedPlaylistUUID ?? "" },
+                                set: { proPresenter.selectedPlaylistUUID = $0.isEmpty ? nil : $0 }
+                            )) {
+                                Text("Select Playlist...").tag("")
+                                ForEach(proPresenter.availablePlaylists) { pl in
+                                    Text(pl.name).tag(pl.uuid)
+                                }
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.menu)
+                            .frame(width: 260)
+                        } else {
+                            Text("Library")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundColor(Color(white: 0.85))
+                            Spacer()
+                            Picker("", selection: Binding(
+                                get: { proPresenter.selectedLibraryName ?? "" },
+                                set: { proPresenter.selectedLibraryName = $0.isEmpty ? nil : $0 }
+                            )) {
+                                Text("Select Library...").tag("")
+                                ForEach(proPresenter.cachedLibraries) { lib in
+                                    Text(lib.name).tag(lib.name)
+                                }
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.menu)
+                            .frame(width: 260)
+                        }
+                    }
+
+                    Divider().background(Color(white: 0.20))
+
+                    HStack(spacing: 10) {
+                        if let status = proPAutoMatchStatus {
+                            Text(status)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(Color(white: 0.72))
+                        } else {
+                            Text("Matches setlist song titles against the selected ProPresenter source")
+                                .font(.system(size: 11))
+                                .foregroundColor(Color(white: 0.52))
+                        }
+                        Spacer()
+                        if isProPAutoMatching {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+                        Button("Auto-Match Current Setlist") {
+                            runSetlistProPresenterAutoMatch()
+                        }
+                        .controlSize(.small)
+                        .disabled(isProPAutoMatching || engine.currentSetlist.songs.isEmpty)
+                    }
+                }
+            }
+
+            // 3. Stage Safety & Redundancy Card (right-aligned green switches, no checkboxes)
+            settingsCard {
+                HStack {
+                    Image(systemName: "shield.lefthalf.filled")
+                        .font(.system(size: 12))
+                        .foregroundColor(.cyan)
+                        .frame(width: 20)
+                    Text("Stage Safety & Redundancy")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(.white)
+                    Spacer()
+                }
+
+                Divider().background(Color(white: 0.20))
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Chase Last Slide / Look on Section Jump & Mid-Song Start")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(Color(white: 0.88))
+                        Text("Focuses the presentation and re-syncs the latest Look and Slide/Group cue without flashing Slide 1")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(Color(white: 0.52))
+                    }
+                    Spacer()
+                    Toggle("", isOn: $proPresenter.chaseOnSectionJump)
+                        .labelsHidden()
+                        .toggleStyle(SwitchToggleStyle(tint: greenTint))
+                }
+
+                Divider().background(Color(white: 0.20))
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("MUTE MIDI Button Also Mutes ProPresenter API")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(Color(white: 0.88))
+                        Text("Uses the console MUTE MIDI button as a unified stage kill-switch")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(Color(white: 0.52))
+                    }
+                    Spacer()
+                    Toggle("", isOn: $proPresenter.muteFollowsMIDIMute)
+                        .labelsHidden()
+                        .toggleStyle(SwitchToggleStyle(tint: greenTint))
+                }
+
+                Divider().background(Color(white: 0.20))
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Suppress ProPresenter Network Output (Backup Rig Mode)")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(Color(white: 0.88))
+                        Text("Stored locally on this Mac only so redundant rigs do not double-fire ProPresenter")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(Color(white: 0.52))
+                    }
+                    Spacer()
+                    Toggle("", isOn: $proPresenter.suppressOutputForBackupRig)
+                        .labelsHidden()
+                        .toggleStyle(SwitchToggleStyle(tint: greenTint))
+                }
+            }
+        }
+    }
+
+    private func runSetlistProPresenterAutoMatch() {
+        guard !isProPAutoMatching else { return }
+        let usePlaylist = (proPAutoMatchSource == 0)
+        let plUUID = usePlaylist ? proPresenter.selectedPlaylistUUID : nil
+        let libName = !usePlaylist ? proPresenter.selectedLibraryName : nil
+        guard (plUUID != nil && !plUUID!.isEmpty) || (libName != nil && !libName!.isEmpty) else {
+            proPAutoMatchStatus = usePlaylist ? "Select a playlist first" : "Select a library first"
+            return
+        }
+        isProPAutoMatching = true
+        proPAutoMatchStatus = "Matching..."
+        let songs = engine.currentSetlist.songs
+        Task { @MainActor in
+            var matched = 0
+            for (idx, song) in songs.enumerated() {
+                if let target = await proPresenter.autoMatchTarget(
+                    forSongTitle: song.title,
+                    inPlaylistUUID: plUUID,
+                    orLibraryName: libName
+                ) {
+                    engine.setProPresenterTarget(target, forSongIndex: idx)
+                    matched += 1
+                }
+            }
+            proPAutoMatchStatus = "Matched \(matched) of \(songs.count) songs"
+            isProPAutoMatching = false
+        }
+    }
+
+    // MARK: - Device Storage Card
+
+    private var deviceStorageCard: some View {
+        let downloadedCloudCount = library.setlists.filter { $0.source == .cloud && $0.isDownloaded }.count
+        let eligibleCount = library.eligiblePastCloudSetlists.count
+
+        return settingsCard {
+            HStack {
+                Image(systemName: "internaldrive")
+                    .font(.system(size: 12))
+                    .foregroundColor(library.autoEvictPastCloudSetlistsEnabled ? Color(red: 0.20, green: 0.85, blue: 0.40) : Color(white: 0.65))
+                    .frame(width: 20)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Auto-Remove Past Cloud Setlists")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(.white)
+                    Text("Free disk space on this Mac without deleting from Cloud")
+                        .font(.system(size: 11))
+                        .foregroundColor(Color(white: 0.58))
+                }
+                Spacer()
+                Toggle("", isOn: $library.autoEvictPastCloudSetlistsEnabled)
+                    .labelsHidden()
+                    .toggleStyle(SwitchToggleStyle(tint: Color(red: 0.20, green: 0.85, blue: 0.40)))
+            }
+
+            Divider().background(Color(white: 0.20))
+
+            HStack {
+                Text("Remove After Date Passes")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(library.autoEvictPastCloudSetlistsEnabled ? Color(white: 0.85) : Color(white: 0.45))
+                Spacer()
+                Picker("", selection: $library.autoEvictPastCloudSetlistsDays) {
+                    ForEach(LibraryBrowserManager.autoEvictRetentionDayOptions, id: \.self) { days in
+                        Text("\(days) Days").tag(days)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(width: 140)
+                .disabled(!library.autoEvictPastCloudSetlistsEnabled)
+            }
+            .opacity(library.autoEvictPastCloudSetlistsEnabled ? 1.0 : 0.4)
+
+            Divider().background(Color(white: 0.20))
+
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(downloadedCloudCount) on this Mac • \(eligibleCount) eligible")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(library.autoEvictPastCloudSetlistsEnabled && eligibleCount > 0 ? Color(white: 0.78) : Color(white: 0.55))
+                    if let summary = library.lastAutoEvictSummary, !summary.isEmpty {
+                        Text(summary)
+                            .font(.system(size: 10.5))
+                            .foregroundColor(Color(white: 0.50))
+                    }
+                }
+                Spacer()
+                if library.isAutoEvictingPastSetlists {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+                Button("Clean Up Now") {
+                    library.runAutoEvictPastCloudSetlistsIfNeeded(force: true)
+                }
+                .controlSize(.small)
+                .disabled(!library.autoEvictPastCloudSetlistsEnabled || library.isAutoEvictingPastSetlists || engine.playbackState == .playing || eligibleCount == 0)
             }
         }
     }

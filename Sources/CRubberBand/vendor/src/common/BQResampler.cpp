@@ -24,9 +24,18 @@
 #include "BQResampler.h"
 
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 
 #include <iostream>
 #include <algorithm>
+#include <list>
+#include <mutex>
+#include <condition_variable>
+
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 
 #include "Allocators.h"
 #include "VectorOps.h"
@@ -44,6 +53,7 @@ using std::max;
 namespace RubberBand {
 
 BQResampler::BQResampler(Parameters parameters, int channels) :
+    m_quality(parameters.quality),
     m_qparams(parameters.quality),
     m_dynamism(parameters.dynamism),
     m_ratio_change(parameters.ratioChange),
@@ -69,14 +79,11 @@ BQResampler::BQResampler(Parameters parameters, int channels) :
         }
         m_prototype = make_filter(m_proto_length, m_qparams.proto_p);
         m_prototype.push_back(0.0); // interpolate without fear
-    }
 
-    int phase_reserve = 2 * int(round(m_initial_rate));
-    int buffer_reserve = 1000 * m_channels;
-    m_state_a.phase_info.reserve(phase_reserve);
-    m_state_a.buffer.reserve(buffer_reserve);
-
-    if (m_dynamism == RatioOftenChanging) {
+        int phase_reserve = 2 * int(round(m_initial_rate));
+        int buffer_reserve = 1000 * m_channels;
+        m_state_a.phase_info.reserve(phase_reserve);
+        m_state_a.buffer.reserve(buffer_reserve);
         m_state_b.phase_info.reserve(phase_reserve);
         m_state_b.buffer.reserve(buffer_reserve);
     }
@@ -86,6 +93,7 @@ BQResampler::BQResampler(Parameters parameters, int channels) :
 }
 
 BQResampler::BQResampler(const BQResampler &other) :
+    m_quality(other.m_quality),
     m_qparams(other.m_qparams),
     m_dynamism(other.m_dynamism),
     m_ratio_change(other.m_ratio_change),
@@ -113,6 +121,10 @@ BQResampler::reset()
 {
     m_initialised = false;
     m_fade_count = 0;
+    m_state_a.window_size = 0;
+    m_state_a.read_offset = 0;
+    m_state_b.window_size = 0;
+    m_state_b.read_offset = 0;
 }
 
 BQResampler::QualityParams::QualityParams(Quality q)
@@ -180,14 +192,19 @@ BQResampler::resampleInterleaved(float *const out,
     }
 
     int i = 0, o = 0;
-    int bufsize = m_s->buffer.size();
+    int bufsize = m_s->window_size;
 
     int incount_samples = incount * m_channels;
     int outspace_samples = outspace * m_channels;
     
     while (o < outspace_samples) {
-        while (i < incount_samples && m_s->fill < bufsize) {
-            m_s->buffer[m_s->fill++] = in[i++];
+        if (i < incount_samples && m_s->fill < bufsize) {
+            int toCopy = min(incount_samples - i, bufsize - m_s->fill);
+            std::memcpy(m_s->buffer.data() + m_s->read_offset + m_s->fill,
+                        in + i,
+                        static_cast<size_t>(toCopy) * sizeof(float));
+            m_s->fill += toCopy;
+            i += toCopy;
         }
         if (m_s->fill == bufsize) {
             out[o++] = reconstruct_one(m_s);
@@ -201,11 +218,16 @@ BQResampler::resampleInterleaved(float *const out,
         }
     }
 
-    int fbufsize = m_fade->buffer.size();
+    int fbufsize = m_fade->window_size;
     int fi = 0, fo = 0;
     while (fo < o && m_fade_count > 0) {
-        while (fi < incount_samples && m_fade->fill < fbufsize) {
-            m_fade->buffer[m_fade->fill++] = in[fi++];
+        if (fi < incount_samples && m_fade->fill < fbufsize) {
+            int toCopy = min(incount_samples - fi, fbufsize - m_fade->fill);
+            std::memcpy(m_fade->buffer.data() + m_fade->read_offset + m_fade->fill,
+                        in + fi,
+                        static_cast<size_t>(toCopy) * sizeof(float));
+            m_fade->fill += toCopy;
+            fi += toCopy;
         }
         if (m_fade->fill == fbufsize) {
             double r = reconstruct_one(m_fade);
@@ -474,6 +496,177 @@ BQResampler::make_filter(int filter_length, double peak_to_zero) const
     }
 }
 
+namespace {
+
+struct BQFilterCacheKey {
+    int quality;
+    int numerator;
+    int denominator;
+    uint64_t peakToZeroBits;
+
+    bool operator==(const BQFilterCacheKey &o) const {
+        return quality == o.quality &&
+               numerator == o.numerator &&
+               denominator == o.denominator &&
+               peakToZeroBits == o.peakToZeroBits;
+    }
+};
+
+struct BQFilterCacheLimits {
+    size_t maxEntries;
+    size_t maxBytes;
+};
+
+BQFilterCacheLimits getBQFilterCacheLimits() {
+    uint64_t memBytes = 0;
+#ifdef __APPLE__
+    size_t len = sizeof(memBytes);
+    if (sysctlbyname("hw.memsize", &memBytes, &len, nullptr, 0) != 0) {
+        memBytes = 0;
+    }
+#endif
+    const uint64_t sixteenGiB = 16ULL * 1024ULL * 1024ULL * 1024ULL;
+    if (memBytes > 0 && memBytes <= sixteenGiB) {
+        return { 3, 48ULL * 1024ULL * 1024ULL };
+    }
+    return { 6, 96ULL * 1024ULL * 1024ULL };
+}
+
+} // anonymous namespace
+
+std::shared_ptr<const BQResampler::PrecomputedPolyphaseFilter>
+BQResampler::get_or_build_cached_filter(const params &parameters,
+                                        int filter_length,
+                                        int initial_phase) const
+{
+    struct Entry {
+        BQFilterCacheKey key;
+        std::shared_ptr<const PrecomputedPolyphaseFilter> filter;
+        size_t bytes;
+    };
+
+    struct InFlightBuild {
+        BQFilterCacheKey key;
+        std::condition_variable cv;
+        bool done = false;
+        std::shared_ptr<const PrecomputedPolyphaseFilter> result;
+    };
+
+    static std::mutex cacheMutex;
+    static std::list<Entry> cacheLRU;
+    static std::list<std::shared_ptr<InFlightBuild>> inFlightBuilds;
+    static size_t cacheTotalBytes = 0;
+    static const BQFilterCacheLimits limits = getBQFilterCacheLimits();
+
+    uint64_t p2zBits = 0;
+    static_assert(sizeof(p2zBits) == sizeof(double), "double must be 64-bit");
+    std::memcpy(&p2zBits, &parameters.peak_to_zero, sizeof(double));
+    const BQFilterCacheKey key {
+        static_cast<int>(m_quality),
+        parameters.numerator,
+        parameters.denominator,
+        p2zBits
+    };
+
+    std::shared_ptr<InFlightBuild> myBuild;
+    {
+        std::unique_lock<std::mutex> lock(cacheMutex);
+        while (true) {
+            for (auto it = cacheLRU.begin(); it != cacheLRU.end(); ++it) {
+                if (it->key == key) {
+                    if (it != cacheLRU.begin()) {
+                        cacheLRU.splice(cacheLRU.begin(), cacheLRU, it);
+                    }
+                    return it->filter;
+                }
+            }
+            bool waited = false;
+            for (auto it = inFlightBuilds.begin(); it != inFlightBuilds.end(); ++it) {
+                if ((*it)->key == key) {
+                    auto pending = *it;
+                    pending->cv.wait(lock, [&] { return pending->done; });
+                    if (pending->result) {
+                        return pending->result;
+                    }
+                    waited = true;
+                    break;
+                }
+            }
+            if (waited) {
+                continue;
+            }
+            myBuild = std::make_shared<InFlightBuild>();
+            myBuild->key = key;
+            inFlightBuilds.push_back(myBuild);
+            break;
+        }
+    }
+
+    // RAII guard ensures waiting threads are always unblocked even if make_filter throws.
+    struct InFlightGuard {
+        std::mutex &mutex;
+        std::list<std::shared_ptr<InFlightBuild>> &inFlight;
+        std::shared_ptr<InFlightBuild> build;
+        bool armed = true;
+        ~InFlightGuard() {
+            if (!armed) return;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                inFlight.remove(build);
+                build->done = true;
+            }
+            build->cv.notify_all();
+        }
+    } guard { cacheMutex, inFlightBuilds, myBuild, true };
+
+    // Build immutable filter outside the lock so concurrent different ratios run in parallel
+    auto built = std::make_shared<PrecomputedPolyphaseFilter>();
+    built->filter_length = filter_length;
+    built->initial_phase = initial_phase;
+
+    vector<double> filter = make_filter(filter_length, parameters.peak_to_zero);
+    phase_data_for(built->phase_info,
+                   built->phase_sorted_filter,
+                   filter_length, &filter,
+                   initial_phase,
+                   parameters.numerator,
+                   parameters.denominator);
+
+    const size_t entryBytes = built->approxBytes();
+    std::shared_ptr<const PrecomputedPolyphaseFilter> constFilter = built;
+
+    std::shared_ptr<const PrecomputedPolyphaseFilter> returnFilter = constFilter;
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        bool alreadyCached = false;
+        for (auto it = cacheLRU.begin(); it != cacheLRU.end(); ++it) {
+            if (it->key == key) {
+                if (it != cacheLRU.begin()) {
+                    cacheLRU.splice(cacheLRU.begin(), cacheLRU, it);
+                }
+                returnFilter = it->filter;
+                alreadyCached = true;
+                break;
+            }
+        }
+        if (!alreadyCached) {
+            cacheLRU.push_front(Entry { key, constFilter, entryBytes });
+            cacheTotalBytes += entryBytes;
+            while (cacheLRU.size() > 1 &&
+                   (cacheLRU.size() > limits.maxEntries || cacheTotalBytes > limits.maxBytes)) {
+                cacheTotalBytes -= cacheLRU.back().bytes;
+                cacheLRU.pop_back();
+            }
+        }
+        myBuild->result = returnFilter;
+        myBuild->done = true;
+        inFlightBuilds.remove(myBuild);
+        guard.armed = false;
+    }
+    myBuild->cv.notify_all();
+    return returnFilter;
+}
+
 void
 BQResampler::state_for_ratio(BQResampler::state &target_state,
                              double ratio,
@@ -497,22 +690,14 @@ BQResampler::state_for_ratio(BQResampler::state &target_state,
     target_state.current_phase = initial_phase;
 
     if (m_dynamism == RatioMostlyFixed) {
-        
         if (m_debug_level > 0) {
-            cerr << "BQResampler: creating filter of length "
+            cerr << "BQResampler: using cached/creating filter of length "
                  << target_state.filter_length << endl;
         }
-
-        vector<double> filter =
-            make_filter(target_state.filter_length, parameters.peak_to_zero);
-
-        phase_data_for(target_state.phase_info,
-                       target_state.phase_sorted_filter,
-                       target_state.filter_length, &filter,
-                       target_state.initial_phase,
-                       input_spacing,
-                       parameters.denominator);
+        target_state.shared_filter =
+            get_or_build_cached_filter(parameters, target_state.filter_length, initial_phase);
     } else {
+        target_state.shared_filter.reset();
         phase_data_for(target_state.phase_info,
                        target_state.phase_sorted_filter,
                        target_state.filter_length, 0,
@@ -526,18 +711,20 @@ BQResampler::state_for_ratio(BQResampler::state &target_state,
 
     int buffer_length = buffer_left + buffer_right;
     buffer_length = max(buffer_length,
-                        int(prev_state.buffer.size() / m_channels));
+                        int(prev_state.window_size / m_channels));
 
     target_state.centre = buffer_length / 2;
     target_state.left = target_state.centre - buffer_left;
     target_state.fill = target_state.centre;
 
     buffer_length *= m_channels;
+    target_state.window_size = buffer_length;
+    target_state.read_offset = 0;
     target_state.centre *= m_channels;
     target_state.left *= m_channels;
     target_state.fill *= m_channels;
     
-    int n_phases = int(target_state.phase_info.size());
+    int n_phases = int(target_state.phaseInfo().size());
 
     if (m_debug_level > 0) {
         cerr << "BQResampler: " << m_channels << " channel(s) interleaved"
@@ -551,64 +738,71 @@ BQResampler::state_for_ratio(BQResampler::state &target_state,
              << " of " << n_phases << endl;
     }
 
-    if (prev_state.buffer.size() > 0) {
-        if (int(prev_state.buffer.size()) == buffer_length) {
-            target_state.buffer = prev_state.buffer;
+    // Amortized sliding backing buffer (>= 8x window or 4096 frames) to avoid per-sample memmove
+    const int backing_size = max(4096 * m_channels, buffer_length * 8);
+    target_state.buffer.assign(static_cast<size_t>(backing_size), 0.0f);
+
+    if (prev_state.window_size > 0) {
+        if (prev_state.window_size == buffer_length) {
+            std::memcpy(target_state.buffer.data(),
+                        prev_state.buffer.data() + prev_state.read_offset,
+                        static_cast<size_t>(buffer_length) * sizeof(float));
             target_state.fill = prev_state.fill;
         } else {
-            target_state.buffer = floatbuf(buffer_length, 0.0);
             for (int i = 0; i < prev_state.fill; ++i) {
                 int offset = i - prev_state.centre;
                 int new_ix = offset + target_state.centre;
                 if (new_ix >= 0 && new_ix < buffer_length) {
-                    target_state.buffer[new_ix] = prev_state.buffer[i];
+                    target_state.buffer[new_ix] = prev_state.buffer[prev_state.read_offset + i];
                     target_state.fill = new_ix + 1;
                 }
             }
         }
 
-        int phases_then = int(prev_state.phase_info.size());
+        int phases_then = int(prev_state.phaseInfo().size());
         double distance_through =
             double(prev_state.current_phase) / double(phases_then);
         target_state.current_phase = int(round(n_phases * distance_through));
         if (target_state.current_phase >= n_phases) {
             target_state.current_phase = n_phases - 1;
         }
-    } else {
-        target_state.buffer = floatbuf(buffer_length, 0.0);
     }
 }
 
 double
 BQResampler::reconstruct_one(state *s) const
 {
-    const phase_rec &pr = s->phase_info[s->current_phase];
+    const auto &phaseInfo = s->phaseInfo();
+    const phase_rec &pr = phaseInfo[s->current_phase];
     int phase_length = pr.length;
     double result = 0.0;
 
     int dot_length =
         min(phase_length,
-            (int(s->buffer.size()) - s->left) / m_channels);
+            (s->window_size - s->left) / m_channels);
+
+    const float *const windowBase = s->buffer.data() + s->read_offset;
 
     if (m_dynamism == RatioMostlyFixed) {
+        const auto &sortedFilter = s->phaseSortedFilter();
         int phase_start = pr.start_index;
         if (m_channels == 1) {
             result = v_multiply_and_sum
-                (s->phase_sorted_filter.data() + phase_start,
-                 s->buffer.data() + s->left,
+                (sortedFilter.data() + phase_start,
+                 windowBase + s->left,
                  dot_length);
         } else {
             for (int i = 0; i < dot_length; ++i) {
                 result +=
-                    s->phase_sorted_filter[phase_start + i] *
-                    s->buffer[s->left + i * m_channels + s->current_channel];
+                    sortedFilter[phase_start + i] *
+                    windowBase[s->left + i * m_channels + s->current_channel];
             }
         }
     } else {
         double m = double(m_proto_length - 1) / double(s->filter_length - 1);
         for (int i = 0; i < dot_length; ++i) {
             double sample =
-                s->buffer[s->left + i * m_channels + s->current_channel];
+                windowBase[s->left + i * m_channels + s->current_channel];
             int filter_index = i * s->parameters.numerator + s->current_phase;
             double proto_index = m * filter_index;
             int iix = int(floor(proto_index));
@@ -625,12 +819,24 @@ BQResampler::reconstruct_one(state *s) const
 
         if (pr.drop > 0) {
             int drop = pr.drop * m_channels;
-            v_move(s->buffer.data(), s->buffer.data() + drop,
-                   int(s->buffer.size()) - drop);
-            for (int i = 1; i <= drop; ++i) {
-                s->buffer[s->buffer.size() - i] = 0.0;
+            int nextOffset = s->read_offset + drop;
+            int backingSize = int(s->buffer.size());
+            if (nextOffset + s->window_size <= backingSize) {
+                s->read_offset = nextOffset;
+                s->fill -= drop;
+            } else {
+                // Amortized compaction: move remaining live tail back to index 0 and re-zero dirty region
+                int keep = max(0, s->fill - drop);
+                if (keep > 0) {
+                    v_move(s->buffer.data(), s->buffer.data() + nextOffset, keep);
+                }
+                int zeroEnd = min(backingSize, s->read_offset + s->window_size);
+                if (zeroEnd > keep) {
+                    v_zero(s->buffer.data() + keep, zeroEnd - keep);
+                }
+                s->read_offset = 0;
+                s->fill -= drop;
             }
-            s->fill -= drop;
         }
 
         s->current_phase = pr.next_phase;

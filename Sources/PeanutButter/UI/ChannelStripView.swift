@@ -157,6 +157,7 @@ private struct TrackFaderCapView: View {
 
 /// Authentic MultiTracks Playback channel strip matching the exact layout and sleek styling of Playback
 public struct ChannelStripView: View {
+    @Environment(\.consoleLayoutMetrics) private var layout
     @ObservedObject var track: StemTrack
     @ObservedObject private var midiManager = MIDIMappingManager.shared
     @ObservedObject private var keyboardManager = KeyboardMappingManager.shared
@@ -175,8 +176,8 @@ public struct ChannelStripView: View {
     @State private var isNormalDragFader: Bool = false
     
     // Fader calibration: 0.0 = -inf, 0.80 = 0.0 dB (unity), 1.0 = +6.0 dB
-    private let capHeight: CGFloat = 34
-    private let capWidth: CGFloat = 42
+    private var capHeight: CGFloat { layout.faderCapHeight }
+    private var capWidth: CGFloat { layout.faderCapWidth }
     public var isInTray: Bool = false
     
     private var isSetlistSongMapEditMode: Bool {
@@ -273,16 +274,16 @@ public struct ChannelStripView: View {
                 ZStack {
                     Circle()
                         .fill(track.isSoloed ? Color(red: 0.98, green: 0.72, blue: 0.12) : (isMapping ? Color.clear : Color(white: 0.18)))
-                        .frame(width: 24, height: 24)
+                        .frame(width: layout.soloButtonSize, height: layout.soloButtonSize)
                     
                     if track.isSoloSafe {
                         Circle()
                             .stroke(Color(red: 0.98, green: 0.72, blue: 0.12), lineWidth: 2.0)
-                            .frame(width: 24, height: 24)
+                            .frame(width: layout.soloButtonSize, height: layout.soloButtonSize)
                     }
                     
                     Text("S")
-                        .font(.system(size: 11, weight: .black))
+                        .font(.system(size: layout.scaledFont(11), weight: .black))
                         .foregroundColor(track.isSoloed ? .black : (track.isSoloSafe ? Color(red: 0.98, green: 0.72, blue: 0.12) : Color(white: 0.6)))
                 }
             }
@@ -448,14 +449,14 @@ public struct ChannelStripView: View {
                         }
                         
                         Text(displayedTrackName)
-                            .font(.system(size: 10.5, weight: .bold))
+                            .font(.system(size: layout.scaledFont(10.5), weight: .bold))
                             .foregroundColor(trackNameColor)
                             .lineLimit(1)
                             .truncationMode(.tail)
                             .contentShape(Rectangle())
                         .padding(.horizontal, 3)
                     }
-                    .frame(width: (isClick || isGuide) && !isMapping ? 42 : 76, height: 24)
+                    .frame(width: (isClick || isGuide) && !isMapping ? layout.scaled(42) : layout.stripLabelWidth, height: layout.scaled(24))
                 }
                 .help(isSetlistSongMapEditMode && !isMapping ? "Select Bus (\(track.assignedBusName))" : "Mute / Unmute \(displayedTrackName)")
                 .popover(isPresented: $isShowingBusPicker, arrowEdge: .top) {
@@ -470,9 +471,9 @@ public struct ChannelStripView: View {
                         else if isGuide { isShowingGuideOptions = true }
                     }) {
                         Image(systemName: "slider.horizontal.3")
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.system(size: layout.scaledFont(11), weight: .semibold))
                             .foregroundColor(Color(white: 0.72))
-                            .frame(width: 36, height: 36)
+                            .frame(width: layout.stripFooterHeight, height: layout.stripFooterHeight)
                             .background(
                                 RoundedRectangle(cornerRadius: 6)
                                     .fill(Color(white: 0.22).opacity(0.65))
@@ -494,7 +495,7 @@ public struct ChannelStripView: View {
                     }
                 }
             }
-            .frame(width: 82, height: 36)
+            .frame(width: layout.stripInnerWidth, height: layout.stripFooterHeight)
             .simultaneousGesture(
                 LongPressGesture(minimumDuration: 0.25)
                     .onEnded { _ in
@@ -502,7 +503,7 @@ public struct ChannelStripView: View {
                     }
             )
         }
-        .frame(width: 84)
+        .frame(width: layout.stripWidth)
         .frame(maxHeight: .infinity)
         .padding(.top, 8)
         .padding(.bottom, 14)
@@ -617,8 +618,9 @@ public struct ChannelStripView: View {
 
 /// Blank channel strip placeholder shown when opening to an empty session (matching Playback)
 public struct EmptyFaderStripPlaceholderView: View {
-    private let capHeight: CGFloat = 34
-    private let capWidth: CGFloat = 42
+    @Environment(\.consoleLayoutMetrics) private var layout
+    private var capHeight: CGFloat { layout.faderCapHeight }
+    private var capWidth: CGFloat { layout.faderCapWidth }
     
     public init() {}
     
@@ -628,9 +630,9 @@ public struct EmptyFaderStripPlaceholderView: View {
             ZStack {
                 Circle()
                     .fill(Color(white: 0.16))
-                    .frame(width: 24, height: 24)
+                    .frame(width: layout.soloButtonSize, height: layout.soloButtonSize)
                 Text("S")
-                    .font(.system(size: 11, weight: .black))
+                    .font(.system(size: layout.scaledFont(11), weight: .black))
                     .foregroundColor(Color(white: 0.40))
             }
             
@@ -638,20 +640,20 @@ public struct EmptyFaderStripPlaceholderView: View {
             ZStack {
                 RoundedRectangle(cornerRadius: 5)
                     .fill(Color(white: 0.14))
-                    .frame(width: 44, height: 14)
+                    .frame(width: layout.scaled(44), height: layout.scaled(14))
                 Rectangle()
                     .fill(Color(white: 0.30))
-                    .frame(width: 18, height: 2)
+                    .frame(width: layout.scaled(18), height: 2)
             }
             
             // Pan Placeholder
             RoundedRectangle(cornerRadius: 3)
                 .fill(Color(white: 0.10))
-                .frame(width: 50, height: 12)
+                .frame(width: layout.panBarWidth, height: layout.panBarHeight)
                 .overlay(
                     Rectangle()
                         .fill(Color(white: 0.20))
-                        .frame(width: 1, height: 8)
+                        .frame(width: 1, height: max(6, layout.panBarHeight - 4))
                 )
             
             // Dynamic Fader Slot with Groove & Cap at bottom (-inf)
@@ -710,10 +712,10 @@ public struct EmptyFaderStripPlaceholderView: View {
             
             // Empty label spacer
             Text("")
-                .font(.system(size: 10.5, weight: .bold))
-                .frame(width: 76, height: 20)
+                .font(.system(size: layout.scaledFont(10.5), weight: .bold))
+                .frame(width: layout.stripLabelWidth, height: layout.scaled(20))
         }
-        .frame(width: 84)
+        .frame(width: layout.stripWidth)
         .frame(maxHeight: .infinity)
         .padding(.top, 8)
         .padding(.bottom, 14)
@@ -747,6 +749,7 @@ public struct EmptyFaderStripPlaceholderView: View {
 
 /// Sleek console pan/balance slider with center detent, text readout, and double-click reset
 public struct PanBalanceControlView: View {
+    @Environment(\.consoleLayoutMetrics) private var layout
     @Binding var pan: Float // -1.0 (Left) to +1.0 (Right), 0.0 (Center)
     var isAutomationMode: Bool = false
     var onCommit: (() -> Void)? = nil
@@ -754,8 +757,8 @@ public struct PanBalanceControlView: View {
     @State private var didCommandResetPan: Bool = false
     @State private var isNormalDragPan: Bool = false
     
-    private let controlWidth: CGFloat = 50
-    private let controlHeight: CGFloat = 12
+    private var controlWidth: CGFloat { layout.panBarWidth }
+    private var controlHeight: CGFloat { layout.panBarHeight }
     
     public init(pan: Binding<Float>, isAutomationMode: Bool = false, onCommit: (() -> Void)? = nil) {
         self._pan = pan
@@ -804,7 +807,7 @@ public struct PanBalanceControlView: View {
             
             // Readout text overlay
             Text(panText)
-                .font(.system(size: 7, weight: .black, design: .monospaced))
+                .font(.system(size: layout.scaledFont(7), weight: .black, design: .monospaced))
                 .foregroundColor(Color.white.opacity(0.85))
                 .allowsHitTesting(false)
         }

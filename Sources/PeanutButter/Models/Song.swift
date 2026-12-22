@@ -646,6 +646,10 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
     public var proPresenterPlaylist: Int? = nil
     /// Optional ProPresenter Playlist Item number (1..127). Sends MIDI Note F#-1 (18) at this velocity when the song starts.
     public var proPresenterPlaylistItem: Int? = nil
+    /// Optional ProPresenter 7+ Native Network API song target (presentation/playlist link + song-start look/macro).
+    public var proPresenterTarget: ProPresenterSongTarget? = nil
+    /// Timeline ProPresenter 7+ API cues (slides, groups, next/prev, macros, looks, clear layer).
+    public var proPresenterCues: [ProPresenterCue] = []
     /// Song transition behavior when the song finishes
     public var transitionType: SongTransitionType = .cueNextSong
     /// Whether ambient Pad playback should continue through this transition
@@ -929,6 +933,36 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         return [countOffSection, clickSection, endingSection]
     }
 
+    /// Builds the starter map for Click & Pad "Full Song" mode: a single 2-bar `Count Off` section.
+    public static func makeClickAndPadFullSongSections(
+        bpm: Double,
+        timeSignatureNumerator: Int,
+        timeSignatureDenominator: Int
+    ) -> [SongSection] {
+        let safeBpm = max(20.0, min(300.0, bpm))
+        let tsNum = max(1, timeSignatureNumerator)
+        let tsDen = max(1, timeSignatureDenominator)
+        let secPerBeat = (60.0 / safeBpm) * (4.0 / Double(tsDen))
+        let secPerBar = secPerBeat * Double(tsNum)
+        let countOffDur = 2.0 * secPerBar
+
+        return [
+            SongSection(
+                name: "Count Off",
+                abbreviation: "Co",
+                startTime: 0.0,
+                audioStartTime: 0.0,
+                duration: countOffDur,
+                startMeasure: 1,
+                measureCount: 2,
+                playSectionGuideCue: false,
+                playSectionCountIn: true,
+                includeNumberInGuide: false,
+                isClickSection: false
+            )
+        ]
+    }
+
     /// Canonical predicate matching sections labeled "End" / "Ending" (shared by Click cutoff and Fade End).
     public static func isEndSection(_ sec: SongSection) -> Bool {
         let lowerName = sec.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -986,6 +1020,7 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
     public var defaultDirectionalCues: [DirectionalCue] = []
     public var defaultAutomationPoints: [AutomationPoint] = []
     public var defaultSmpteCue: SMPTECue? = nil
+    public var defaultProPresenterCues: [ProPresenterCue] = []
     public var stemURLs: [URL]
     public var timeSignatureChanges: [TimeSignatureChange] = []
     public var tempoEvents: [TempoChangeEvent] = []
@@ -1020,8 +1055,8 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         transposeSemitones != 0 || isTempoShifted || hasPitchShiftedKeyChanges
     }
 
-    /// Deterministic cache key describing all `pitchShiftAudio` key changes relative to `musicalKey`.
-    public var pitchKeyChangeSignature: String {
+    /// Shared deterministic signature helper describing all `pitchShiftAudio` key changes relative to `musicalKey`.
+    public static func computePitchKeyChangeSignature(musicalKey: String, keyChanges: [KeyChangeEvent]) -> String {
         let active = keyChanges
             .filter { $0.pitchShiftAudio }
             .sorted { $0.audioTime < $1.audioTime }
@@ -1033,6 +1068,11 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
             let st = MusicalKeyHelper.semitoneOffset(from: musicalKey, to: ev.targetKey)
             return "\(ms):\(st)"
         }.joined(separator: ",")
+    }
+
+    /// Deterministic cache key describing all `pitchShiftAudio` key changes relative to `musicalKey`.
+    public var pitchKeyChangeSignature: String {
+        Self.computePitchKeyChangeSignature(musicalKey: musicalKey, keyChanges: keyChanges)
     }
 
     /// Evaluates the effective musical key at `sourceTime` in the source audio timeline, including global `transposeSemitones`.
@@ -1910,6 +1950,7 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         defaultDirectionalCues: [DirectionalCue]? = nil,
         defaultAutomationPoints: [AutomationPoint]? = nil,
         defaultSmpteCue: SMPTECue? = nil,
+        defaultProPresenterCues: [ProPresenterCue]? = nil,
         stemURLs: [URL] = [],
         timeSignatureChanges: [TimeSignatureChange] = [],
         tempoEvents: [TempoChangeEvent] = [],
@@ -1921,6 +1962,8 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         smpteCue: SMPTECue? = nil,
         proPresenterPlaylist: Int? = nil,
         proPresenterPlaylistItem: Int? = nil,
+        proPresenterTarget: ProPresenterSongTarget? = nil,
+        proPresenterCues: [ProPresenterCue] = [],
         transitionType: SongTransitionType = .cueNextSong,
         continuePad: Bool = false,
         continueClick: Bool = false,
@@ -1987,6 +2030,7 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         self.defaultDirectionalCues = defaultDirectionalCues ?? (activeArrangementId == nil ? directionalCues : [])
         self.defaultAutomationPoints = defaultAutomationPoints ?? (activeArrangementId == nil ? automationPoints : [])
         self.defaultSmpteCue = defaultSmpteCue ?? smpteCue
+        self.defaultProPresenterCues = defaultProPresenterCues ?? (activeArrangementId == nil ? proPresenterCues : [])
         self.stemURLs = stemURLs
         self.timeSignatureChanges = timeSignatureChanges.sorted { $0.audioTime < $1.audioTime }
         self.tempoEvents = tempoEvents.sorted { $0.audioTime < $1.audioTime }
@@ -1998,6 +2042,8 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         self.smpteCue = smpteCue
         self.proPresenterPlaylist = proPresenterPlaylist
         self.proPresenterPlaylistItem = proPresenterPlaylistItem
+        self.proPresenterTarget = proPresenterTarget
+        self.proPresenterCues = proPresenterCues
         self.transitionType = transitionType
         self.continuePad = continuePad
         self.continueClick = continueClick
@@ -2057,7 +2103,7 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
     }
     
     enum CodingKeys: String, CodingKey {
-        case id, title, artist, bpm, originalBPM, timeSignatureNumerator, timeSignatureDenominator, timeSignatureChanges, tempoEvents, keyChanges, musicalKey, transposeSemitones, preserveVocalFormants, sections, defaultSections, savedArrangements, activeArrangementId, defaultMidiCues, defaultDirectionalCues, defaultAutomationPoints, defaultSmpteCue, stemURLs, beatGrid, midiCues, directionalCues, automationPoints, smpteCue, proPresenterPlaylist, proPresenterPlaylistItem, transitionType, continuePad, continueClick, autoLinkDelaySeconds, autoLinkDelayMeasures, continuePadKeySource, autoLinkClickTempoSource, cueNextSongSection, announceSongEnabled, endFadeOutEnabled, fadeEndSectionEnabled, startPadWithSong, padPresetId, padIntroOutroOnly
+        case id, title, artist, bpm, originalBPM, timeSignatureNumerator, timeSignatureDenominator, timeSignatureChanges, tempoEvents, keyChanges, musicalKey, transposeSemitones, preserveVocalFormants, sections, defaultSections, savedArrangements, activeArrangementId, defaultMidiCues, defaultDirectionalCues, defaultAutomationPoints, defaultSmpteCue, defaultProPresenterCues, stemURLs, beatGrid, midiCues, directionalCues, automationPoints, smpteCue, proPresenterPlaylist, proPresenterPlaylistItem, proPresenterTarget, proPresenterCues, transitionType, continuePad, continueClick, autoLinkDelaySeconds, autoLinkDelayMeasures, continuePadKeySource, autoLinkClickTempoSource, cueNextSongSection, announceSongEnabled, endFadeOutEnabled, fadeEndSectionEnabled, startPadWithSong, padPresetId, padIntroOutroOnly
         case clickSource, guideSource, guideVoice, guideFallbackVoice, clickSound, usesDefaultClickSound, usesDefaultGuideVoice, usesDefaultGuideFallback, clickAccentEnabled, clickQuarterEnabled, clickEighthEnabled, clickSixteenthEnabled, clickAccentVolume, clickQuarterVolume, clickEighthVolume, clickSixteenthVolume, guideCountInEnabled, speakDirectionalCuesOnUploadedGuide, guideSectionsVolume, guideSectionsEnabled, guideDirectionsVolume, guideDirectionsEnabled, guideFallbackVolume, guideFallbackEnabled, autoInfiniteLoop, excludesClickAndGuide, chart, chartPdfData, chartVariants, skipInJellyCharts, chartsUpdatedAt, playbackContentKey, sourceSongId
     }
     
@@ -2093,6 +2139,9 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         self.defaultSmpteCue = try container.decodeIfPresent(SMPTECue.self, forKey: .defaultSmpteCue) ?? (self.activeArrangementId == nil ? self.smpteCue : nil)
         self.proPresenterPlaylist = try container.decodeIfPresent(Int.self, forKey: .proPresenterPlaylist)
         self.proPresenterPlaylistItem = try container.decodeIfPresent(Int.self, forKey: .proPresenterPlaylistItem)
+        self.proPresenterTarget = try container.decodeIfPresent(ProPresenterSongTarget.self, forKey: .proPresenterTarget)
+        self.proPresenterCues = try container.decodeIfPresent([ProPresenterCue].self, forKey: .proPresenterCues) ?? []
+        self.defaultProPresenterCues = try container.decodeIfPresent([ProPresenterCue].self, forKey: .defaultProPresenterCues) ?? (self.activeArrangementId == nil ? self.proPresenterCues : [])
         self.transitionType = try container.decodeIfPresent(SongTransitionType.self, forKey: .transitionType) ?? .cueNextSong
         self.continuePad = try container.decodeIfPresent(Bool.self, forKey: .continuePad) ?? false
         self.continueClick = try container.decodeIfPresent(Bool.self, forKey: .continueClick) ?? false
@@ -2339,15 +2388,17 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         transposeSemitones = 0
 
         if preserveDefaultCues {
-            let hasAnyDefaultCue = !defaultMidiCues.isEmpty || !defaultDirectionalCues.isEmpty || defaultSmpteCue != nil
+            let hasAnyDefaultCue = !defaultMidiCues.isEmpty || !defaultDirectionalCues.isEmpty || defaultSmpteCue != nil || !defaultProPresenterCues.isEmpty
             if hasAnyDefaultCue {
                 midiCues = defaultMidiCues
                 directionalCues = defaultDirectionalCues
                 smpteCue = defaultSmpteCue
+                proPresenterCues = defaultProPresenterCues
             } else {
                 defaultMidiCues = midiCues
                 defaultDirectionalCues = directionalCues
                 defaultSmpteCue = smpteCue
+                defaultProPresenterCues = proPresenterCues
             }
         }
         automationPoints = []

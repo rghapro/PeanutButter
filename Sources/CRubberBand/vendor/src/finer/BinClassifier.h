@@ -113,13 +113,9 @@ public:
         
         const int n = m_parameters.binCount;
 
-        for (int i = 0; i < n; ++i) {
-            m_hFilters->push(i, mag[i]);
-            m_hf[i] = m_hFilters->get(i);
-        }
+        m_hFilters->pushAndGetRow(mag, m_hf);
 
-        v_copy(m_vf, mag, n);
-        MovingMedian<process_t>::filter(*m_vFilter, m_vf, n);
+        MovingMedian<process_t>::filterTo(*m_vFilter, mag, m_vf, n);
 
         if (m_parameters.horizontalFilterLag > 0) {
             process_t *lagged = m_vfQueue.readOne();

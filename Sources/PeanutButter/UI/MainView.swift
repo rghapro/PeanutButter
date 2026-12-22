@@ -9,6 +9,8 @@ public struct MainView: View {
     @ObservedObject private var midiManager = MIDIMappingManager.shared
     @ObservedObject private var keyboardManager = KeyboardMappingManager.shared
     @ObservedObject private var updateManager = AppUpdateManager.shared
+    @ObservedObject private var proPresenterClient = ProPresenterAPIClient.shared
+    @AppStorage(ConsoleUIScaleMode.defaultsKey) private var uiScaleModeRaw: String = ConsoleUIScaleMode.auto.rawValue
     
     // UI Drawer & Modal State
     @State private var isSettingsMenuOpen: Bool = false
@@ -29,6 +31,8 @@ public struct MainView: View {
     @State private var isTopLeftDirectionalCuesMenuOpen: Bool = false
     @State private var isTopLeftAutomationMenuOpen: Bool = false
     @State private var isTopLeftSMPTEMenuOpen: Bool = false
+    @State private var isTopLeftProPresenterCuesMenuOpen: Bool = false
+    @State private var isShowingDeleteAllProPresenterCuesAlert: Bool = false
     @State private var isSongBuilderPresented: Bool = false
     @State private var isSongLibraryBrowserPresented: Bool = false
     @State private var isOfflineBouncePresented: Bool = false
@@ -89,24 +93,29 @@ public struct MainView: View {
     }
     
     public var body: some View {
-        HStack(spacing: 0) {
-            // Main Playback Console
-            VStack(spacing: 0) {
-                // Tier 1: Top Header & Hardware Transport Bar
-                topTransportBarSection
-                
-                // Tier 2: Setlist Song Carousel Row (continuous slate background with Tier 1)
-                setlistSongCarouselView
-                
-                // Tier 3: Fixed Playhead, Scrolling Aggregate Waveform & Bottom MIDI Cues Track
+        GeometryReader { rootGeo in
+            let metrics = ConsoleLayoutMetrics(
+                windowSize: rootGeo.size,
+                mode: ConsoleUIScaleMode(rawValue: uiScaleModeRaw) ?? .auto
+            )
+            HStack(spacing: 0) {
+                // Main Playback Console
                 VStack(spacing: 0) {
-                    LiveWaveformTimelineContainer(
-                        engine: engine,
-                        clock: engine.transportClock,
-                        isStationary: false,
-                        isScrollBlocked: isWaveformCovered
-                    )
-                    .frame(height: 255)
+                    // Tier 1: Top Header & Hardware Transport Bar
+                    topTransportBarSection(metrics: metrics)
+                    
+                    // Tier 2: Setlist Song Carousel Row (continuous slate background with Tier 1)
+                    setlistSongCarouselView(metrics: metrics)
+                    
+                    // Tier 3: Fixed Playhead, Scrolling Aggregate Waveform & Bottom MIDI Cues Track
+                    VStack(spacing: 0) {
+                        LiveWaveformTimelineContainer(
+                            engine: engine,
+                            clock: engine.transportClock,
+                            isStationary: false,
+                            isScrollBlocked: isWaveformCovered
+                        )
+                        .frame(height: metrics.waveformHeight)
                     .overlay(
                         Group {
                             if engine.isEditMIDIMappingMode {
@@ -289,9 +298,9 @@ public struct MainView: View {
                                     }
                                 }) {
                                     Image(systemName: "chevron.left")
-                                        .font(.system(size: 14, weight: .bold))
+                                        .font(.system(size: metrics.scaledFont(14), weight: .bold))
                                         .foregroundColor(Color(white: 0.85))
-                                        .frame(width: 32, height: 38)
+                                        .frame(width: metrics.scaled(32), height: metrics.scaled(38))
                                         .background(Color(red: 0.04, green: 0.05, blue: 0.06).opacity(0.96))
                                         .cornerRadius(6)
                                         .overlay(
@@ -302,7 +311,7 @@ public struct MainView: View {
                                 }
                                 .buttonStyle(.plain)
                                 .padding(.trailing, 10)
-                                .padding(.bottom, 8)
+                                .padding(.bottom, metrics.collapsedEditDrawerBottomPadding)
                                 .transition(.asymmetric(
                                     insertion: .move(edge: .trailing).combined(with: .opacity),
                                     removal: .move(edge: .trailing).combined(with: .opacity)
@@ -320,6 +329,8 @@ public struct MainView: View {
                 .opacity(engine.trimmingSection != nil ? 0.35 : 1.0)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            }
+            .environment(\.consoleLayoutMetrics, metrics)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .frame(minWidth: 1120, minHeight: 700)
@@ -601,6 +612,11 @@ public struct MainView: View {
             selectedSettingsTab = .playback
             isSettingsSheetPresented = true
         }
+        .onChange(of: proPresenterClient.isEnabled) { _, enabled in
+            if !enabled && engine.selectedEditDrawerItem == .proPresenter {
+                engine.selectEditDrawerItem(.setlistSongMap)
+            }
+        }
         .sheet(isPresented: $isOfflineBouncePresented) {
             OfflineBounceSheetView(engine: engine) {
                 isOfflineBouncePresented = false
@@ -714,6 +730,16 @@ public struct MainView: View {
         } message: {
             Text("Please wait until audio stems have finished downloading before playing.")
         }
+        .alert("Audio Stems Not Downloaded", isPresented: $engine.showDownloadFailedWarning) {
+            Button("Retry Download") {
+                engine.retrySongDownload(songId: engine.currentSong.id)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(engine.downloadFailedWarningMessage.isEmpty
+                ? "Some audio stems for this song have not been downloaded yet."
+                : engine.downloadFailedWarningMessage)
+        }
     }
     
     // MARK: - Tier 1: Top Header & Hardware Transport Bar
@@ -725,8 +751,8 @@ public struct MainView: View {
         return "This will remove all \(count) MIDI \(count == 1 ? "cue" : "cues") from \(songName)."
     }
 
-    private var topTransportBarSection: some View {
-        topTransportBarView
+    private func topTransportBarSection(metrics: ConsoleLayoutMetrics) -> some View {
+        topTransportBarView(metrics: metrics)
             .alert("Delete All MIDI Cues?", isPresented: $isShowingDeleteAllMIDICuesAlert) {
                 Button("Delete All", role: .destructive) {
                     engine.clearAllMIDICues()
@@ -862,7 +888,7 @@ public struct MainView: View {
         .background(Color(red: 0.12, green: 0.12, blue: 0.13))
     }
 
-    private var topTransportBarView: some View {
+    private func topTransportBarView(metrics: ConsoleLayoutMetrics) -> some View {
         let isBlankSession = engine.currentSong.title.isEmpty || engine.tracks.isEmpty
         let baseSessionName = engine.currentSetlist.name.isEmpty ? "New Setlist" : engine.currentSetlist.name
         let sessionDisplayName: String = {
@@ -915,6 +941,14 @@ public struct MainView: View {
                     Text(" (SMPTE)")
                         .font(.system(size: 12, weight: .bold))
                         .foregroundColor(Color(red: 0.25, green: 0.88, blue: 0.45))
+                } else if engine.isEditProPresenterMode && engine.isEditDrawerOpen && engine.selectedEditDrawerItem == .proPresenter {
+                    let songPart = engine.currentSong.title.isEmpty ? baseSessionName : engine.currentSong.title
+                    Text(songPart)
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundColor(.white)
+                    Text(" (ProPresenter)")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundColor(Color(red: 0.22, green: 0.78, blue: 0.92))
                 } else {
                     Text(sessionDisplayName)
                         .font(.system(size: 12, weight: .bold))
@@ -922,7 +956,7 @@ public struct MainView: View {
                 }
             }
             .frame(maxWidth: .infinity)
-            .frame(height: 26)
+            .frame(height: metrics.titleBarHeight)
             
             // Main Transport Controls Row (all controls share identical 67pt height & top/bottom alignment)
             ZStack {
@@ -951,7 +985,7 @@ public struct MainView: View {
                                 context.fill(c1, with: .color(cyanColor))
                                 context.fill(c2, with: .color(cyanColor))
                             }
-                            .frame(width: 74, height: 67)
+                            .frame(width: metrics.scaled(74), height: metrics.transportHeight)
                         }
                         .help("Song Transition")
                         
@@ -974,7 +1008,7 @@ public struct MainView: View {
                                 tri.closeSubpath()
                                 context.stroke(tri, with: .color(strokeColor), lineWidth: 1.3)
                             }
-                            .frame(width: 95, height: 67)
+                            .frame(width: metrics.scaled(95), height: metrics.transportHeight)
                         }
                         .help("Return to Zero")
                         
@@ -1005,7 +1039,7 @@ public struct MainView: View {
                                         .tint(engine.pendingPlayAfterHydration ? Color(red: 0.25, green: 0.88, blue: 0.45) : .white)
                                 }
                             }
-                            .frame(width: 140, height: 67)
+                            .frame(width: metrics.scaled(140), height: metrics.transportHeight)
                         }
                         .help(
                             engine.isCurrentSongDownloading
@@ -1043,7 +1077,7 @@ public struct MainView: View {
                                 fadePath.closeSubpath()
                                 context.stroke(fadePath, with: .color(strokeColor), lineWidth: 1.3)
                             }
-                            .frame(width: 95, height: 67)
+                            .frame(width: metrics.scaled(95), height: metrics.transportHeight)
                         }
                         .help("Fade Out")
                     }
@@ -1077,7 +1111,7 @@ public struct MainView: View {
                                     context.stroke(tri, with: .color(rtzStroke), lineWidth: 1.3)
                                 }
                             }
-                            .frame(width: 130, height: 67)
+                            .frame(width: metrics.scaled(130), height: metrics.transportHeight)
                             .background(boxBackground)
                             .cornerRadius(4)
                             .overlay(
@@ -1141,7 +1175,7 @@ public struct MainView: View {
                                     }
                                 }
                             }
-                            .frame(width: 194, height: 67)
+                            .frame(width: metrics.scaled(194), height: metrics.transportHeight)
                             .background(boxBackground)
                             .cornerRadius(4)
                             .overlay(
@@ -1183,7 +1217,7 @@ public struct MainView: View {
                                 context.stroke(fadePath, with: .color(strokeColor), lineWidth: 1.3)
                             }
                             .scaleEffect(x: engine.isFadedOut ? -1 : 1, y: 1)
-                            .frame(width: 130, height: 67)
+                            .frame(width: metrics.scaled(130), height: metrics.transportHeight)
                             .background(boxBackground)
                             .cornerRadius(4)
                             .overlay(
@@ -1298,7 +1332,7 @@ public struct MainView: View {
                                     .fill(Color(white: 0.45))
                                     .frame(width: 35, height: 1.2)
                             }
-                            .frame(width: 60, height: 67)
+                            .frame(width: metrics.scaled(60), height: metrics.transportHeight)
                             
                             // Blank State Time Counter Card (--:-- / -- / --)
                             VStack(alignment: .center, spacing: 2) {
@@ -1310,7 +1344,7 @@ public struct MainView: View {
                                     .font(.system(size: 13, weight: .regular, design: .monospaced))
                                     .foregroundColor(Color(white: 0.45))
                             }
-                            .frame(width: 114, height: 67)
+                            .frame(width: metrics.scaled(114), height: metrics.transportHeight)
                             .background(boxBackground)
                             .cornerRadius(4)
                             .overlay(
@@ -1326,7 +1360,7 @@ public struct MainView: View {
                                     Image(systemName: "arrowtriangle.left")
                                         .font(.system(size: 15, weight: .regular))
                                         .foregroundColor(Color(white: 0.80))
-                                        .frame(width: 55, height: 67)
+                                        .frame(width: metrics.scaled(55), height: metrics.transportHeight)
                                         .background(boxBackground)
                                         .cornerRadius(4)
                                         .overlay(
@@ -1347,7 +1381,7 @@ public struct MainView: View {
                                         Image(systemName: "checkmark.circle")
                                             .font(.system(size: 20, weight: .regular))
                                             .foregroundColor(.white)
-                                            .frame(width: 55, height: 67)
+                                            .frame(width: metrics.scaled(55), height: metrics.transportHeight)
                                             .background(boxBackground)
                                             .cornerRadius(4)
                                             .overlay(
@@ -1369,7 +1403,7 @@ public struct MainView: View {
                                         Image(systemName: "ellipsis")
                                             .font(.system(size: 16.5, weight: .bold))
                                             .foregroundColor(Color(white: 0.80))
-                                            .frame(width: 55, height: 67)
+                                            .frame(width: metrics.scaled(55), height: metrics.transportHeight)
                                             .background(boxBackground)
                                             .cornerRadius(4)
                                             .overlay(
@@ -1378,7 +1412,7 @@ public struct MainView: View {
                                             )
                                     }
                                     .buttonStyle(.plain)
-                                    .frame(width: 55, height: 67)
+                                    .frame(width: metrics.scaled(55), height: metrics.transportHeight)
                                     .help("MIDI Cue Actions (Edit, Nudge, Delete)")
                                     .popover(isPresented: $isTopLeftMIDICuesMenuOpen, arrowEdge: .bottom) {
                                         midiCuesActionsPopover
@@ -1391,7 +1425,7 @@ public struct MainView: View {
                                     Image(systemName: "arrowtriangle.right")
                                         .font(.system(size: 15, weight: .regular))
                                         .foregroundColor(Color(white: 0.80))
-                                        .frame(width: 55, height: 67)
+                                        .frame(width: metrics.scaled(55), height: metrics.transportHeight)
                                         .background(boxBackground)
                                         .cornerRadius(4)
                                         .overlay(
@@ -1411,7 +1445,7 @@ public struct MainView: View {
                                     Image(systemName: "arrowtriangle.left")
                                         .font(.system(size: 15, weight: .regular))
                                         .foregroundColor(Color(white: 0.80))
-                                        .frame(width: 55, height: 67)
+                                        .frame(width: metrics.scaled(55), height: metrics.transportHeight)
                                         .background(boxBackground)
                                         .cornerRadius(4)
                                         .overlay(
@@ -1432,7 +1466,7 @@ public struct MainView: View {
                                         Image(systemName: "checkmark.circle")
                                             .font(.system(size: 20, weight: .regular))
                                             .foregroundColor(.cyan)
-                                            .frame(width: 55, height: 67)
+                                            .frame(width: metrics.scaled(55), height: metrics.transportHeight)
                                             .background(boxBackground)
                                             .cornerRadius(4)
                                             .overlay(
@@ -1454,7 +1488,7 @@ public struct MainView: View {
                                         Image(systemName: "ellipsis")
                                             .font(.system(size: 16.5, weight: .bold))
                                             .foregroundColor(Color(white: 0.80))
-                                            .frame(width: 55, height: 67)
+                                            .frame(width: metrics.scaled(55), height: metrics.transportHeight)
                                             .background(boxBackground)
                                             .cornerRadius(4)
                                             .overlay(
@@ -1463,7 +1497,7 @@ public struct MainView: View {
                                             )
                                     }
                                     .buttonStyle(.plain)
-                                    .frame(width: 55, height: 67)
+                                    .frame(width: metrics.scaled(55), height: metrics.transportHeight)
                                     .help("Directional Cue Actions (Edit, Nudge, Delete)")
                                     .popover(isPresented: $isTopLeftDirectionalCuesMenuOpen, arrowEdge: .bottom) {
                                         VStack(alignment: .leading, spacing: 0) {
@@ -1545,7 +1579,7 @@ public struct MainView: View {
                                     Image(systemName: "arrowtriangle.right")
                                         .font(.system(size: 15, weight: .regular))
                                         .foregroundColor(Color(white: 0.80))
-                                        .frame(width: 55, height: 67)
+                                        .frame(width: metrics.scaled(55), height: metrics.transportHeight)
                                         .background(boxBackground)
                                         .cornerRadius(4)
                                         .overlay(
@@ -1565,7 +1599,7 @@ public struct MainView: View {
                                     Image(systemName: "arrowtriangle.left")
                                         .font(.system(size: 15, weight: .regular))
                                         .foregroundColor(Color(white: 0.80))
-                                        .frame(width: 55, height: 67)
+                                        .frame(width: metrics.scaled(55), height: metrics.transportHeight)
                                         .background(boxBackground)
                                         .cornerRadius(4)
                                         .overlay(
@@ -1586,7 +1620,7 @@ public struct MainView: View {
                                         Image(systemName: "checkmark.circle")
                                             .font(.system(size: 20, weight: .regular))
                                             .foregroundColor(Color(red: 0.25, green: 0.88, blue: 0.45))
-                                            .frame(width: 55, height: 67)
+                                            .frame(width: metrics.scaled(55), height: metrics.transportHeight)
                                             .background(boxBackground)
                                             .cornerRadius(4)
                                             .overlay(
@@ -1608,7 +1642,7 @@ public struct MainView: View {
                                         Image(systemName: "ellipsis")
                                             .font(.system(size: 16.5, weight: .bold))
                                             .foregroundColor(Color(white: 0.80))
-                                            .frame(width: 55, height: 67)
+                                            .frame(width: metrics.scaled(55), height: metrics.transportHeight)
                                             .background(boxBackground)
                                             .cornerRadius(4)
                                             .overlay(
@@ -1617,7 +1651,7 @@ public struct MainView: View {
                                             )
                                     }
                                     .buttonStyle(.plain)
-                                    .frame(width: 55, height: 67)
+                                    .frame(width: metrics.scaled(55), height: metrics.transportHeight)
                                     .help("Automation Actions (Edit, Nudge, Delete)")
                                     .popover(isPresented: $isTopLeftAutomationMenuOpen, arrowEdge: .bottom) {
                                         VStack(alignment: .leading, spacing: 0) {
@@ -1699,7 +1733,7 @@ public struct MainView: View {
                                     Image(systemName: "arrowtriangle.right")
                                         .font(.system(size: 15, weight: .regular))
                                         .foregroundColor(Color(white: 0.80))
-                                        .frame(width: 55, height: 67)
+                                        .frame(width: metrics.scaled(55), height: metrics.transportHeight)
                                         .background(boxBackground)
                                         .cornerRadius(4)
                                         .overlay(
@@ -1719,7 +1753,7 @@ public struct MainView: View {
                                     Image(systemName: "arrowtriangle.left")
                                         .font(.system(size: 15, weight: .regular))
                                         .foregroundColor(Color(white: 0.80))
-                                        .frame(width: 55, height: 67)
+                                        .frame(width: metrics.scaled(55), height: metrics.transportHeight)
                                         .background(boxBackground)
                                         .cornerRadius(4)
                                         .overlay(
@@ -1740,7 +1774,7 @@ public struct MainView: View {
                                         Image(systemName: "checkmark.circle")
                                             .font(.system(size: 22, weight: .bold))
                                             .foregroundColor(Color(red: 0.25, green: 0.88, blue: 0.45))
-                                            .frame(width: 55, height: 67)
+                                            .frame(width: metrics.scaled(55), height: metrics.transportHeight)
                                             .background(boxBackground)
                                             .cornerRadius(4)
                                             .overlay(
@@ -1758,7 +1792,7 @@ public struct MainView: View {
                                         Image(systemName: "ellipsis")
                                             .font(.system(size: 16.5, weight: .bold))
                                             .foregroundColor(Color(white: 0.80))
-                                            .frame(width: 55, height: 67)
+                                            .frame(width: metrics.scaled(55), height: metrics.transportHeight)
                                             .background(boxBackground)
                                             .cornerRadius(4)
                                             .overlay(
@@ -1767,7 +1801,7 @@ public struct MainView: View {
                                             )
                                     }
                                     .buttonStyle(.plain)
-                                    .frame(width: 55, height: 67)
+                                    .frame(width: metrics.scaled(55), height: metrics.transportHeight)
                                     .help("SMPTE Actions (Edit, Nudge, Delete)")
                                     .popover(isPresented: $isTopLeftSMPTEMenuOpen, arrowEdge: .bottom) {
                                         VStack(alignment: .leading, spacing: 0) {
@@ -1845,7 +1879,7 @@ public struct MainView: View {
                                     Image(systemName: "arrowtriangle.right")
                                         .font(.system(size: 15, weight: .regular))
                                         .foregroundColor(Color(white: 0.80))
-                                        .frame(width: 55, height: 67)
+                                        .frame(width: metrics.scaled(55), height: metrics.transportHeight)
                                         .background(boxBackground)
                                         .cornerRadius(4)
                                         .overlay(
@@ -1855,6 +1889,89 @@ public struct MainView: View {
                                 }
                                 .buttonStyle(.plain)
                                 .help("Nudge SMPTE Later (1 Beat)")
+                            }
+                        } else if engine.isEditProPresenterMode && engine.isEditDrawerOpen && engine.selectedEditDrawerItem == .proPresenter {
+                            // Top-Left ProPresenter Cue Navigation & Actions Cluster ([ < ] [ ... / ✓ ] [ > ])
+                            HStack(spacing: 4) {
+                                Button(action: {
+                                    engine.stepLeftProPresenterCueButton()
+                                }) {
+                                    Image(systemName: "arrowtriangle.left")
+                                        .font(.system(size: 15, weight: .regular))
+                                        .foregroundColor(Color(white: 0.80))
+                                        .frame(width: metrics.scaled(55), height: metrics.transportHeight)
+                                        .background(boxBackground)
+                                        .cornerRadius(4)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 4)
+                                                .stroke(boxBorder, lineWidth: 1)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .help(engine.isNudgingProPresenterCue ? "Nudge ProPresenter Cue Earlier (1/16th Note)" : "Select Previous ProPresenter Cue")
+
+                                if engine.isNudgingProPresenterCue {
+                                    Button(action: {
+                                        withAnimation(.easeInOut(duration: 0.15)) {
+                                            engine.isNudgingProPresenterCue = false
+                                        }
+                                    }) {
+                                        Image(systemName: "checkmark.circle")
+                                            .font(.system(size: 20, weight: .regular))
+                                            .foregroundColor(Color(red: 0.22, green: 0.78, blue: 0.92))
+                                            .frame(width: metrics.scaled(55), height: metrics.transportHeight)
+                                            .background(boxBackground)
+                                            .cornerRadius(4)
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 4)
+                                                    .stroke(boxBorder, lineWidth: 1)
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("Accept ProPresenter Cue Position")
+                                } else {
+                                    Button(action: {
+                                        if engine.selectedProPresenterCueId == nil,
+                                           let first = engine.currentSong.proPresenterCues.sorted(by: { $0.time < $1.time }).first {
+                                            engine.selectedProPresenterCueId = first.id
+                                        }
+                                        isTopLeftProPresenterCuesMenuOpen.toggle()
+                                    }) {
+                                        Image(systemName: "ellipsis")
+                                            .font(.system(size: 16.5, weight: .bold))
+                                            .foregroundColor(Color(white: 0.80))
+                                            .frame(width: metrics.scaled(55), height: metrics.transportHeight)
+                                            .background(boxBackground)
+                                            .cornerRadius(4)
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 4)
+                                                    .stroke(boxBorder, lineWidth: 1)
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                    .frame(width: metrics.scaled(55), height: metrics.transportHeight)
+                                    .help("ProPresenter Cue Actions (Edit, Nudge, Copy/Paste, Delete)")
+                                    .popover(isPresented: $isTopLeftProPresenterCuesMenuOpen, arrowEdge: .bottom) {
+                                        proPresenterCuesActionsPopover
+                                    }
+                                }
+
+                                Button(action: {
+                                    engine.stepRightProPresenterCueButton()
+                                }) {
+                                    Image(systemName: "arrowtriangle.right")
+                                        .font(.system(size: 15, weight: .regular))
+                                        .foregroundColor(Color(white: 0.80))
+                                        .frame(width: metrics.scaled(55), height: metrics.transportHeight)
+                                        .background(boxBackground)
+                                        .cornerRadius(4)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 4)
+                                                .stroke(boxBorder, lineWidth: 1)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .help(engine.isNudgingProPresenterCue ? "Nudge ProPresenter Cue Later (1/16th Note)" : "Select Next ProPresenter Cue")
                             }
                         } else {
                             // Stacked BPM & Time Signature (isolated view so live ritardando BPM changes never redraw MainView)
@@ -1886,7 +2003,7 @@ public struct MainView: View {
                                 Text("PAD")
                                     .font(.system(size: 15, weight: .semibold))
                                     .foregroundColor(engine.isPadActive ? Color(red: 0.25, green: 0.90, blue: 0.45) : Color(red: 0.22, green: 0.62, blue: 0.36))
-                                    .frame(width: 69, height: 67)
+                                    .frame(width: metrics.scaled(69), height: metrics.transportHeight)
                                     .background(boxBackground)
                                     .cornerRadius(4)
                                     .overlay(
@@ -1980,7 +2097,7 @@ public struct MainView: View {
                                         .font(.system(size: 9.5, weight: .bold))
                                 }
                                 .foregroundColor(Color(red: 0.98, green: 0.62, blue: 0.22))
-                                .frame(width: 69, height: 67)
+                                .frame(width: metrics.scaled(69), height: metrics.transportHeight)
                                 .background(boxBackground)
                                 .cornerRadius(4)
                                 .overlay(
@@ -1989,7 +2106,7 @@ public struct MainView: View {
                                 )
                             }
                             .buttonStyle(.plain)
-                            .frame(width: 69, height: 67)
+                            .frame(width: metrics.scaled(69), height: metrics.transportHeight)
                             .help("Reset all keyboard shortcuts to factory defaults")
                         }
                         
@@ -2000,7 +2117,7 @@ public struct MainView: View {
                             Text(isEditActive ? "DONE" : "EDIT")
                                 .font(.system(size: 15, weight: .medium))
                                 .foregroundColor(isEditActive ? .white : Color(white: 0.78))
-                                .frame(width: 69, height: 67)
+                                .frame(width: metrics.scaled(69), height: metrics.transportHeight)
                                 .background(boxBackground)
                                 .cornerRadius(4)
                                 .overlay(
@@ -2009,7 +2126,7 @@ public struct MainView: View {
                                 )
                         }
                         .buttonStyle(.plain)
-                        .frame(width: 69, height: 67)
+                        .frame(width: metrics.scaled(69), height: metrics.transportHeight)
                         .help("Toggle Edit Menu Drawer")
                         
                         // Setlist Menu Button (MultiTracks Playback Style)
@@ -2037,7 +2154,7 @@ public struct MainView: View {
                                             .offset(x: 5, y: -4)
                                     }
                                 }
-                                .frame(width: 69, height: 67)
+                                .frame(width: metrics.scaled(69), height: metrics.transportHeight)
                                 .background(isSetlistMenuOpen ? Color(red: 0.20, green: 0.75, blue: 0.95).opacity(0.35) : boxBackground)
                                 .cornerRadius(4)
                                 .overlay(
@@ -2046,7 +2163,7 @@ public struct MainView: View {
                                 )
                         }
                         .buttonStyle(.plain)
-                        .frame(width: 69, height: 67)
+                        .frame(width: metrics.scaled(69), height: metrics.transportHeight)
                         .help(engine.isSavingSession ? "Saving setlist..." : "Setlists Menu")
                         .popover(isPresented: $isSetlistMenuOpen, arrowEdge: .bottom) {
                             SetlistMenuPopoverView(engine: engine) {
@@ -2069,7 +2186,7 @@ public struct MainView: View {
                                             .offset(x: 5, y: -4)
                                     }
                                 }
-                                .frame(width: 69, height: 67)
+                                .frame(width: metrics.scaled(69), height: metrics.transportHeight)
                                 .background(isSettingsMenuOpen ? Color(red: 0.20, green: 0.75, blue: 0.95).opacity(0.35) : boxBackground)
                                 .cornerRadius(4)
                                 .overlay(
@@ -2078,7 +2195,7 @@ public struct MainView: View {
                                 )
                         }
                         .buttonStyle(.plain)
-                        .frame(width: 69, height: 67)
+                        .frame(width: metrics.scaled(69), height: metrics.transportHeight)
                         .contentShape(Rectangle())
                         .help("Settings Menu")
                         .popover(isPresented: $isSettingsMenuOpen, arrowEdge: .bottom) {
@@ -2123,12 +2240,12 @@ public struct MainView: View {
     
     // MARK: - Tier 2: Setlist Song Carousel Row
     
-    private var setlistSongCarouselView: some View {
+    private func setlistSongCarouselView(metrics: ConsoleLayoutMetrics) -> some View {
         Group {
             if engine.isEditMIDIMappingMode || engine.isEditKeyboardMappingMode {
                 midiMappingSongCarouselView
             } else {
-                normalSetlistSongCarouselView
+                normalSetlistSongCarouselView(metrics: metrics)
             }
         }
     }
@@ -2181,11 +2298,12 @@ public struct MainView: View {
         .background(Color(red: 0.11, green: 0.12, blue: 0.13))
     }
     
-    private var normalSetlistSongCarouselView: some View {
+    private func normalSetlistSongCarouselView(metrics: ConsoleLayoutMetrics) -> some View {
         let isEditingSetlistSongMap = engine.isSetlistSongMapEditingActive
-        let cardGap: CGFloat = 12.0
-        let cardWidth: CGFloat = 226.0
-        let cardStride: CGFloat = cardWidth + cardGap
+        let cardGap: CGFloat = metrics.cardGap
+        let cardWidth: CGFloat = metrics.cardWidth
+        let cardHeight: CGFloat = metrics.cardHeight
+        let cardStride: CGFloat = metrics.cardStride
         let horizontalOuterPadding: CGFloat = 16.0
         let rightTransitionAllowance: CGFloat = 26.0 // 20pt transition pill overhang + 6pt breathing room
         
@@ -2208,11 +2326,11 @@ public struct MainView: View {
                             .cornerRadius(8)
                             .padding(.top, 16)
                         } else {
-                            // Blank Session Carousel: + Add a Song card followed by 5 placeholder slots
-                            addSongCardView
+                            // Blank Session Carousel: + Add a Song card followed by placeholder slots filling the width
+                            addSongCardView(metrics: metrics)
                             
-                            ForEach(0..<5, id: \.self) { _ in
-                                placeholderSongSlotView
+                            ForEach(0..<max(5, metrics.minVisibleSetlistSlots - 1), id: \.self) { _ in
+                                placeholderSongSlotView(metrics: metrics)
                             }
                         }
                     } else {
@@ -2221,11 +2339,29 @@ public struct MainView: View {
                             let isActive = (index == engine.currentSongIndex)
                             let transposeProgForSong = engine.transposeProgressBySong[song.id]
                             let isTransposingThisSong = (transposeProgForSong != nil) || (engine.isTransposing && (engine.transposingSongId == song.id || (engine.transposingSongId == nil && isActive)))
+                            let transferState = engine.songCloudTransferStates[song.id]
                             let downloadProgForSong = engine.downloadingSongProgress[song.id]
-                            let isDownloadingThisSong = (downloadProgForSong != nil) && !isTransposingThisSong
-                            let activeOverlayProgress: Double = isTransposingThisSong
+                            let isActiveDownload = ((transferState?.isActive == true) || (downloadProgForSong != nil)) && !isTransposingThisSong
+                            let isStoppedDownload: Bool = {
+                                guard !isTransposingThisSong, let st = transferState else { return false }
+                                switch st {
+                                case .cancelled, .failed: return true
+                                default: return false
+                                }
+                            }()
+                            let isDownloadingThisSong = isActiveDownload
+                            let activeOverlayProgress: Double? = isTransposingThisSong
                                 ? Double(transposeProgForSong ?? engine.transposeProgress)
-                                : (downloadProgForSong ?? 0.0)
+                                : (transferState?.progressValue ?? downloadProgForSong)
+                            let downloadStatusLabel = transferState?.label ?? "Downloading..."
+                            let isFailedDownload: Bool = {
+                                if case .failed = transferState { return true }
+                                return false
+                            }()
+                            let failedTooltipMessage: String = {
+                                if case .failed(_, let msg) = transferState { return msg }
+                                return "Download cancelled. Click to retry."
+                            }()
                             
                             VStack(alignment: .leading, spacing: 6) {
                                 // Album Art Card
@@ -2234,80 +2370,121 @@ public struct MainView: View {
                                         Image(nsImage: img)
                                             .resizable()
                                             .scaledToFill()
-                                            .frame(width: cardWidth, height: 120)
+                                            .frame(width: cardWidth, height: cardHeight)
                                             .clipped()
                                             .cornerRadius(4)
                                     } else {
                                         RoundedRectangle(cornerRadius: 4)
                                             .fill(coverGradient(for: index))
-                                            .frame(width: cardWidth, height: 120)
+                                            .frame(width: cardWidth, height: cardHeight)
                                     }
 
                                     if !isActive {
                                         RoundedRectangle(cornerRadius: 4)
                                             .fill(Color.black.opacity(0.42))
-                                            .frame(width: cardWidth, height: 120)
+                                            .frame(width: cardWidth, height: cardHeight)
                                             .allowsHitTesting(false)
                                     }
                                     
-                                    if isTransposingThisSong || isDownloadingThisSong {
+                                    if isTransposingThisSong || isDownloadingThisSong || isStoppedDownload {
                                         VStack(spacing: 0) {
                                             Spacer()
                                             
                                             VStack(spacing: 5) {
-                                                HStack(spacing: 5) {
-                                                    Image(systemName: isDownloadingThisSong ? "icloud.and.arrow.down" : (song.isTempoShifted && song.transposeSemitones == 0 ? "metronome.fill" : "music.note"))
-                                                        .font(.system(size: 9.5, weight: .bold))
-                                                        .foregroundColor(Color(red: 0.20, green: 0.75, blue: 0.95))
-                                                    Text(
-                                                        isDownloadingThisSong
-                                                            ? "Downloading..."
-                                                            : ((song.transposeSemitones != 0 && song.isTempoShifted)
-                                                                ? "Key & Tempo..."
-                                                                : (song.isTempoShifted ? "Tempo..." : "Transposing..."))
-                                                    )
-                                                        .font(.system(size: 10, weight: .semibold))
-                                                        .foregroundColor(.white)
-                                                    Spacer()
-                                                    Text("\(Int(activeOverlayProgress * 100))%")
-                                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                                        .foregroundColor(Color(red: 0.20, green: 0.75, blue: 0.95))
-                                                    if isDownloadingThisSong {
+                                                if isStoppedDownload {
+                                                    HStack(spacing: 5) {
+                                                        Image(systemName: isFailedDownload ? "exclamationmark.triangle.fill" : "icloud.slash")
+                                                            .font(.system(size: 9.5, weight: .bold))
+                                                            .foregroundColor(isFailedDownload ? Color(red: 0.98, green: 0.62, blue: 0.22) : Color(white: 0.72))
+                                                        Text(downloadStatusLabel)
+                                                            .font(.system(size: 10, weight: .semibold))
+                                                            .foregroundColor(.white)
+                                                            .lineLimit(1)
+                                                        Spacer()
                                                         Button(action: {
-                                                            engine.cancelSongDownload(songId: song.id)
+                                                            engine.retrySongDownload(songId: song.id)
                                                         }) {
-                                                            Image(systemName: "xmark.circle.fill")
-                                                                .font(.system(size: 12))
-                                                                .foregroundColor(Color(white: 0.75))
+                                                            HStack(spacing: 3) {
+                                                                Image(systemName: "arrow.clockwise")
+                                                                    .font(.system(size: 9, weight: .bold))
+                                                                Text("Retry")
+                                                                    .font(.system(size: 9.5, weight: .bold))
+                                                            }
+                                                            .foregroundColor(.white)
+                                                            .padding(.horizontal, 6)
+                                                            .padding(.vertical, 2)
+                                                            .background(
+                                                                RoundedRectangle(cornerRadius: 3)
+                                                                    .fill(Color(red: 0.20, green: 0.75, blue: 0.95).opacity(0.85))
+                                                            )
                                                         }
                                                         .buttonStyle(.plain)
-                                                        .help("Stop downloading this song")
+                                                        .help(failedTooltipMessage)
                                                     }
-                                                }
-                                                .padding(.horizontal, 8)
-                                                
-                                                GeometryReader { barGeo in
-                                                    ZStack(alignment: .leading) {
-                                                        RoundedRectangle(cornerRadius: 2.5)
-                                                            .fill(Color(white: 0.25))
-                                                            .frame(height: 5)
-                                                        
-                                                        RoundedRectangle(cornerRadius: 2.5)
-                                                            .fill(
-                                                                LinearGradient(
-                                                                    gradient: Gradient(colors: [
-                                                                        Color(red: 0.20, green: 0.75, blue: 0.95),
-                                                                        Color(red: 0.35, green: 0.90, blue: 0.75)
-                                                                    ]),
-                                                                    startPoint: .leading,
-                                                                    endPoint: .trailing
-                                                                )
-                                                            )
-                                                            .frame(width: max(0, barGeo.size.width * CGFloat(min(1.0, max(0.0, activeOverlayProgress)))), height: 5)
+                                                    .padding(.horizontal, 8)
+                                                } else {
+                                                    HStack(spacing: 5) {
+                                                        Image(systemName: isDownloadingThisSong ? "icloud.and.arrow.down" : (song.isTempoShifted && song.transposeSemitones == 0 ? "metronome.fill" : "music.note"))
+                                                            .font(.system(size: 9.5, weight: .bold))
+                                                            .foregroundColor(Color(red: 0.20, green: 0.75, blue: 0.95))
+                                                        Text(
+                                                            isDownloadingThisSong
+                                                                ? downloadStatusLabel
+                                                                : ((song.transposeSemitones != 0 && song.isTempoShifted)
+                                                                    ? "Key & Tempo..."
+                                                                    : (song.isTempoShifted ? "Tempo..." : "Transposing..."))
+                                                        )
+                                                            .font(.system(size: 10, weight: .semibold))
+                                                            .foregroundColor(.white)
+                                                        Spacer()
+                                                        if let prog = activeOverlayProgress {
+                                                            Text("\(Int(prog * 100))%")
+                                                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                                                .foregroundColor(Color(red: 0.20, green: 0.75, blue: 0.95))
+                                                        }
+                                                        if isDownloadingThisSong {
+                                                            Button(action: {
+                                                                engine.cancelSongDownload(songId: song.id)
+                                                            }) {
+                                                                Image(systemName: "xmark.circle.fill")
+                                                                    .font(.system(size: 12))
+                                                                    .foregroundColor(Color(white: 0.75))
+                                                            }
+                                                            .buttonStyle(.plain)
+                                                            .help("Stop downloading this song")
+                                                        }
                                                     }
+                                                    .padding(.horizontal, 8)
+                                                    
+                                                    GeometryReader { barGeo in
+                                                        ZStack(alignment: .leading) {
+                                                            RoundedRectangle(cornerRadius: 2.5)
+                                                                .fill(Color(white: 0.25))
+                                                                .frame(height: 5)
+                                                            
+                                                            if let prog = activeOverlayProgress {
+                                                                RoundedRectangle(cornerRadius: 2.5)
+                                                                    .fill(
+                                                                        LinearGradient(
+                                                                            gradient: Gradient(colors: [
+                                                                                Color(red: 0.20, green: 0.75, blue: 0.95),
+                                                                                Color(red: 0.35, green: 0.90, blue: 0.75)
+                                                                            ]),
+                                                                            startPoint: .leading,
+                                                                            endPoint: .trailing
+                                                                        )
+                                                                    )
+                                                                    .frame(width: max(0, barGeo.size.width * CGFloat(min(1.0, max(0.0, prog)))), height: 5)
+                                                            } else {
+                                                                RoundedRectangle(cornerRadius: 2.5)
+                                                                    .fill(Color(red: 0.20, green: 0.75, blue: 0.95).opacity(0.65))
+                                                                    .frame(width: barGeo.size.width * 0.4, height: 5)
+                                                            }
+                                                        }
+                                                    }
+                                                    .frame(height: 5)
+                                                    .padding(.horizontal, 8)
                                                 }
-                                                .frame(height: 5)
-                                                .padding(.horizontal, 8)
                                             }
                                             .padding(.vertical, 7)
                                             .background(
@@ -2315,7 +2492,7 @@ public struct MainView: View {
                                                     .fill(Color.black.opacity(0.85))
                                             )
                                         }
-                                        .frame(width: cardWidth, height: 120)
+                                        .frame(width: cardWidth, height: cardHeight)
                                         .transition(.opacity)
                                     }
                                     
@@ -2380,10 +2557,10 @@ public struct MainView: View {
                                                 Spacer()
                                             }
                                         }
-                                        .frame(width: cardWidth, height: 120)
+                                        .frame(width: cardWidth, height: cardHeight)
                                     }
                                 }
-                                .frame(width: cardWidth, height: 120)
+                                .frame(width: cardWidth, height: cardHeight)
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 4)
                                         .stroke(isActive ? Color(white: 0.82) : Color.clear, lineWidth: 1.4)
@@ -2407,20 +2584,20 @@ public struct MainView: View {
                                     
                                     HStack(spacing: 4) {
                                         Text(song.title)
-                                            .font(.system(size: 16, weight: isActive ? .bold : .semibold))
+                                            .font(.system(size: metrics.cardTitleFontSize, weight: isActive ? .bold : .semibold))
                                             .foregroundColor(isActive ? .white : Color(white: 0.55))
                                             .lineLimit(1)
                                             .truncationMode(.tail)
                                         if !song.effectiveKey.isEmpty {
                                             Text("(\(song.effectiveKey))")
-                                                .font(.system(size: 16, weight: isActive ? .bold : .semibold))
+                                                .font(.system(size: metrics.cardTitleFontSize, weight: isActive ? .bold : .semibold))
                                                 .foregroundColor(isActive ? .white : Color(white: 0.55))
                                                 .fixedSize(horizontal: true, vertical: false)
                                         }
                                     }
-                                    .frame(maxWidth: 210, alignment: .leading)
+                                    .frame(maxWidth: max(120, cardWidth - metrics.scaled(16)), alignment: .leading)
                                 }
-                                .frame(height: 24)
+                                .frame(height: metrics.cardTitleHeight)
                             }
                             .contentShape(Rectangle())
                             .onTapGesture {
@@ -2457,12 +2634,12 @@ public struct MainView: View {
                         
                         // Fill remaining carousel slots with placeholder cards; in edit mode, the first empty card becomes "+ Add a Song"
                         let occupiedSlots = engine.currentSetlist.songs.count
-                        let placeholderCount = max(2, 6 - occupiedSlots)
+                        let placeholderCount = max(2, metrics.minVisibleSetlistSlots - occupiedSlots)
                         ForEach(0..<placeholderCount, id: \.self) { placeholderIdx in
                             if placeholderIdx == 0 && isEditingSetlistSongMap {
-                                addSongCardView
+                                addSongCardView(metrics: metrics)
                             } else {
-                                placeholderSongSlotView
+                                placeholderSongSlotView(metrics: metrics)
                             }
                         }
                     }
@@ -2482,7 +2659,7 @@ public struct MainView: View {
                                 }
                             }()
                             
-                            let badgeSize: CGFloat = 28.0
+                            let badgeSize: CGFloat = metrics.transitionBadgeSize
                             let leadingSpacer: CGFloat = (index == 0)
                                 ? (cardWidth + (cardGap - badgeSize) / 2.0)
                                 : (cardStride - badgeSize)
@@ -2704,22 +2881,192 @@ public struct MainView: View {
         )
     }
 
-    private var placeholderSongSlotView: some View {
+    private func placeholderSongSlotView(metrics: ConsoleLayoutMetrics) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             RoundedRectangle(cornerRadius: 4)
                 .fill(Color(white: 0.16))
-                .frame(width: 226, height: 120)
+                .frame(width: metrics.cardWidth, height: metrics.cardHeight)
             
             RoundedRectangle(cornerRadius: 3)
                 .fill(Color(white: 0.16))
-                .frame(width: 176, height: 16)
+                .frame(width: max(100, metrics.cardWidth - metrics.scaled(50)), height: metrics.scaled(16))
         }
     }
     
     // MARK: - Bottom-Right Edit Menu Drawer (MultiTracks Playback Style)
     
+    private var visibleEditDrawerItems: [MultitrackAudioEngine.EditDrawerItem] {
+        MultitrackAudioEngine.EditDrawerItem.allCases.filter { item in
+            if item == .proPresenter {
+                return proPresenterClient.isEnabled
+            }
+            return true
+        }
+    }
+
+    private var proPresenterCuesActionsPopover: some View {
+        let selectedCue = engine.currentSong.proPresenterCues.first(where: { $0.id == engine.selectedProPresenterCueId })
+        let hasAny = !engine.currentSong.proPresenterCues.isEmpty
+        let playheadTime = engine.transportPosition.currentTime
+        let activeSection = engine.currentSong.sections.first(where: { playheadTime >= $0.startTime && playheadTime < $0.endTime })
+            ?? engine.currentSong.sections.first
+        let hasClipboard = !(engine.copiedProPresenterCuesClipboard ?? []).isEmpty
+
+        return VStack(alignment: .leading, spacing: 0) {
+            Button(action: {
+                isTopLeftProPresenterCuesMenuOpen = false
+                if let selId = selectedCue?.id {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                        engine.requestedEditProPresenterCueId = selId
+                    }
+                }
+            }) {
+                HStack {
+                    Text("Edit ProPresenter Cue")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(selectedCue != nil ? .white : Color(white: 0.45))
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(selectedCue == nil)
+
+            Divider().background(Color(white: 0.22))
+
+            Button(action: {
+                isTopLeftProPresenterCuesMenuOpen = false
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    engine.isNudgingProPresenterCue = true
+                }
+            }) {
+                HStack {
+                    Text("Nudge ProPresenter Cue")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(selectedCue != nil ? .white : Color(white: 0.45))
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(selectedCue == nil)
+
+            Divider().background(Color(white: 0.22))
+
+            Button(action: {
+                isTopLeftProPresenterCuesMenuOpen = false
+                if let cue = selectedCue {
+                    proPresenterClient.fire(cue: cue, songTarget: engine.currentSong.proPresenterTarget, kind: .manualTest)
+                }
+            }) {
+                HStack {
+                    Text("Test ProPresenter Cue")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(selectedCue != nil ? Color(red: 0.22, green: 0.78, blue: 0.92) : Color(white: 0.45))
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(selectedCue == nil)
+
+            Divider().background(Color(white: 0.22))
+
+            Button(action: {
+                isTopLeftProPresenterCuesMenuOpen = false
+                if let sec = activeSection {
+                    engine.copyProPresenterCues(from: sec)
+                }
+            }) {
+                HStack {
+                    Text("Copy Section Cues")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(activeSection != nil ? .white : Color(white: 0.45))
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(activeSection == nil)
+
+            Divider().background(Color(white: 0.22))
+
+            Button(action: {
+                isTopLeftProPresenterCuesMenuOpen = false
+                if let sec = activeSection {
+                    engine.pasteProPresenterCues(to: sec)
+                }
+            }) {
+                HStack {
+                    Text("Paste Section Cues")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(hasClipboard && activeSection != nil ? .white : Color(white: 0.45))
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!hasClipboard || activeSection == nil)
+
+            Divider().background(Color(white: 0.22))
+
+            Button(action: {
+                isTopLeftProPresenterCuesMenuOpen = false
+                if let cue = selectedCue {
+                    engine.removeProPresenterCue(id: cue.id)
+                }
+            }) {
+                HStack {
+                    Text("Delete ProPresenter Cue")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(selectedCue != nil ? Color(red: 0.98, green: 0.24, blue: 0.28) : Color(white: 0.45))
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(selectedCue == nil)
+
+            Divider().background(Color(white: 0.22))
+
+            Button(action: {
+                isTopLeftProPresenterCuesMenuOpen = false
+                isShowingDeleteAllProPresenterCuesAlert = true
+            }) {
+                HStack {
+                    Text("Delete All ProPresenter Cues")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(hasAny ? Color(red: 0.98, green: 0.24, blue: 0.28) : Color(white: 0.45))
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!hasAny)
+        }
+        .frame(width: 230)
+        .background(Color(red: 0.12, green: 0.12, blue: 0.13))
+    }
+
     private var editBottomDrawerView: some View {
-        HStack(spacing: 8) {
+        let items = visibleEditDrawerItems
+        let pillHPad: CGFloat = items.count >= 9 ? 11 : 14
+
+        return HStack(spacing: 8) {
             // Left Collapse Chevron '>' Button
             Button(action: {
                 withAnimation(.spring(response: 0.35, dampingFraction: 0.82)) {
@@ -2734,28 +3081,13 @@ public struct MainView: View {
             }
             .buttonStyle(.plain)
             .help("Hide Edit Drawer")
-            
-            ForEach(MultitrackAudioEngine.EditDrawerItem.allCases, id: \.self) { item in
-                let isSelected = (engine.selectedEditDrawerItem == item)
-                
-                Button(action: {
-                    withAnimation(.easeInOut(duration: 0.15)) {
-                        engine.selectEditDrawerItem(item)
-                    }
-                }) {
-                    Text(item.rawValue)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 14)
-                        .frame(height: 33)
-                        .background(Color(white: 0.16))
-                        .cornerRadius(5)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 5)
-                                .stroke(isSelected ? Color.white.opacity(0.85) : Color.clear, lineWidth: 1.2)
-                        )
+
+            ViewThatFits(in: .horizontal) {
+                editDrawerPillsRow(items: items, pillHPad: pillHPad)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    editDrawerPillsRow(items: items, pillHPad: pillHPad)
                 }
-                .buttonStyle(.plain)
+                .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(.horizontal, 14)
@@ -2767,11 +3099,48 @@ public struct MainView: View {
                 .stroke(Color.black.opacity(0.8), lineWidth: 1)
         )
         .shadow(color: Color.black.opacity(0.65), radius: 8, x: 0, y: 2)
+        .alert("Delete All ProPresenter Cues?", isPresented: $isShowingDeleteAllProPresenterCuesAlert) {
+            Button("Cancel", role: .cancel) {}
+            Button("Delete All", role: .destructive) {
+                engine.clearAllProPresenterCues()
+            }
+        } message: {
+            Text("This removes all ProPresenter API cues from \"\(engine.currentSong.title)\".")
+        }
+    }
+
+    private func editDrawerPillsRow(items: [MultitrackAudioEngine.EditDrawerItem], pillHPad: CGFloat) -> some View {
+        HStack(spacing: 8) {
+            ForEach(items, id: \.self) { item in
+                let isSelected = (engine.selectedEditDrawerItem == item)
+
+                Button(action: {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        engine.selectEditDrawerItem(item)
+                    }
+                }) {
+                    Text(item.rawValue)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, pillHPad)
+                        .frame(height: 33)
+                        .background(Color(white: 0.16))
+                        .cornerRadius(5)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 5)
+                                .stroke(isSelected ? Color.white.opacity(0.85) : Color.clear, lineWidth: 1.2)
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+        }
     }
     
     // MARK: - Add a Song Card View
     
-    private var addSongCardView: some View {
+    private func addSongCardView(metrics: ConsoleLayoutMetrics) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Button(action: {
                 isSongLibraryBrowserPresented = true
@@ -2779,22 +3148,22 @@ public struct MainView: View {
                 ZStack {
                     RoundedRectangle(cornerRadius: 4)
                         .fill(Color(white: 0.16))
-                        .frame(width: 226, height: 120)
+                        .frame(width: metrics.cardWidth, height: metrics.cardHeight)
                     
                     VStack(spacing: 8) {
                         Image(systemName: "plus")
-                            .font(.system(size: 22, weight: .semibold))
+                            .font(.system(size: metrics.scaledFont(22), weight: .semibold))
                             .foregroundColor(.white)
                         
                         Text("Add a Song")
-                            .font(.system(size: 13, weight: .bold))
+                            .font(.system(size: metrics.scaledFont(13), weight: .bold))
                             .foregroundColor(.white)
                     }
                 }
                 .contentShape(RoundedRectangle(cornerRadius: 4))
             }
             .buttonStyle(.plain)
-            .frame(width: 226, height: 120)
+            .frame(width: metrics.cardWidth, height: metrics.cardHeight)
             .help("Add a Song, Click & Pad, or Import")
             .modifier(DynamicSidePopover(
                 isPresented: $isSongLibraryBrowserPresented,
@@ -3658,6 +4027,7 @@ struct TrackDropDelegate: DropDelegate {
 // MARK: - Isolated High-Frequency Transport Subviews (Prevents Re-Evaluating 26+ Channel Strips)
 
 private struct LiveBPMTimeSigView: View {
+    @Environment(\.consoleLayoutMetrics) private var layout
     @ObservedObject var clock: TransportDisplayClockModel
     let baseBPM: Double
     let hasTempoEvents: Bool
@@ -3691,7 +4061,7 @@ private struct LiveBPMTimeSigView: View {
         }()
         let isTempoEventShift = (isPlaying || hasTempoEvents) && abs(displayedBPM - baseBPM) >= 0.5
         let bpmStr = formattedBPM(displayedBPM)
-        let fontSize: CGFloat = 17
+        let fontSize: CGFloat = layout.scaledFont(17)
         
         VStack(spacing: 2) {
             Text(bpmStr)
@@ -3702,23 +4072,24 @@ private struct LiveBPMTimeSigView: View {
             
             Rectangle()
                 .fill(Color(white: 0.45))
-                .frame(width: 35, height: 1.2)
+                .frame(width: layout.scaled(35), height: 1.2)
             
             let dispNum = clock.position.currentTimeSignatureNumerator > 0 ? clock.position.currentTimeSignatureNumerator : timeSignatureNumerator
             let dispDen = clock.position.currentTimeSignatureDenominator > 0 ? clock.position.currentTimeSignatureDenominator : timeSignatureDenominator
             Text("\(dispNum)/\(dispDen)")
-                .font(.system(size: 15, weight: .bold))
+                .font(.system(size: layout.scaledFont(15), weight: .bold))
                 .foregroundColor(
                     (dispNum != timeSignatureNumerator || dispDen != timeSignatureDenominator)
                     ? Color(red: 0.30, green: 0.88, blue: 0.98)
                     : .white
                 )
         }
-        .frame(width: 60, height: 67)
+        .frame(width: layout.scaled(60), height: layout.transportHeight)
     }
 }
 
 private struct LiveTransportTimeCardView: View {
+    @Environment(\.consoleLayoutMetrics) private var layout
     @ObservedObject var clock: TransportDisplayClockModel
     let boxBackground: Color
     let boxBorder: Color
@@ -3726,14 +4097,14 @@ private struct LiveTransportTimeCardView: View {
     var body: some View {
         VStack(alignment: .center, spacing: 2) {
             Text(clock.position.formattedCurrentTime)
-                .font(.system(size: 23, weight: .regular, design: .monospaced))
+                .font(.system(size: layout.scaledFont(23), weight: .regular, design: .monospaced))
                 .foregroundColor(.white)
             
             Text("\(clock.position.formattedShortTime) / \(clock.position.formattedDuration)")
-                .font(.system(size: 13, weight: .regular, design: .monospaced))
+                .font(.system(size: layout.scaledFont(13), weight: .regular, design: .monospaced))
                 .foregroundColor(Color(white: 0.60))
         }
-        .frame(width: 114, height: 67)
+        .frame(width: layout.scaled(114), height: layout.transportHeight)
         .background(boxBackground)
         .cornerRadius(4)
         .overlay(

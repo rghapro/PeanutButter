@@ -336,6 +336,10 @@ extension MultitrackAudioEngine {
         }
 
         currentSong = snapshot.currentSong
+        if let selId = selectedProPresenterCueId,
+           !currentSong.proPresenterCues.contains(where: { $0.id == selId }) {
+            selectedProPresenterCueId = nil
+        }
         if currentSongIndex >= 0 && currentSongIndex < currentSetlist.songs.count &&
            currentSetlist.songs[currentSongIndex].id == snapshot.currentSong.id {
             currentSetlist.songs[currentSongIndex] = snapshot.currentSong
@@ -1111,7 +1115,13 @@ extension MultitrackAudioEngine {
     }
 
     func songNeedsBufferHydration(_ song: Song) -> (needsPristine: Bool, needsTransposedDisk: Bool) {
-        if downloadingSongProgress[song.id] != nil {
+        if let state = songCloudTransferStates[song.id] {
+            if case .decoding = state {
+                // Allow active-song RAM decode after background unpack finishes
+            } else {
+                return (false, false)
+            }
+        } else if downloadingSongProgress[song.id] != nil {
             return (false, false)
         }
 
@@ -1152,7 +1162,8 @@ extension MultitrackAudioEngine {
                     bpm: song.bpm,
                     originalBPM: song.originalBPM,
                     keyChangeSignature: song.pitchKeyChangeSignature,
-                    trackIds: targetTrackIds
+                    trackIds: targetTrackIds,
+                    sampleRateHz: Int(getCanonicalProcessingFormat().sampleRate.rounded())
                 )
             }
         } else {
@@ -1478,6 +1489,9 @@ extension MultitrackAudioEngine {
         let need = songNeedsBufferHydration(song)
         guard need.needsPristine || need.needsTransposedDisk else {
             hydratingSongIds.remove(song.id)
+            if case .decoding = songCloudTransferStates[song.id] {
+                setSongCloudTransferState(nil, for: song.id)
+            }
             return
         }
 
@@ -1506,7 +1520,8 @@ extension MultitrackAudioEngine {
                 bpm: song.bpm,
                 originalBPM: song.originalBPM,
                 keyChangeSignature: song.pitchKeyChangeSignature,
-                trackIds: transformTrackIds
+                trackIds: transformTrackIds,
+                sampleRateHz: Int(getCanonicalProcessingFormat().sampleRate.rounded())
             )
         }()
         let request = buildSongHydrationRequest(
@@ -1788,6 +1803,9 @@ extension MultitrackAudioEngine {
             }
         }
         hydratingSongIds.remove(song.id)
+        if case .decoding = songCloudTransferStates[song.id] {
+            setSongCloudTransferState(nil, for: song.id)
+        }
 
         if isActiveSong {
             var newPristine: [UUID: AVAudioPCMBuffer] = [:]

@@ -7,6 +7,15 @@ import CRubberBand
 /// Renders offline with zero real-time AudioUnit CPU overhead during live playback.
 public enum AudioPitchRenderer {
     
+    private final class ProgressCallbackBox {
+        let handler: (Double) -> Bool
+        var wasCancelled: Bool = false
+
+        init(_ handler: @escaping (Double) -> Bool) {
+            self.handler = handler
+        }
+    }
+
     /// Pre-renders an audio buffer pitch-shifted by integer semitones (-12 to +12) and/or time-stretched by `tempoScale` (`targetBPM / originalBPM`), with optional formant preservation/shift.
     public static func renderPitchShiftedBuffer(
         sourceBuffer: AVAudioPCMBuffer,
@@ -14,7 +23,8 @@ public enum AudioPitchRenderer {
         tonalityLimitHz: Double = 8000.0,
         formantSemitones: Double = 0.0,
         compensateFormants: Bool = false,
-        tempoScale: Double = 1.0
+        tempoScale: Double = 1.0,
+        onProgressAndShouldContinue: ((Double) -> Bool)? = nil
     ) throws -> AVAudioPCMBuffer {
         try renderPitchShiftedBuffer(
             sourceBuffer: sourceBuffer,
@@ -22,7 +32,8 @@ public enum AudioPitchRenderer {
             tonalityLimitHz: tonalityLimitHz,
             formantSemitones: formantSemitones,
             compensateFormants: compensateFormants,
-            tempoScale: tempoScale
+            tempoScale: tempoScale,
+            onProgressAndShouldContinue: onProgressAndShouldContinue
         )
     }
     
@@ -33,10 +44,14 @@ public enum AudioPitchRenderer {
         tonalityLimitHz: Double = 8000.0,
         formantSemitones: Double = 0.0,
         compensateFormants: Bool = false,
-        tempoScale: Double = 1.0
+        tempoScale: Double = 1.0,
+        onProgressAndShouldContinue: ((Double) -> Bool)? = nil
     ) throws -> AVAudioPCMBuffer {
         let safeTempoScale = (tempoScale.isFinite && tempoScale > 0.0) ? max(0.1, min(4.0, tempoScale)) : 1.0
         guard abs(semitones) > 1e-6 || abs(formantSemitones) > 1e-6 || abs(safeTempoScale - 1.0) > 1e-6 else {
+            if let cb = onProgressAndShouldContinue, !cb(1.0) {
+                throw CancellationError()
+            }
             return sourceBuffer
         }
         
@@ -130,6 +145,9 @@ public enum AudioPitchRenderer {
             }
         }
         guard let firstB = firstActiveBlock else {
+            if let cb = onProgressAndShouldContinue, !cb(1.0) {
+                throw CancellationError()
+            }
             return outputBuffer
         }
 
@@ -166,20 +184,59 @@ public enum AudioPitchRenderer {
             outputPtrs[ch] = dstChannelData[ch].advanced(by: outStart)
         }
         
-        let success = inputPtrs.withUnsafeBufferPointer { inBuf in
-            outputPtrs.withUnsafeMutableBufferPointer { outBuf in
-                return rubberband_r3_process_exact(
-                    inBuf.baseAddress,
-                    activeInFrames,
-                    outBuf.baseAddress,
-                    activeOutFrames,
-                    Int32(processChannels),
-                    format.sampleRate,
-                    semitones,
-                    formantSemitones,
-                    compensateFormants
-                )
+        let progressBox = onProgressAndShouldContinue.map(ProgressCallbackBox.init)
+        let success: Bool
+        if let box = progressBox {
+            let trampoline: rubberband_progress_fn = { context, completed, total in
+                guard let context = context else { return true }
+                let cbBox = Unmanaged<ProgressCallbackBox>.fromOpaque(context).takeUnretainedValue()
+                let frac = total > 0 ? min(1.0, max(0.0, Double(completed) / Double(total))) : 1.0
+                if !cbBox.handler(frac) {
+                    cbBox.wasCancelled = true
+                    return false
+                }
+                return true
             }
+            success = withExtendedLifetime(box) {
+                let rawCtx = Unmanaged.passUnretained(box).toOpaque()
+                return inputPtrs.withUnsafeBufferPointer { inBuf in
+                    outputPtrs.withUnsafeMutableBufferPointer { outBuf in
+                        rubberband_r3_process_exact_with_progress(
+                            inBuf.baseAddress,
+                            activeInFrames,
+                            outBuf.baseAddress,
+                            activeOutFrames,
+                            Int32(processChannels),
+                            format.sampleRate,
+                            semitones,
+                            formantSemitones,
+                            compensateFormants,
+                            trampoline,
+                            rawCtx
+                        )
+                    }
+                }
+            }
+        } else {
+            success = inputPtrs.withUnsafeBufferPointer { inBuf in
+                outputPtrs.withUnsafeMutableBufferPointer { outBuf in
+                    rubberband_r3_process_exact(
+                        inBuf.baseAddress,
+                        activeInFrames,
+                        outBuf.baseAddress,
+                        activeOutFrames,
+                        Int32(processChannels),
+                        format.sampleRate,
+                        semitones,
+                        formantSemitones,
+                        compensateFormants
+                    )
+                }
+            }
+        }
+
+        if progressBox?.wasCancelled == true {
+            throw CancellationError()
         }
 
         if success && isMono {
@@ -208,11 +265,15 @@ public enum AudioPitchRenderer {
         segments: [(startTime: TimeInterval, endTime: TimeInterval, semitones: Int)],
         tonalityLimitHz: Double = 8000.0,
         compensateFormants: Bool = false,
-        tempoScale: Double = 1.0
+        tempoScale: Double = 1.0,
+        onProgressAndShouldContinue: ((Double) -> Bool)? = nil
     ) throws -> AVAudioPCMBuffer {
         let totalFrames = Int(sourceBuffer.frameLength)
         let sampleRate = sourceBuffer.format.sampleRate
         guard totalFrames > 0, sampleRate > 0, !segments.isEmpty else {
+            if let cb = onProgressAndShouldContinue, !cb(1.0) {
+                throw CancellationError()
+            }
             return sourceBuffer
         }
 
@@ -223,7 +284,8 @@ public enum AudioPitchRenderer {
                 tonalityLimitHz: tonalityLimitHz,
                 formantSemitones: 0.0,
                 compensateFormants: compensateFormants,
-                tempoScale: tempoScale
+                tempoScale: tempoScale,
+                onProgressAndShouldContinue: onProgressAndShouldContinue
             )
         }
 
@@ -289,8 +351,26 @@ public enum AudioPitchRenderer {
         let overlapMarginIn = min(Int(0.030 * sampleRate), 2048)
         let overlapMarginOut = min(Int((Double(overlapMarginIn) / safeTempoScale).rounded()), 2048)
 
+        let segmentsTotalFrames: Double = {
+            var sum = 0
+            for (idx, seg) in segments.enumerated() {
+                let isFirst = (idx == 0)
+                let isLast = (idx == segments.count - 1)
+                let nomInStart = max(0, min(totalFrames, Int((seg.startTime * sampleRate).rounded())))
+                let nomInEnd = isLast ? totalFrames : max(nomInStart + 1, min(totalFrames, Int((seg.endTime * sampleRate).rounded())))
+                let sliceInStart = isFirst ? 0 : max(0, nomInStart - overlapMarginIn)
+                let sliceInEnd = isLast ? totalFrames : min(totalFrames, nomInEnd + overlapMarginIn)
+                sum += max(1, sliceInEnd - sliceInStart)
+            }
+            return Double(max(1, sum))
+        }()
+        var completedSegmentFrames: Double = 0.0
+
         var prevOutEnd = 0
         for (idx, seg) in segments.enumerated() {
+            if let cb = onProgressAndShouldContinue, !cb(completedSegmentFrames / segmentsTotalFrames) {
+                throw CancellationError()
+            }
             let isFirst = (idx == 0)
             let isLast = (idx == segments.count - 1)
 
@@ -308,9 +388,21 @@ public enum AudioPitchRenderer {
                 memcpy(sliceData[ch], srcData[ch].advanced(by: sliceInStart), sliceInLen * MemoryLayout<Float>.size)
             }
 
+            let baseFrames = completedSegmentFrames
+            let segFrames = Double(sliceInLen)
+            let segProgress: ((Double) -> Bool)? = onProgressAndShouldContinue.map { parent in
+                { frac in
+                    let clamped = min(1.0, max(0.0, frac))
+                    return parent(min(1.0, (baseFrames + clamped * segFrames) / segmentsTotalFrames))
+                }
+            }
+
             let renderedSlice: AVAudioPCMBuffer
             if seg.semitones == 0 && abs(safeTempoScale - 1.0) <= 1e-6 {
                 renderedSlice = sliceBuf
+                if let cb = segProgress, !cb(1.0) {
+                    throw CancellationError()
+                }
             } else {
                 renderedSlice = try renderPitchShiftedBuffer(
                     sourceBuffer: sliceBuf,
@@ -318,9 +410,11 @@ public enum AudioPitchRenderer {
                     tonalityLimitHz: tonalityLimitHz,
                     formantSemitones: 0.0,
                     compensateFormants: compensateFormants && seg.semitones != 0,
-                    tempoScale: safeTempoScale
+                    tempoScale: safeTempoScale,
+                    onProgressAndShouldContinue: segProgress
                 )
             }
+            completedSegmentFrames += segFrames
 
             guard let renData = renderedSlice.floatChannelData else { continue }
             let renLen = Int(renderedSlice.frameLength)
@@ -331,19 +425,35 @@ public enum AudioPitchRenderer {
                 : max(outWriteStart + actualCrossfade, min(totalOutFrames, Int((seg.endTime * sampleRate / safeTempoScale).rounded()) + overlapMarginOut))
             let maxCopy = min(renLen, totalOutFrames - outWriteStart)
 
-            for i in 0..<maxCopy {
-                let dstIdx = outWriteStart + i
-                if i < actualCrossfade && actualCrossfade > 1 {
-                    let t = Float(i) / Float(actualCrossfade - 1)
-                    let fadeIn = 0.5 * (1.0 - cos(Float.pi * t))
-                    let fadeOut = 1.0 - fadeIn
-                    for ch in 0..<channels {
-                        dstData[ch][dstIdx] = dstData[ch][dstIdx] * fadeOut + renData[ch][i] * fadeIn
-                    }
-                } else {
-                    for ch in 0..<channels {
-                        dstData[ch][dstIdx] = renData[ch][i]
-                    }
+            let crossfadeCount = (actualCrossfade > 1) ? min(actualCrossfade, maxCopy) : 0
+            if crossfadeCount > 0 {
+                var fadeInWeights = [Float](repeating: 0.0, count: crossfadeCount)
+                var fadeOutWeights = [Float](repeating: 0.0, count: crossfadeCount)
+                let invDenom = Float.pi / Float(actualCrossfade - 1)
+                for i in 0..<crossfadeCount {
+                    let fadeIn = 0.5 * (1.0 - cos(Float(i) * invDenom))
+                    fadeInWeights[i] = fadeIn
+                    fadeOutWeights[i] = 1.0 - fadeIn
+                }
+                var fadedOld = [Float](repeating: 0.0, count: crossfadeCount)
+                var fadedNew = [Float](repeating: 0.0, count: crossfadeCount)
+                for ch in 0..<channels {
+                    let dstPtr = dstData[ch].advanced(by: outWriteStart)
+                    let srcPtr = renData[ch]
+                    vDSP_vmul(dstPtr, 1, fadeOutWeights, 1, &fadedOld, 1, vDSP_Length(crossfadeCount))
+                    vDSP_vmul(srcPtr, 1, fadeInWeights, 1, &fadedNew, 1, vDSP_Length(crossfadeCount))
+                    vDSP_vadd(fadedOld, 1, fadedNew, 1, dstPtr, 1, vDSP_Length(crossfadeCount))
+                }
+            }
+            let tailCount = maxCopy - crossfadeCount
+            if tailCount > 0 {
+                let byteCount = tailCount * MemoryLayout<Float>.size
+                for ch in 0..<channels {
+                    memcpy(
+                        dstData[ch].advanced(by: outWriteStart + crossfadeCount),
+                        renData[ch].advanced(by: crossfadeCount),
+                        byteCount
+                    )
                 }
             }
             prevOutEnd = min(totalOutFrames, min(outWriteStart + maxCopy, nomOutEnd))

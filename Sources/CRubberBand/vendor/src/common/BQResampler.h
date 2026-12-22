@@ -25,6 +25,7 @@
 #define BQ_BQRESAMPLER_H
 
 #include <vector>
+#include <memory>
 
 #include "Allocators.h"
 #include "VectorOps.h"
@@ -75,6 +76,7 @@ private:
         QualityParams(Quality);
     };
 
+    const Quality m_quality;
     const QualityParams m_qparams;
     const Dynamism m_dynamism;
     const RatioChange m_ratio_change;
@@ -102,6 +104,19 @@ private:
     };
 
     typedef std::vector<float, RubberBand::StlAllocator<float> > floatbuf;
+
+    // PeanutButter Workstream 1C: Immutable precomputed polyphase filter shared
+    // across threads/stems via a std::mutex-guarded bounded LRU cache.
+    struct PrecomputedPolyphaseFilter {
+        int filter_length;
+        int initial_phase;
+        std::vector<phase_rec> phase_info;
+        floatbuf phase_sorted_filter;
+        size_t approxBytes() const {
+            return phase_info.size() * sizeof(phase_rec) +
+                   phase_sorted_filter.size() * sizeof(float);
+        }
+    };
     
     struct state {
         params parameters;
@@ -109,14 +124,25 @@ private:
         int current_phase;
         int current_channel;
         int filter_length;
+        std::shared_ptr<const PrecomputedPolyphaseFilter> shared_filter;
         std::vector<phase_rec> phase_info;
         floatbuf phase_sorted_filter;
         floatbuf buffer;
+        int window_size;
+        int read_offset;
         int left;
         int centre;
         int fill;
         state() : initial_phase(0), current_phase(0), current_channel(0),
-                  filter_length(0), left(0), centre(0), fill(0) { }
+                  filter_length(0), window_size(0), read_offset(0),
+                  left(0), centre(0), fill(0) { }
+
+        const std::vector<phase_rec> &phaseInfo() const {
+            return shared_filter ? shared_filter->phase_info : phase_info;
+        }
+        const floatbuf &phaseSortedFilter() const {
+            return shared_filter ? shared_filter->phase_sorted_filter : phase_sorted_filter;
+        }
     };
 
     state m_state_a;
@@ -154,6 +180,11 @@ private:
                         int input_spacing,
                         int output_spacing) const;
     
+    std::shared_ptr<const PrecomputedPolyphaseFilter> get_or_build_cached_filter(
+        const params &parameters,
+        int filter_length,
+        int initial_phase) const;
+
     void state_for_ratio(state &target_state,
                          double ratio,
                          const state &R__ prev_state) const;

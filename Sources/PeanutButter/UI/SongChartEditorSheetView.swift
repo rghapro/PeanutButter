@@ -41,7 +41,7 @@ public struct SongChartEditorSheetView: View {
     @State private var isDirty: Bool = false
     @State private var isHydrating: Bool = false
     @State private var lastSavedTargetLabel: String = "Auto-saved"
-    @State private var applyBindingToAllMatchingNames: Bool = true
+    @State private var applyBindingToAllMatchingNames: Bool = false
     @State private var showTrackSidebar: Bool = true
 
     public init(
@@ -143,6 +143,9 @@ public struct SongChartEditorSheetView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(red: 0.10, green: 0.11, blue: 0.13))
         .onAppear {
+            if let idx = resolvedSongIndex {
+                engine.syncLibraryArrangements(forSongIndex: idx)
+            }
             syncFromTargetSong()
         }
         .onChange(of: selectedTab) { newTab in
@@ -291,6 +294,9 @@ public struct SongChartEditorSheetView: View {
         cachedPdfDataHash = 0
         isDirty = false
         lastSavedTargetLabel = "Auto-saved"
+        if let idx = resolvedSongIndex {
+            engine.syncLibraryArrangements(forSongIndex: idx)
+        }
         syncFromTargetSong()
         onSongChanged?(targetSong)
     }

@@ -12,6 +12,8 @@ public struct AddSongSectionPopoverView: View {
     
     @State private var hoveredSectionId: String?
     @State private var customSectionName: String = ""
+    @State private var stemlessSectionMeasures: Int = 8
+    @State private var hasManuallyPickedMeasures: Bool = false
     @State private var isChoosingTimeSignature: Bool = false
     @State private var selectedNumerator: Int = 4
     @State private var selectedDenominator: Int = 4
@@ -105,8 +107,64 @@ public struct AddSongSectionPopoverView: View {
                 } else {
                     VStack(spacing: 0) {
                         let isSongSectionsMode = insertAfterIndex == nil && !(engine.isEditDrawerOpen && engine.selectedEditDrawerItem == .setlistSongMap)
-                if isSongSectionsMode {
-                    // Custom Section Name Input Field (Section Labeling mode only)
+                        let isStemlessSongMapInsert = !isSongSectionsMode && engine.isCurrentSongStemlessClickAndPad
+                if isStemlessSongMapInsert {
+                    VStack(spacing: 6) {
+                        HStack {
+                            Text("Length")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundColor(Color(white: 0.72))
+                            Spacer()
+                            Button(action: {
+                                hasManuallyPickedMeasures = true
+                                stemlessSectionMeasures = max(1, stemlessSectionMeasures - 1)
+                            }) {
+                                Image(systemName: "minus.circle.fill")
+                                    .font(.system(size: 14))
+                                    .foregroundColor(Color(white: 0.65))
+                            }
+                            .buttonStyle(.plain)
+                            Text("\(stemlessSectionMeasures) \(stemlessSectionMeasures == 1 ? "Bar" : "Bars")")
+                                .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                                .foregroundColor(.white)
+                                .frame(minWidth: 56)
+                            Button(action: {
+                                hasManuallyPickedMeasures = true
+                                stemlessSectionMeasures = min(64, stemlessSectionMeasures + 1)
+                            }) {
+                                Image(systemName: "plus.circle.fill")
+                                    .font(.system(size: 14))
+                                    .foregroundColor(Color(red: 0.25, green: 0.65, blue: 1.0))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        HStack(spacing: 4) {
+                            ForEach([1, 2, 4, 8, 16], id: \.self) { bars in
+                                Button(action: {
+                                    hasManuallyPickedMeasures = true
+                                    stemlessSectionMeasures = bars
+                                }) {
+                                    Text("\(bars)")
+                                        .font(.system(size: 10.5, weight: .bold))
+                                        .foregroundColor(stemlessSectionMeasures == bars ? .white : Color(white: 0.72))
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 3)
+                                        .background(stemlessSectionMeasures == bars ? Color(red: 0.25, green: 0.65, blue: 1.0) : Color(white: 0.16))
+                                        .cornerRadius(4)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(Color(red: 0.09, green: 0.10, blue: 0.11))
+
+                    Divider()
+                        .background(Color(white: 0.18))
+                }
+                if isSongSectionsMode || isStemlessSongMapInsert {
+                    // Custom Section Name Input Field
                     HStack(spacing: 6) {
                         TextField("Search or custom section...", text: $customSectionName)
                             .textFieldStyle(.plain)
@@ -138,6 +196,8 @@ public struct AddSongSectionPopoverView: View {
                     
                     Divider()
                         .background(Color(white: 0.18))
+                }
+                if isSongSectionsMode {
                     
                     Button(action: {
                         let targetTime = atTime ?? engine.playbackOffsetSeconds
@@ -327,7 +387,7 @@ public struct AddSongSectionPopoverView: View {
             }
             .buttonStyle(.plain)
         }
-        .frame(width: 266, height: 420)
+        .frame(width: 266, height: engine.isCurrentSongStemlessClickAndPad ? 480 : 420)
         .background(Color(red: 0.11, green: 0.12, blue: 0.13))
         .cornerRadius(8)
     }
@@ -337,7 +397,8 @@ public struct AddSongSectionPopoverView: View {
         var seenNames = Set<String>()
         
         let isSongMapAddRemove = (insertAfterIndex != nil) || (engine.isEditDrawerOpen && engine.selectedEditDrawerItem == .setlistSongMap)
-        if isSongMapAddRemove {
+        let isStemlessSongMap = isSongMapAddRemove && engine.isCurrentSongStemlessClickAndPad
+        if isSongMapAddRemove && !isStemlessSongMap {
             // Very first option in Setlist / Song Map: Click Section (right above Count In / song sections)
             let clickDummy = SongSection(name: "Click Section", abbreviation: "CLK", startTime: 0, duration: 8, isClickSection: true)
             results.append(SectionPresetItem(
@@ -361,6 +422,17 @@ public struct AddSongSectionPopoverView: View {
                 ))
             }
             return results
+        }
+        if isStemlessSongMap {
+            let clickDummy = SongSection(name: "Click Section", abbreviation: "CLK", startTime: 0, duration: 8, isClickSection: true)
+            results.append(SectionPresetItem(
+                id: "std_Click Section",
+                name: "Click Section",
+                abbreviation: "CLK",
+                color: clickDummy.color,
+                sourceSection: nil
+            ))
+            seenNames.insert("click section")
         }
         
         // 2b. Song Section Labeling menu: Canonical order first (never bunched by existing song order)
@@ -965,10 +1037,21 @@ public struct AddSongSectionPopoverView: View {
                 engine.addSectionAt(time: time, name: trimmed)
             }
         } else if let idx = insertAfterIndex {
-            let abbrev = SongSection.abbreviation(for: trimmed)
-            let dummy = SongSection(name: trimmed, abbreviation: abbrev, startTime: 0, duration: 8)
-            withAnimation(.easeInOut(duration: 0.2)) {
-                engine.insertSection(from: dummy, afterIndex: idx)
+            if engine.isCurrentSongStemlessClickAndPad {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    engine.insertStemlessSongSection(
+                        name: trimmed,
+                        abbreviation: SongSection.abbreviation(for: trimmed),
+                        measures: stemlessSectionMeasures,
+                        afterIndex: idx
+                    )
+                }
+            } else {
+                let abbrev = SongSection.abbreviation(for: trimmed)
+                let dummy = SongSection(name: trimmed, abbreviation: abbrev, startTime: 0, duration: 8)
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    engine.insertSection(from: dummy, afterIndex: idx)
+                }
             }
         } else {
             withAnimation(.easeInOut(duration: 0.2)) {
@@ -984,7 +1067,31 @@ public struct AddSongSectionPopoverView: View {
                 engine.addSectionAt(time: time, name: item.name)
             }
         } else if let idx = insertAfterIndex {
-            if let src = item.sourceSection {
+            if engine.isCurrentSongStemlessClickAndPad {
+                if item.name.lowercased() == "click section" {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        engine.insertBlankClickSection(measures: stemlessSectionMeasures, afterIndex: idx)
+                    }
+                } else {
+                    let effectiveMeasures: Int = {
+                        if hasManuallyPickedMeasures { return stemlessSectionMeasures }
+                        switch item.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+                        case "count off", "count in": return 2
+                        case "ending": return 1
+                        case "intro", "turnaround", "outro": return 4
+                        default: return stemlessSectionMeasures
+                        }
+                    }()
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        engine.insertStemlessSongSection(
+                            name: item.name,
+                            abbreviation: item.abbreviation,
+                            measures: effectiveMeasures,
+                            afterIndex: idx
+                        )
+                    }
+                }
+            } else if let src = item.sourceSection {
                 withAnimation(.easeInOut(duration: 0.2)) {
                     engine.insertSection(from: src, afterIndex: idx)
                 }

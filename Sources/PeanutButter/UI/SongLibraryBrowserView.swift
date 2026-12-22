@@ -25,6 +25,8 @@ public struct SongLibraryBrowserView: View {
     @State private var selectedLibraryItem: SongLibraryItem? = nil
     @State private var stagedSong: Song? = nil
     @State private var songPendingDelete: SongLibraryItem? = nil
+    @State private var loadingSongURL: URL? = nil
+    @State private var isAddingSong: Bool = false
 
     public init(
         engine: MultitrackAudioEngine,
@@ -91,13 +93,21 @@ public struct SongLibraryBrowserView: View {
                         }
                     },
                     onConfirmAddToSetlist: { configuredSong in
-                        do {
-                            try engine.importSongPackage(from: item.url, configuredWith: configuredSong, at: insertAtIndex)
-                            onDismiss()
-                        } catch {
-                            selectedLibraryItem = nil
-                            stagedSong = nil
-                            statusError = "Failed to add song: \(error.localizedDescription)"
+                        guard !isAddingSong else { return }
+                        isAddingSong = true
+                        let targetURL = item.url
+                        let insertIdx = insertAtIndex
+                        Task { @MainActor in
+                            do {
+                                try await engine.importSongPackageAsync(from: targetURL, configuredWith: configuredSong, at: insertIdx)
+                                isAddingSong = false
+                                onDismiss()
+                            } catch {
+                                isAddingSong = false
+                                selectedLibraryItem = nil
+                                stagedSong = nil
+                                statusError = "Failed to add song: \(error.localizedDescription)"
+                            }
                         }
                     }
                 )
@@ -290,15 +300,28 @@ public struct SongLibraryBrowserView: View {
                         ForEach(filteredSongs) { item in
                             HStack(spacing: 0) {
                                 Button(action: {
-                                    do {
-                                        var metaSong = try PlaybackFileManager.shared.loadSongMetadataOnly(from: item.url)
-                                        metaSong.resetToCleanLibraryDefault(preserveDefaultCues: true)
-                                        withAnimation(.easeInOut(duration: 0.16)) {
-                                            selectedLibraryItem = item
-                                            stagedSong = metaSong
+                                    guard loadingSongURL == nil else { return }
+                                    loadingSongURL = item.url
+                                    let targetItem = item
+                                    Task {
+                                        do {
+                                            var metaSong = try await Task.detached(priority: .userInitiated) {
+                                                try PlaybackFileManager.shared.loadSongMetadataOnly(from: targetItem.url)
+                                            }.value
+                                            metaSong.resetToCleanLibraryDefault(preserveDefaultCues: true)
+                                            await MainActor.run {
+                                                loadingSongURL = nil
+                                                withAnimation(.easeInOut(duration: 0.16)) {
+                                                    selectedLibraryItem = targetItem
+                                                    stagedSong = metaSong
+                                                }
+                                            }
+                                        } catch {
+                                            await MainActor.run {
+                                                loadingSongURL = nil
+                                                statusError = "Failed to load song details: \(error.localizedDescription)"
+                                            }
                                         }
-                                    } catch {
-                                        statusError = "Failed to load song details: \(error.localizedDescription)"
                                     }
                                 }) {
                                     HStack(spacing: 10) {
@@ -336,11 +359,44 @@ public struct SongLibraryBrowserView: View {
 
                                         Spacer()
 
-                                        if item.source == .cloud && !item.isDownloaded {
-                                            Image(systemName: "icloud.and.arrow.down")
-                                                .font(.system(size: 10))
-                                                .foregroundColor(.orange)
-                                                .help("In Cloud — will download automatically when added")
+                                        if loadingSongURL == item.url {
+                                            ProgressView()
+                                                .controlSize(.small)
+                                                .scaleEffect(0.75)
+                                                .padding(.trailing, 4)
+                                        } else if let dl = library.activeOfflineDownloads[item.url.standardizedFileURL] {
+                                            HStack(spacing: 3) {
+                                                if let p = dl.progress {
+                                                    Text("\(Int(p * 100))%")
+                                                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                                        .foregroundColor(Color(red: 0.30, green: 0.88, blue: 0.98))
+                                                } else {
+                                                    ProgressView()
+                                                        .controlSize(.mini)
+                                                        .scaleEffect(0.7)
+                                                }
+                                                Button(action: {
+                                                    library.cancelOfflineDownload(for: item.url)
+                                                }) {
+                                                    Image(systemName: "xmark.circle.fill")
+                                                        .font(.system(size: 11))
+                                                        .foregroundColor(Color(white: 0.7))
+                                                }
+                                                .buttonStyle(.plain)
+                                                .help("Cancel offline download")
+                                            }
+                                            .padding(.trailing, 4)
+                                        } else if item.source == .cloud && !item.isDownloaded {
+                                            Button(action: {
+                                                library.downloadSongForOffline(item)
+                                            }) {
+                                                Image(systemName: "icloud.and.arrow.down")
+                                                    .font(.system(size: 10.5))
+                                                    .foregroundColor(.orange)
+                                            }
+                                            .buttonStyle(.plain)
+                                            .help("Download Song for Offline Use")
+                                            .padding(.trailing, 2)
                                         }
 
                                         Image(systemName: "chevron.right")
@@ -395,13 +451,28 @@ public struct SongLibraryBrowserView: View {
                                         }
                                     }
                                 } else if item.source == .cloud {
+                                    if !item.isDownloaded {
+                                        Button("Download for Offline") {
+                                            library.downloadSongForOffline(item)
+                                        }
+                                    }
                                     Button("Copy to Local Library") {
                                         let fileName = LibraryBrowserManager.sanitizedPackageFilename(item.title, ext: "pbsong")
                                         let src = item.url
                                         let dest = library.songsDirectory.appendingPathComponent(fileName)
                                         Task.detached(priority: .userInitiated) {
                                             do {
-                                                try PlaybackFileManager.shared.copyLibraryPackage(from: src, to: dest, isSong: true)
+                                                try PlaybackFileManager.shared.copyLibraryPackage(
+                                                    from: src,
+                                                    to: dest,
+                                                    isSong: true,
+                                                    progressHandler: { frac, detail in
+                                                        let pct = Int((min(1.0, max(0.0, frac)) * 100.0).rounded())
+                                                        Task { @MainActor in
+                                                            statusSuccess = "\(detail) (\(pct)%)"
+                                                        }
+                                                    }
+                                                )
                                                 await MainActor.run {
                                                     library.refreshSongs()
                                                     statusSuccess = "Copied to Local Library"

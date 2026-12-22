@@ -293,19 +293,18 @@ struct RemoteAndGuideEnhancementsTests {
         let html = RemoteControlServer.buildRemoteWebClientHTML(cspNonce: "nonceCheck")
         #expect(html.contains("<script nonce=\"nonceCheck\">"))
         #expect(!html.contains(".innerHTML"))
-        #expect(html.contains("id=\"mixerTabTracks\""))
-        #expect(html.contains("id=\"mixerTabBuses\""))
-        #expect(html.contains("id=\"mixerLayoutBtn\""))
-        #expect(html.contains("id=\"splitterLeft\""))
-        #expect(html.contains("id=\"splitterRight\""))
-        #expect(html.contains("id=\"splitterBottom\""))
-        #expect(html.contains("id=\"padPanSlot\""))
+        #expect(html.contains("id=\"tracksModeBtn\""))
+        #expect(html.contains("id=\"busesBtn\""))
+        #expect(html.contains("id=\"padPlayerBtn\""))
+        #expect(html.contains("id=\"clearSolosBtn\""))
+        #expect(html.contains("id=\"muteMidiBtn\""))
+        #expect(html.contains("id=\"loop1xBtn\""))
+        #expect(html.contains("id=\"loopInfBtn\""))
+        #expect(html.contains("id=\"setlistCarousel\""))
+        #expect(html.contains("id=\"mobileTabBar\""))
+        #expect(html.contains("id = \"padPanSlot\""))
         #expect(html.contains("id: \"padPan\""))
-        #expect(html.contains("layout-horizontal"))
-        #expect(html.contains("id=\"prevSongBtn\" class=\"span2\""))
-        #expect(html.contains("id=\"nextSongBtn\" class=\"span2\""))
-        #expect(html.contains("id=\"loop1xBtn\" class=\"span2\""))
-        #expect(html.contains("id=\"loopInfBtn\" class=\"span2\""))
+        #expect(html.contains("env(safe-area-inset-bottom)"))
     }
 
     @Test
@@ -2354,7 +2353,8 @@ struct RemoteAndGuideEnhancementsTests {
                     id: localKickId,
                     name: "Kick",
                     role: .stem,
-                    relativeAudioPath: "stems/kick.m4a"
+                    relativeAudioPath: "stems/kick.m4a",
+                    duration: 240.0
                 )
             ]
         )
@@ -2377,7 +2377,8 @@ struct RemoteAndGuideEnhancementsTests {
                     id: cloudKickId,
                     name: "Kick",
                     role: .stem,
-                    relativeAudioPath: "cloudstems/\(cloudSongId.uuidString)/\(cloudKickId.uuidString).m4a"
+                    relativeAudioPath: "cloudstems/\(cloudSongId.uuidString)/\(cloudKickId.uuidString).m4a",
+                    duration: 240.0
                 )
             ]
         )
@@ -2395,6 +2396,30 @@ struct RemoteAndGuideEnhancementsTests {
                 rootFolder: cloudPkgPlaceholder,
                 satisfiedTrackIds: satisfied
             ) == true
+        )
+
+        // Mismatched duration (different cut/arrangement) must NOT reuse local stems
+        let mismatchedCloudEntry = SongPackageMetadata(
+            id: UUID(),
+            title: "Amazing Grace",
+            artist: "Test Band",
+            bpm: 72.0,
+            originalBPM: 72.0,
+            tracks: [
+                TrackFileMetadata(
+                    id: UUID(),
+                    name: "Kick",
+                    role: .stem,
+                    relativeAudioPath: "cloudstems/\(cloudSongId.uuidString)/\(cloudKickId.uuidString).m4a",
+                    duration: 180.0
+                )
+            ]
+        )
+        #expect(
+            PlaybackFileManager.shared.locallyAvailableTrackIds(
+                for: mismatchedCloudEntry,
+                localLibraryIndex: localIndex
+            ).isEmpty
         )
     }
 

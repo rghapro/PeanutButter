@@ -65,8 +65,17 @@ public final class MultitrackAudioEngine: ObservableObject {
     }
 
     public func activeSessionSongAndTrackIds() -> (songIds: Set<UUID>, trackIds: Set<UUID>) {
-        var songIds = Set(currentSetlist.songs.map(\.id))
+        var songIds = Set<UUID>()
+        for song in currentSetlist.songs {
+            songIds.insert(song.id)
+            if let srcId = song.sourceSongId {
+                songIds.insert(srcId)
+            }
+        }
         songIds.insert(currentSong.id)
+        if let srcId = currentSong.sourceSongId {
+            songIds.insert(srcId)
+        }
         var trackIds = Set(tracks.map(\.id))
         for (_, items) in songBuffersCache {
             for item in items {
@@ -87,6 +96,7 @@ public final class MultitrackAudioEngine: ObservableObject {
         didSet {
             if playbackState != oldValue {
                 LibraryBrowserManager.shared.setPlaybackActive(playbackState == .playing)
+                handlePlaybackStateChangeForTransposition(isPlaying: playbackState == .playing)
             }
         }
     }
@@ -190,6 +200,7 @@ public final class MultitrackAudioEngine: ObservableObject {
         case keyboardMapping = "Keyboard Mapping"
         case songSections = "Song Sections"
         case smpte = "SMPTE"
+        case proPresenter = "ProPresenter"
     }
     @Published public var isEditDrawerOpen: Bool = false
     @Published public var isEditDrawerCollapsed: Bool = false
@@ -494,6 +505,26 @@ public final class MultitrackAudioEngine: ObservableObject {
     
     @Published public var copiedMIDICuesClipboard: [CopiedMIDICueItem]? = nil
     @Published public var copiedSourceSectionName: String? = nil
+
+    // ProPresenter 7+ API Cues Edit State & Clipboard
+    @Published public var isEditProPresenterMode: Bool = false
+    @Published public var selectedProPresenterCueId: UUID? = nil
+    @Published public var isNudgingProPresenterCue: Bool = false
+    @Published public var requestedEditProPresenterCueId: UUID? = nil
+
+    public struct CopiedProPresenterCueItem: Sendable {
+        public let relativeTime: TimeInterval
+        public let action: ProPresenterCueAction
+        public let disableLoop: Bool
+        public let cueDescription: String
+    }
+
+    @Published public var copiedProPresenterCuesClipboard: [CopiedProPresenterCueItem]? = nil
+    @Published public var copiedProPresenterSourceSectionName: String? = nil
+
+    public var isProPresenterOutputMuted: Bool {
+        ProPresenterAPIClient.shared.muteFollowsMIDIMute && isMIDIMuted
+    }
     
     // Master MIDI Mute State ("MUTE MIDI" on right toolbar)
     @Published public var isMIDIMuted: Bool = false {
@@ -535,7 +566,7 @@ public final class MultitrackAudioEngine: ObservableObject {
     var cachedEditSubdivisionMarkers: [BeatGridMarker] = []
 
     public func closeEditMode() {
-        if isEditDrawerOpen || isEditingTempoCurve || isEditSectionsMode || isEditSongMapMode || isEditMIDICuesMode || isEditDirectionalCuesMode || isEditAutomationMode || isEditMIDIMappingMode || isEditKeyboardMappingMode || isEditSMPTEMode || trimmingSection != nil {
+        if isEditDrawerOpen || isEditingTempoCurve || isEditSectionsMode || isEditSongMapMode || isEditMIDICuesMode || isEditDirectionalCuesMode || isEditAutomationMode || isEditMIDIMappingMode || isEditKeyboardMappingMode || isEditSMPTEMode || isEditProPresenterMode || trimmingSection != nil {
             let wasEditAutomationMode = isEditAutomationMode
             isEditDrawerOpen = false
             isEditDrawerCollapsed = false
@@ -548,7 +579,9 @@ public final class MultitrackAudioEngine: ObservableObject {
             isEditMIDIMappingMode = false
             isEditKeyboardMappingMode = false
             isEditSMPTEMode = false
+            isEditProPresenterMode = false
             isNudgingMIDICue = false
+            isNudgingProPresenterCue = false
             selectedMIDICueIds = []
             isMultiSelectingMIDICues = false
             requestedBatchEditMIDICues = false
@@ -601,7 +634,9 @@ public final class MultitrackAudioEngine: ObservableObject {
         isEditMIDIMappingMode = false
         isEditKeyboardMappingMode = false
         isEditSMPTEMode = false
+        isEditProPresenterMode = false
         isNudgingMIDICue = false
+        isNudgingProPresenterCue = false
         selectedMIDICueIds = []
         isMultiSelectingMIDICues = false
         requestedBatchEditMIDICues = false
@@ -653,6 +688,12 @@ public final class MultitrackAudioEngine: ObservableObject {
             isEditKeyboardMappingMode = true
         case .smpte:
             isEditSMPTEMode = true
+        case .proPresenter:
+            isEditProPresenterMode = true
+            let activeProPCues = currentSong.proPresenterCues.filter { !isProPresenterCueTrimmedOut($0) }.sorted(by: { $0.time < $1.time })
+            if selectedProPresenterCueId == nil || !activeProPCues.contains(where: { $0.id == selectedProPresenterCueId }), let first = activeProPCues.first {
+                selectedProPresenterCueId = first.id
+            }
         default:
             break
         }
@@ -716,6 +757,7 @@ public final class MultitrackAudioEngine: ObservableObject {
     var isApplyingUndoRedo: Bool = false
     var undoRecentOrphanBuffers: [(trackId: UUID, buffer: AVAudioPCMBuffer)] = []
     var cloudSetlistsCancellable: AnyCancellable? = nil
+    var cloudSongsRevisionCancellable: AnyCancellable? = nil
     private var activeCloudSetlistWatchCancellable: AnyCancellable? = nil
 
     @Published public var currentSongIndex: Int = 0
@@ -733,12 +775,127 @@ public final class MultitrackAudioEngine: ObservableObject {
     @Published public var downloadingSongProgress: [UUID: Double] = [:]
     @Published public var cancelledDownloadSongIds: Set<UUID> = []
 
+    public enum SongCloudTransferState: Equatable, Sendable {
+        case queued
+        case downloading(progress: Double?)
+        case unpacking(progress: Double)
+        case decoding(progress: Double)
+        case cancelled
+        case failed(missingCount: Int, message: String)
+
+        public var isActive: Bool {
+            switch self {
+            case .queued, .downloading, .unpacking, .decoding:
+                return true
+            case .cancelled, .failed:
+                return false
+            }
+        }
+
+        public var progressValue: Double? {
+            switch self {
+            case .queued:
+                return 0.0
+            case .downloading(let p):
+                return p
+            case .unpacking(let p), .decoding(let p):
+                return p
+            case .cancelled, .failed:
+                return nil
+            }
+        }
+
+        public var label: String {
+            switch self {
+            case .queued:
+                return "Queued..."
+            case .downloading:
+                return "Downloading..."
+            case .unpacking:
+                return "Unpacking..."
+            case .decoding:
+                return "Loading..."
+            case .cancelled:
+                return "Cancelled"
+            case .failed(let missingCount, _):
+                return missingCount > 0 ? "Missing \(missingCount)" : "Failed"
+            }
+        }
+    }
+
+    struct SongHydrationDescriptor: @unchecked Sendable {
+        let songEntry: SongPackageMetadata
+        let songIndex: Int
+        let rootFolder: URL
+        let keepInRAM: Bool
+        let canonicalFormat: AVAudioFormat
+        let isSessionSong: Bool
+        var hydratedAudioTrackIds: Set<UUID>
+        var retainedTracks: [(StemTrack, AVAudioPCMBuffer)]
+        var retainedTransposed: [UUID: AVAudioPCMBuffer]
+        var overrideSnapshot: (transposeSemitones: Int, bpm: Double)?
+        var needsKeyOrTempoOverride: Bool
+    }
+
+    final class SessionHydrationPriorityQueue: @unchecked Sendable {
+        private let lock = NSLock()
+        private var pending: [SongPackageMetadata]
+        private var activeSongId: UUID?
+        private var nextSongId: UUID?
+
+        init(entries: [SongPackageMetadata], activeSongId: UUID?, nextSongId: UUID?) {
+            self.pending = entries
+            self.activeSongId = activeSongId
+            self.nextSongId = nextSongId
+        }
+
+        func updatePriority(activeSongId: UUID?, nextSongId: UUID?) {
+            lock.lock()
+            self.activeSongId = activeSongId
+            self.nextSongId = nextSongId
+            lock.unlock()
+        }
+
+        func popNext() -> SongPackageMetadata? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !pending.isEmpty else { return nil }
+            if let activeId = activeSongId,
+               let idx = pending.firstIndex(where: { $0.id == activeId }) {
+                return pending.remove(at: idx)
+            }
+            if let nextId = nextSongId,
+               let idx = pending.firstIndex(where: { $0.id == nextId }) {
+                return pending.remove(at: idx)
+            }
+            return pending.removeFirst()
+        }
+
+        func clear() {
+            lock.lock()
+            pending.removeAll()
+            lock.unlock()
+        }
+    }
+
+    @Published public var showDownloadFailedWarning: Bool = false
+    @Published public var downloadFailedWarningMessage: String = ""
+    @Published public var songCloudTransferStates: [UUID: SongCloudTransferState] = [:]
+    var songHydrationDescriptors: [UUID: SongHydrationDescriptor] = [:]
+    var songRetryTasksBySong: [UUID: Task<Void, Never>] = [:]
+    var activeHydrationQueue: SessionHydrationPriorityQueue? = nil
+
     final class CancelledDownloadTracker: @unchecked Sendable {
         private let lock = NSLock()
         private var ids: Set<UUID> = []
         func insert(_ id: UUID) {
             lock.lock()
             ids.insert(id)
+            lock.unlock()
+        }
+        func remove(_ id: UUID) {
+            lock.lock()
+            ids.remove(id)
             lock.unlock()
         }
         func removeAll() {
@@ -758,21 +915,52 @@ public final class MultitrackAudioEngine: ObservableObject {
         cancelledDownloadTracker.contains(songId)
     }
 
+    public func setSongCloudTransferState(_ state: SongCloudTransferState?, for songId: UUID) {
+        if let state = state {
+            songCloudTransferStates[songId] = state
+            if state.isActive {
+                downloadingSongProgress[songId] = state.progressValue ?? 0.0
+            } else {
+                downloadingSongProgress.removeValue(forKey: songId)
+            }
+        } else {
+            songCloudTransferStates.removeValue(forKey: songId)
+            downloadingSongProgress.removeValue(forKey: songId)
+        }
+    }
+
     public func cancelSongDownload(songId: UUID) {
         cancelledDownloadTracker.insert(songId)
         cancelledDownloadSongIds.insert(songId)
-        downloadingSongProgress.removeValue(forKey: songId)
+        songRetryTasksBySong.removeValue(forKey: songId)?.cancel()
+        setSongCloudTransferState(.cancelled, for: songId)
     }
 
     func clearCancelledSongDownloads() {
         cancelledDownloadTracker.removeAll()
         cancelledDownloadSongIds.removeAll()
+        songCloudTransferStates.removeAll()
+        downloadingSongProgress.removeAll()
+        songHydrationDescriptors.removeAll()
+        songRetryTasksBySong.values.forEach { $0.cancel() }
+        songRetryTasksBySong.removeAll()
     }
     var pristineMasterBuffers: [UUID: AVAudioPCMBuffer] = [:]
     var transposeTask: Task<Void, Never>?
     var transposeTasksBySong: [UUID: Task<Void, Never>] = [:]
     var transposeTaskTokensBySong: [UUID: UUID] = [:]
     var transposeGeneration: Int = 0
+    // Global Priority Transposition Coordinator state (Workstreams 3A-3C)
+    var pendingTransposeJobs: [UUID: PendingTransposeJob] = [:]
+    var activeTransposeJobSongId: UUID? = nil
+    var activeTransposeWorkerTask: Task<Void, Never>? = nil
+    var activeTransposeWorkerToken: UUID? = nil
+    var activeTransposeWorkerPriority: TransposeJobPriority? = nil
+    var activeTransposeWorkerWasPreempted: Bool = false
+    var backgroundPreBakedSongSignatures: Set<PreBakeSignature> = []
+    var transposePreBakeQuotaPrunePending: Bool = false
+    var lastRenderedRubberBandTrackIdsBySong: [UUID: Set<UUID>] = [:]
+    var transposePreemptionCount: Int = 0
     
     // Automatic Guide Section Labeling State
     @Published public var isAutoLabelingSections: Bool = false
@@ -1182,6 +1370,15 @@ public final class MultitrackAudioEngine: ObservableObject {
                 .sink { [weak self] items in
                     self?.updateCloudSetlistUpdateFlag(from: items)
                 }
+            self?.cloudSongsRevisionCancellable = LibraryBrowserManager.shared.$cloudSongsRevision
+                .dropFirst()
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in
+                    guard let self = self,
+                          self.playbackState != .playing,
+                          !self.currentSetlist.songs.isEmpty else { return }
+                    self.syncLibraryArrangementsForCurrentSetlist()
+                }
             self?.activeCloudSetlistWatchCancellable = self?.$currentSessionURL
                 .map { $0?.standardizedFileURL }
                 .removeDuplicates()
@@ -1189,6 +1386,9 @@ public final class MultitrackAudioEngine: ObservableObject {
                 .sink { url in
                     LibraryBrowserManager.shared.watchActiveCloudSetlist(url: url)
                 }
+            LibraryBrowserManager.shared.activeSessionProtectedIdsProvider = { [weak self] in
+                self?.activeSessionSongAndTrackIds() ?? ([], [])
+            }
             LibraryBrowserManager.shared.refreshSetlists()
         }
         
@@ -1403,6 +1603,7 @@ public final class MultitrackAudioEngine: ObservableObject {
             throw NSError(domain: "PlaybackEngine", code: -1, userInfo: [NSLocalizedDescriptionKey: "Failed to allocate audio buffer"])
         }
         try audioFile.read(into: fileBuffer)
+        PlaybackFileManager.tagLosslessProvenanceIfEligible(fileBuffer, sourceURL: fileURL)
         
         // Normalize into engine canonical stereo format (no sample rate drift or channel mismatch)
         let finalBuffer = normalizeBufferToCanonical(buffer: fileBuffer, targetFormat: canonicalFormat)
@@ -1496,6 +1697,7 @@ public final class MultitrackAudioEngine: ObservableObject {
             PeanutButterLog.storage.error("Failed reading stem audio \(url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
             return nil
         }
+        PlaybackFileManager.tagLosslessProvenanceIfEligible(fileBuffer, sourceURL: url)
         let finalBuffer = PlaybackFileManager.normalizeBuffer(fileBuffer, to: canonicalFormat, compactInt16: compactInt16)
         let trackName = url.deletingPathExtension().lastPathComponent
         let cat = StemCategory.category(for: trackName)

@@ -102,8 +102,10 @@ struct UpwardTriangle: Shape {
 
 /// Authentic MultiTracks Playback Timeline with Pre-Rendered High-Def Waveform, Crisp Beat Grid, and Pinch-to-Zoom
 public struct WaveformTimelineView: View {
+    @Environment(\.consoleLayoutMetrics) private var layout
     @ObservedObject var engine: MultitrackAudioEngine
     @ObservedObject private var midiEngine = MIDICueEngine.shared
+    @ObservedObject private var proPresenterClient = ProPresenterAPIClient.shared
     let clock: TransportClockModel
     
     let aggregateWaveform: [Float]
@@ -135,6 +137,10 @@ public struct WaveformTimelineView: View {
     // MIDI Cue Add / Edit Popover State
     @State private var isAddingMIDICueAtPlayhead: Bool = false
     @State private var editingMIDICue: MIDICue? = nil
+
+    // ProPresenter Cue Add / Edit Popover State
+    @State private var isAddingProPresenterCueAtPlayhead: Bool = false
+    @State private var editingProPresenterCue: ProPresenterCue? = nil
     
     // Directional Cue Add / Edit Popover State
     @State private var isAddingDirectionalCueAtPlayhead: Bool = false
@@ -248,6 +254,8 @@ public struct WaveformTimelineView: View {
         activeMIDICueSection != nil ||
         isAddingMIDICueAtPlayhead ||
         editingMIDICue != nil ||
+        isAddingProPresenterCueAtPlayhead ||
+        editingProPresenterCue != nil ||
         isAddingDirectionalCueAtPlayhead ||
         editingDirectionalCue != nil ||
         isAddingAutomationAtPlayhead ||
@@ -301,7 +309,7 @@ public struct WaveformTimelineView: View {
         GeometryReader { geo in
             let zoomScale = engine.waveformZoomScale
             // Time-based timeline: pixelsPerSecond scales with zoom, allowing the grid size to dynamically reflect song tempo
-            let basePixelsPerSecond: CGFloat = baseMeasureWidth / 2.0 // 31.05 px/sec (calibrated so a 120 BPM 4/4 bar is 62.1px at 1.0x zoom)
+            let basePixelsPerSecond: CGFloat = (baseMeasureWidth / 2.0) * layout.uiScale // Scaled cleanly with console layout metrics
             let pixelsPerSecond = basePixelsPerSecond * zoomScale
             let secPerBeat = (60.0 / max(20.0, bpm)) * (4.0 / Double(max(1, engine.currentSong.timeSignatureDenominator)))
             let secPerMeasure = max(0.25, secPerBeat * Double(max(1, timeSignatureNumerator)))
@@ -392,6 +400,8 @@ public struct WaveformTimelineView: View {
                     activeAddPopoverIndex: $activeAddPopoverIndex,
                     isAddingMIDICueAtPlayhead: $isAddingMIDICueAtPlayhead,
                     editingMIDICue: $editingMIDICue,
+                    isAddingProPresenterCueAtPlayhead: $isAddingProPresenterCueAtPlayhead,
+                    editingProPresenterCue: $editingProPresenterCue,
                     isAddingDirectionalCueAtPlayhead: $isAddingDirectionalCueAtPlayhead,
                     editingDirectionalCue: $editingDirectionalCue,
                     isAddingAutomationAtPlayhead: $isAddingAutomationAtPlayhead,
@@ -666,6 +676,14 @@ public struct WaveformTimelineView: View {
                     editingMIDICue = cue
                 }
                 engine.requestedEditMIDICueId = nil
+            }
+            .onChange(of: engine.requestedEditProPresenterCueId) { _, reqId in
+                guard let id = reqId else { return }
+                if let cue = engine.currentSong.proPresenterCues.first(where: { $0.id == id }) {
+                    isAddingProPresenterCueAtPlayhead = false
+                    editingProPresenterCue = cue
+                }
+                engine.requestedEditProPresenterCueId = nil
             }
             .onChange(of: engine.isEditDrawerOpen) { isOpen in
                 if !isOpen {
@@ -1039,18 +1057,21 @@ public struct WaveformTimelineView: View {
                 directionalCues: engine.currentSong.directionalCues,
                 smpteCue: engine.currentSong.smpteCue,
                 midiCues: visibleMIDICues,
+                proPresenterCues: engine.currentSong.proPresenterCues,
                 liveSections: liveSections,
                 pixelsPerSecond: pixelsPerSecond,
                 totalContentWidth: totalContentWidth,
                 totalHeight: geo.size.height,
                 laneHeight: laneHeight,
                 showSMPTECueOnLane: engine.isSMPTEEnabled || (engine.isEditSMPTEMode && engine.isEditDrawerOpen && engine.selectedEditDrawerItem == .smpte),
+                showProPresenterCuesOnLane: proPresenterClient.isEnabled || (engine.isEditProPresenterMode && engine.isEditDrawerOpen && engine.selectedEditDrawerItem == .proPresenter),
                 isEditingArrangement: engine.isEditingArrangement,
                 trimLeadingDuration: engine.trimLeadingDuration,
                 trimTrailingDuration: engine.trimTrailingDuration,
                 isEditAutomationMode: engine.isEditAutomationMode,
                 isEditDirectionalCuesMode: engine.isEditDirectionalCuesMode,
                 isEditMIDICuesMode: engine.isEditMIDICuesMode,
+                isEditProPresenterMode: engine.isEditProPresenterMode,
                 isEditSMPTEMode: engine.isEditSMPTEMode,
                 isEditDrawerOpen: engine.isEditDrawerOpen,
                 selectedEditDrawerItem: engine.selectedEditDrawerItem,
@@ -1058,6 +1079,7 @@ public struct WaveformTimelineView: View {
                 selectedDirectionalCueId: engine.selectedDirectionalCueId,
                 selectedMIDICueId: engine.selectedMIDICueId,
                 selectedMIDICueIds: engine.effectiveSelectedMIDICueIds,
+                selectedProPresenterCueId: engine.selectedProPresenterCueId,
                 engine: engine,
                 isAddingAutomationAtPlayhead: $isAddingAutomationAtPlayhead,
                 editingAutomationPoint: $editingAutomationPoint,
@@ -1067,6 +1089,8 @@ public struct WaveformTimelineView: View {
                 editingSMPTECue: $editingSMPTECue,
                 isAddingMIDICueAtPlayhead: $isAddingMIDICueAtPlayhead,
                 editingMIDICue: $editingMIDICue,
+                isAddingProPresenterCueAtPlayhead: $isAddingProPresenterCueAtPlayhead,
+                editingProPresenterCue: $editingProPresenterCue,
                 draggingCueId: $draggingCueId,
                 isDraggingSMPTECue: $isDraggingSMPTECue,
                 draggingCuePreviewTime: $draggingCuePreviewTime,
@@ -1667,6 +1691,22 @@ public struct WaveformTimelineView: View {
                         .position(x: cueX, y: upperShapeBottomY * 0.5)
                         .allowsHitTesting(false)
                 }
+
+            case .proPresenter:
+                if let cueId = engine.selectedProPresenterCueId,
+                   let cue = engine.currentSong.proPresenterCues.first(where: { $0.id == cueId }),
+                   (!engine.isProPresenterCueTrimmedOut(cue) || engine.isEditingArrangement) {
+                    let cueTime = (draggingCueId == cue.id ? draggingCuePreviewTime : nil) ?? engine.displayTime(forProPresenterCue: cue)
+                    let cueX = CGFloat(cueTime) * pixelsPerSecond
+                    let proPColor = Color(red: 0.22, green: 0.78, blue: 0.92)
+
+                    Rectangle()
+                        .fill(proPColor)
+                        .frame(width: 1.8, height: lowerShapeBottomY)
+                        .shadow(color: Color.black.opacity(0.75), radius: 2)
+                        .position(x: cueX, y: lowerShapeBottomY * 0.5)
+                        .allowsHitTesting(false)
+                }
                 
             default:
                 EmptyView()
@@ -1803,6 +1843,50 @@ public struct WaveformTimelineView: View {
                             }
                         ))
                         .help("Click to Edit, Cmd+Click to Multi-Select, or Drag to Move (\(cue.pillBadgeText))")
+                }
+
+            case .proPresenter:
+                if let cueId = engine.selectedProPresenterCueId,
+                   let cue = engine.currentSong.proPresenterCues.first(where: { $0.id == cueId }),
+                   (!engine.isProPresenterCueTrimmedOut(cue) || engine.isEditingArrangement) {
+                    let baseTime = engine.displayTime(forProPresenterCue: cue)
+                    let dispTime = (draggingCueId == cue.id ? draggingCuePreviewTime : nil) ?? baseTime
+                    let cueX = CGFloat(dispTime) * pixelsPerSecond
+                    let proPColor = Color(red: 0.22, green: 0.78, blue: 0.92)
+
+                    Text(cue.pillBadgeText)
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(
+                            Capsule()
+                                .fill(Color(red: 0.10, green: 0.10, blue: 0.12).opacity(0.96))
+                        )
+                        .overlay(
+                            Capsule()
+                                .stroke(proPColor, lineWidth: 1.5)
+                        )
+                        .shadow(color: Color.black.opacity(0.85), radius: 4, x: 0, y: 2)
+                        .contentShape(Capsule())
+                        .position(x: cueX, y: badgeY)
+                        .highPriorityGesture(cueDragGesture(
+                            id: cue.id,
+                            baseTime: baseTime,
+                            pixelsPerSecond: pixelsPerSecond,
+                            currentScrollX: currentScrollX,
+                            currentTimeProvider: currentTimeProvider,
+                            viewportWidth: viewportWidth,
+                            onTap: {
+                                isAddingProPresenterCueAtPlayhead = false
+                                engine.selectedProPresenterCueId = cue.id
+                                editingProPresenterCue = cue
+                            },
+                            onCommit: { newTime in
+                                engine.moveProPresenterCue(id: cue.id, toDisplayTime: newTime)
+                            }
+                        ))
+                        .help("Click to Edit or Drag to Move (\(cue.displaySummary))")
                 }
                 
             case .directionalCues:
@@ -1996,10 +2080,11 @@ public struct WaveformTimelineView: View {
                 .offset(x: 14, y: geoHeight - 32)
             }
             
-            // Playhead '+' Button centered on the playhead (visible in "Song Sections", "MIDI Cues", "Directional Cues", "Automation", or "SMPTE" mode - hidden in "Setlist / Song Map" mode)
+            // Playhead '+' Button centered on the playhead
             let isSMPTEActive = engine.isEditSMPTEMode && engine.isEditDrawerOpen && engine.selectedEditDrawerItem == .smpte
+            let isProPActive = engine.isEditProPresenterMode && engine.isEditDrawerOpen && engine.selectedEditDrawerItem == .proPresenter
             let isSetlistSongMap = engine.isEditDrawerOpen && engine.selectedEditDrawerItem == .setlistSongMap
-            if !isBlankSession && !isSetlistSongMap && (engine.isEditSectionsMode || engine.isEditSongMapMode || engine.isEditMIDICuesMode || engine.isEditDirectionalCuesMode || engine.isEditAutomationMode || isSMPTEActive) {
+            if !isBlankSession && !isSetlistSongMap && (engine.isEditSectionsMode || engine.isEditSongMapMode || engine.isEditMIDICuesMode || engine.isEditDirectionalCuesMode || engine.isEditAutomationMode || isSMPTEActive || isProPActive) {
                 Button(action: {
                     triggerAddAtPlayhead()
                 }) {
@@ -2020,7 +2105,7 @@ public struct WaveformTimelineView: View {
                 .frame(width: 28, height: 28)
                 .contentShape(Rectangle())
                 .offset(x: playheadAnchorX - 14, y: midY - 14)
-                .help(engine.isEditMIDICuesMode ? "Add MIDI Cue at Playhead Position" : (engine.isEditDirectionalCuesMode ? "Add Directional Cue at Playhead Position" : (engine.isEditAutomationMode ? "Add Automation at Playhead Position" : (engine.isEditSMPTEMode ? "Add / Move SMPTE Cue at Playhead Position" : "Add / Label Song Section at Playhead Position"))))
+                .help(engine.isEditMIDICuesMode ? "Add MIDI Cue at Playhead Position" : (isProPActive ? "Add ProPresenter Cue at Playhead Position" : (engine.isEditDirectionalCuesMode ? "Add Directional Cue at Playhead Position" : (engine.isEditAutomationMode ? "Add Automation at Playhead Position" : (engine.isEditSMPTEMode ? "Add / Move SMPTE Cue at Playhead Position" : "Add / Label Song Section at Playhead Position")))))
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -2028,9 +2113,13 @@ public struct WaveformTimelineView: View {
     
     private func triggerAddAtPlayhead() {
         let isSMPTEActive = engine.isEditSMPTEMode && engine.isEditDrawerOpen && engine.selectedEditDrawerItem == .smpte
+        let isProPActive = engine.isEditProPresenterMode && engine.isEditDrawerOpen && engine.selectedEditDrawerItem == .proPresenter
         if engine.isEditMIDICuesMode {
             editingMIDICue = nil
             isAddingMIDICueAtPlayhead.toggle()
+        } else if isProPActive {
+            editingProPresenterCue = nil
+            isAddingProPresenterCueAtPlayhead.toggle()
         } else if engine.isEditDirectionalCuesMode {
             editingDirectionalCue = nil
             isAddingDirectionalCueAtPlayhead.toggle()
@@ -2414,6 +2503,8 @@ private struct TimelinePopoverAnchorsOverlay: View {
     @Binding var activeAddPopoverIndex: Int?
     @Binding var isAddingMIDICueAtPlayhead: Bool
     @Binding var editingMIDICue: MIDICue?
+    @Binding var isAddingProPresenterCueAtPlayhead: Bool
+    @Binding var editingProPresenterCue: ProPresenterCue?
     @Binding var isAddingDirectionalCueAtPlayhead: Bool
     @Binding var editingDirectionalCue: DirectionalCue?
     @Binding var isAddingAutomationAtPlayhead: Bool
@@ -2431,6 +2522,7 @@ private struct TimelinePopoverAnchorsOverlay: View {
     var body: some View {
         let anyPopoverActive = activeAddPopoverIndex != nil ||
             isAddingMIDICueAtPlayhead || editingMIDICue != nil ||
+            isAddingProPresenterCueAtPlayhead || editingProPresenterCue != nil ||
             isAddingDirectionalCueAtPlayhead || editingDirectionalCue != nil ||
             isAddingAutomationAtPlayhead || editingAutomationPoint != nil ||
             editingTimeSignatureChange != nil ||
@@ -2451,6 +2543,20 @@ private struct TimelinePopoverAnchorsOverlay: View {
                 let clampedCueX = max(24.0, min(max(48.0, geoSize.width - 24.0), rawCueX))
                 let isMIDIEdit = engine.isEditMIDICuesMode && engine.isEditDrawerOpen && engine.selectedEditDrawerItem == .midiCues
                 let yPos = isMIDIEdit ? badgeY : (geoSize.height - 11)
+                return NSRect(x: clampedCueX - 10, y: yPos - 10, width: 20, height: 20)
+            }
+            return nil
+        }()
+
+        let activeProPresenterCueTargetRect: NSRect? = {
+            if isAddingProPresenterCueAtPlayhead {
+                return NSRect(x: playheadAnchorX - 14, y: midY - 14, width: 28, height: 28)
+            } else if let cue = editingProPresenterCue {
+                let dispTime = engine.displayTime(forProPresenterCue: cue)
+                let rawCueX = CGFloat(dispTime) * pixelsPerSecond + scrollX
+                let clampedCueX = max(24.0, min(max(48.0, geoSize.width - 24.0), rawCueX))
+                let isProPEdit = engine.isEditProPresenterMode && engine.isEditDrawerOpen && engine.selectedEditDrawerItem == .proPresenter
+                let yPos = isProPEdit ? badgeY : (geoSize.height - 11)
                 return NSRect(x: clampedCueX - 10, y: yPos - 10, width: 20, height: 20)
             }
             return nil
@@ -2550,6 +2656,15 @@ private struct TimelinePopoverAnchorsOverlay: View {
                 isAddingAtPlayhead: $isAddingMIDICueAtPlayhead,
                 editingCue: $editingMIDICue,
                 targetRect: activeMIDICueTargetRect,
+                engine: engine
+            )
+            .frame(width: geoSize.width, height: geoSize.height)
+            .allowsHitTesting(false)
+
+            ProPresenterCuePopoverPresenter(
+                isAddingAtPlayhead: $isAddingProPresenterCueAtPlayhead,
+                editingCue: $editingProPresenterCue,
+                targetRect: activeProPresenterCueTargetRect,
                 engine: engine
             )
             .frame(width: geoSize.width, height: geoSize.height)
@@ -3165,6 +3280,144 @@ struct MIDICuePopoverPresenter: NSViewRepresentable {
     }
 }
 
+// MARK: - Native ProPresenter Cue Popover Presenter
+
+struct ProPresenterCuePopoverPresenter: NSViewRepresentable {
+    @Binding var isAddingAtPlayhead: Bool
+    @Binding var editingCue: ProPresenterCue?
+    let targetRect: NSRect?
+    let engine: MultitrackAudioEngine
+
+    func makeNSView(context: Context) -> SongSectionPopoverPresenter.PopoverAnchorNSView {
+        let view = SongSectionPopoverPresenter.PopoverAnchorNSView()
+        context.coordinator.anchorView = view
+        return view
+    }
+
+    func updateNSView(_ nsView: SongSectionPopoverPresenter.PopoverAnchorNSView, context: Context) {
+        context.coordinator.anchorView = nsView
+        context.coordinator.update(
+            isAddingAtPlayhead: isAddingAtPlayhead,
+            editingCue: editingCue,
+            targetRect: targetRect,
+            engine: engine,
+            onClose: {
+                self.isAddingAtPlayhead = false
+                self.editingCue = nil
+            }
+        )
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSPopoverDelegate {
+        weak var anchorView: SongSectionPopoverPresenter.PopoverAnchorNSView?
+        private var popover: NSPopover?
+        private var currentlyPresentedKey: String?
+        var onClose: (() -> Void)?
+        private var isProgrammaticClose = false
+
+        func closeProgrammatically() {
+            guard let p = popover else {
+                currentlyPresentedKey = nil
+                return
+            }
+            isProgrammaticClose = true
+            p.delegate = nil
+            p.close()
+            popover = nil
+            currentlyPresentedKey = nil
+            isProgrammaticClose = false
+        }
+
+        func update(
+            isAddingAtPlayhead: Bool,
+            editingCue: ProPresenterCue?,
+            targetRect: NSRect?,
+            engine: MultitrackAudioEngine,
+            onClose: @escaping () -> Void
+        ) {
+            if !isAddingAtPlayhead && editingCue == nil && currentlyPresentedKey == nil {
+                return
+            }
+            self.onClose = onClose
+
+            let presentationKey: String? = {
+                if isAddingAtPlayhead {
+                    return "add_prop_playhead"
+                } else if let cue = editingCue {
+                    return "edit_prop_\(cue.id.uuidString)"
+                }
+                return nil
+            }()
+
+            guard let key = presentationKey, let rect = targetRect else {
+                closeProgrammatically()
+                return
+            }
+
+            if let p = popover, currentlyPresentedKey == key {
+                if p.isShown {
+                    p.positioningRect = rect
+                }
+                return
+            }
+
+            closeProgrammatically()
+
+            guard let anchorView = anchorView else { return }
+            guard anchorView.window != nil else {
+                anchorView.onMoveToWindow = { [weak self] in
+                    self?.update(isAddingAtPlayhead: isAddingAtPlayhead, editingCue: editingCue, targetRect: targetRect, engine: engine, onClose: onClose)
+                }
+                return
+            }
+
+            let p = NSPopover()
+            p.appearance = NSAppearance(named: .darkAqua)
+            p.behavior = .transient
+            p.animates = true
+            p.delegate = self
+
+            let cueTime = editingCue?.time ?? engine.transportPosition.currentTime
+            let contentView = AddProPresenterCuePopoverView(
+                engine: engine,
+                atTime: cueTime,
+                existingCue: editingCue
+            ) { [weak self] in
+                self?.closeProgrammatically()
+                self?.onClose?()
+            }
+
+            let finalSize = AddProPresenterCuePopoverView.popoverSize
+            let hostingController = NSHostingController(rootView: contentView)
+            hostingController.sizingOptions = []
+            hostingController.view.wantsLayer = true
+            hostingController.view.layer?.backgroundColor = NSColor(red: 0.04, green: 0.04, blue: 0.05, alpha: 1.0).cgColor
+            hostingController.preferredContentSize = finalSize
+            p.contentSize = finalSize
+            p.contentViewController = hostingController
+            self.popover = p
+            self.currentlyPresentedKey = key
+
+            let edge: NSRectEdge = isAddingAtPlayhead ? .maxX : .minY
+            p.show(relativeTo: rect, of: anchorView, preferredEdge: edge)
+        }
+
+        func popoverDidClose(_ notification: Notification) {
+            guard !isProgrammaticClose else { return }
+            popover = nil
+            currentlyPresentedKey = nil
+            DispatchQueue.main.async { [weak self] in
+                self?.onClose?()
+            }
+        }
+    }
+}
+
 // MARK: - Native Directional Cue Popover Presenter
 
 struct DirectionalCuePopoverPresenter: NSViewRepresentable {
@@ -3451,18 +3704,21 @@ struct TimelineCuesLaneLayerView: View, Equatable {
     let directionalCues: [DirectionalCue]
     let smpteCue: SMPTECue?
     let midiCues: [MIDICue]
+    let proPresenterCues: [ProPresenterCue]
     let liveSections: [SongSection]
     let pixelsPerSecond: CGFloat
     let totalContentWidth: CGFloat
     let totalHeight: CGFloat
     let laneHeight: CGFloat
     let showSMPTECueOnLane: Bool
+    let showProPresenterCuesOnLane: Bool
     let isEditingArrangement: Bool
     let trimLeadingDuration: TimeInterval
     let trimTrailingDuration: TimeInterval
     let isEditAutomationMode: Bool
     let isEditDirectionalCuesMode: Bool
     let isEditMIDICuesMode: Bool
+    let isEditProPresenterMode: Bool
     let isEditSMPTEMode: Bool
     let isEditDrawerOpen: Bool
     let selectedEditDrawerItem: MultitrackAudioEngine.EditDrawerItem
@@ -3470,6 +3726,7 @@ struct TimelineCuesLaneLayerView: View, Equatable {
     let selectedDirectionalCueId: UUID?
     let selectedMIDICueId: UUID?
     let selectedMIDICueIds: Set<UUID>
+    let selectedProPresenterCueId: UUID?
     let engine: MultitrackAudioEngine
     @Binding var isAddingAutomationAtPlayhead: Bool
     @Binding var editingAutomationPoint: AutomationPoint?
@@ -3479,6 +3736,8 @@ struct TimelineCuesLaneLayerView: View, Equatable {
     @Binding var editingSMPTECue: SMPTECue?
     @Binding var isAddingMIDICueAtPlayhead: Bool
     @Binding var editingMIDICue: MIDICue?
+    @Binding var isAddingProPresenterCueAtPlayhead: Bool
+    @Binding var editingProPresenterCue: ProPresenterCue?
     @Binding var draggingCueId: UUID?
     @Binding var isDraggingSMPTECue: Bool
     @Binding var draggingCuePreviewTime: TimeInterval?
@@ -3495,18 +3754,21 @@ struct TimelineCuesLaneLayerView: View, Equatable {
         lhs.directionalCues == rhs.directionalCues &&
         lhs.smpteCue == rhs.smpteCue &&
         lhs.midiCues == rhs.midiCues &&
+        lhs.proPresenterCues == rhs.proPresenterCues &&
         lhs.liveSections == rhs.liveSections &&
         lhs.pixelsPerSecond == rhs.pixelsPerSecond &&
         lhs.totalContentWidth == rhs.totalContentWidth &&
         lhs.totalHeight == rhs.totalHeight &&
         lhs.laneHeight == rhs.laneHeight &&
         lhs.showSMPTECueOnLane == rhs.showSMPTECueOnLane &&
+        lhs.showProPresenterCuesOnLane == rhs.showProPresenterCuesOnLane &&
         lhs.isEditingArrangement == rhs.isEditingArrangement &&
         lhs.trimLeadingDuration == rhs.trimLeadingDuration &&
         lhs.trimTrailingDuration == rhs.trimTrailingDuration &&
         lhs.isEditAutomationMode == rhs.isEditAutomationMode &&
         lhs.isEditDirectionalCuesMode == rhs.isEditDirectionalCuesMode &&
         lhs.isEditMIDICuesMode == rhs.isEditMIDICuesMode &&
+        lhs.isEditProPresenterMode == rhs.isEditProPresenterMode &&
         lhs.isEditSMPTEMode == rhs.isEditSMPTEMode &&
         lhs.isEditDrawerOpen == rhs.isEditDrawerOpen &&
         lhs.selectedEditDrawerItem == rhs.selectedEditDrawerItem &&
@@ -3514,10 +3776,12 @@ struct TimelineCuesLaneLayerView: View, Equatable {
         lhs.selectedDirectionalCueId == rhs.selectedDirectionalCueId &&
         lhs.selectedMIDICueId == rhs.selectedMIDICueId &&
         lhs.selectedMIDICueIds == rhs.selectedMIDICueIds &&
+        lhs.selectedProPresenterCueId == rhs.selectedProPresenterCueId &&
         lhs.editingAutomationPoint?.id == rhs.editingAutomationPoint?.id &&
         lhs.editingDirectionalCue?.id == rhs.editingDirectionalCue?.id &&
         lhs.editingSMPTECue?.id == rhs.editingSMPTECue?.id &&
         lhs.editingMIDICue?.id == rhs.editingMIDICue?.id &&
+        lhs.editingProPresenterCue?.id == rhs.editingProPresenterCue?.id &&
         lhs.draggingCueId == rhs.draggingCueId &&
         lhs.isDraggingSMPTECue == rhs.isDraggingSMPTECue &&
         lhs.draggingCuePreviewTime == rhs.draggingCuePreviewTime &&
@@ -3583,7 +3847,7 @@ struct TimelineCuesLaneLayerView: View, Equatable {
         let laneTop = totalHeight - laneHeight
         let upperRowY = laneTop + 6.5
         let lowerRowY = laneTop + 16.5
-        let isAnyCueInteractiveMode = isEditAutomationMode || isEditDirectionalCuesMode || isEditMIDICuesMode || isEditSMPTEMode
+        let isAnyCueInteractiveMode = isEditAutomationMode || isEditDirectionalCuesMode || isEditMIDICuesMode || isEditSMPTEMode || isEditProPresenterMode
         let secPerBeat = (60.0 / max(20.0, engine.currentSong.bpm)) * (4.0 / Double(max(1, engine.currentSong.timeSignatureDenominator)))
         
         if !isAnyCueInteractiveMode {
@@ -3664,6 +3928,20 @@ struct TimelineCuesLaneLayerView: View, Equatable {
                             tri.addLine(to: CGPoint(x: cueX - 5.0, y: lowerRowY + 3.5))
                             tri.closeSubpath()
                             context.fill(tri, with: .color(cue.bus.color.opacity(isTrimmedOut ? 0.32 : 1.0)))
+                        }
+
+                        if showProPresenterCuesOnLane {
+                            let proPColor = Color(red: 0.22, green: 0.78, blue: 0.92)
+                            for cue in proPresenterCues {
+                                let isTrimmedOut = engine.isProPresenterCueTrimmedOut(cue)
+                                if isTrimmedOut && !isEditingArrangement { continue }
+                                let rawX = CGFloat(engine.displayTime(forProPresenterCue: cue)) * pixelsPerSecond
+                                guard rawX >= tileStartX - margin && rawX <= tileEndX + margin else { continue }
+                                let cueX = rawX - tileStartX
+                                let markerRect = CGRect(x: cueX - 3.5, y: lowerRowY - 3.5, width: 7.0, height: 7.0)
+                                let path = Path(roundedRect: markerRect, cornerRadius: 1.5)
+                                context.fill(path, with: .color(proPColor.opacity(isTrimmedOut ? 0.32 : 1.0)))
+                            }
                         }
                     }
                     .frame(width: thisTileWidth, height: totalHeight)
@@ -3904,6 +4182,72 @@ struct TimelineCuesLaneLayerView: View, Equatable {
                         Button("Delete MIDI Cue", role: .destructive) {
                             engine.removeMIDICue(id: cue.id)
                         }
+                    }
+                }
+            }
+
+            // 5. ProPresenter 7+ API Cues (Teal-Cyan Rounded Squares in Lower Half of Lane)
+            if showProPresenterCuesOnLane {
+                let proPColor = Color(red: 0.22, green: 0.78, blue: 0.92)
+                ForEach(proPresenterCues) { cue in
+                    let isTrimmedOut = engine.isProPresenterCueTrimmedOut(cue)
+                    if !isTrimmedOut || isEditingArrangement {
+                        let baseTime = engine.displayTime(forProPresenterCue: cue)
+                        let dispTime = (draggingCueId == cue.id ? draggingCuePreviewTime : nil) ?? baseTime
+                        let cueX = CGFloat(dispTime) * pixelsPerSecond
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(proPColor)
+                            .frame(width: 7.5, height: 7.5)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 1.5)
+                                    .stroke(selectedProPresenterCueId == cue.id ? Color.white : Color.clear, lineWidth: 1.0)
+                            )
+                            .frame(width: 18, height: 12)
+                            .contentShape(Rectangle())
+                            .opacity(isTrimmedOut ? 0.32 : 1.0)
+                            .position(x: cueX, y: lowerRowY)
+                            .highPriorityGesture(cueDragGesture(
+                                id: cue.id,
+                                baseTime: baseTime,
+                                onSelect: {
+                                    engine.selectedProPresenterCueId = cue.id
+                                },
+                                onTap: {
+                                    if isEditProPresenterMode {
+                                        isAddingProPresenterCueAtPlayhead = false
+                                        engine.selectedProPresenterCueId = cue.id
+                                        editingProPresenterCue = cue
+                                    } else {
+                                        onSeek(dispTime)
+                                    }
+                                },
+                                onCommit: { newTime in
+                                    engine.moveProPresenterCue(id: cue.id, toDisplayTime: newTime)
+                                }
+                            ))
+                            .help("ProPresenter: \(cue.displaySummary)")
+                            .contextMenu {
+                                Button("Edit ProPresenter Cue (\(cue.displaySummary))...") {
+                                    engine.selectedProPresenterCueId = cue.id
+                                    isAddingProPresenterCueAtPlayhead = false
+                                    editingProPresenterCue = cue
+                                }
+                                Button("Nudge ProPresenter Cue") {
+                                    engine.selectedProPresenterCueId = cue.id
+                                    engine.isNudgingProPresenterCue = true
+                                }
+                                Button("Test ProPresenter Cue") {
+                                    ProPresenterAPIClient.shared.fire(
+                                        cue: cue,
+                                        songTarget: engine.currentSong.proPresenterTarget,
+                                        kind: .manualTest
+                                    )
+                                }
+                                Divider()
+                                Button("Delete ProPresenter Cue", role: .destructive) {
+                                    engine.removeProPresenterCue(id: cue.id)
+                                }
+                            }
                     }
                 }
             }

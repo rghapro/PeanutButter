@@ -34,6 +34,12 @@ public struct AddSongMenuPopoverView: View {
         case timeSig
     }
 
+    private enum ClickAndPadDurationMode: String, CaseIterable {
+        case infiniteLoop = "Infinite Loop"
+        case fixedMeasures = "Fixed"
+        case fullSong = "Full Song"
+    }
+
     private static let minBPM: Double = 20.0
     private static let maxBPM: Double = 300.0
     private static let timeSignatureOptions: [TimeSignatureOption] = [
@@ -59,7 +65,7 @@ public struct AddSongMenuPopoverView: View {
     @State private var ambientPadEnabled: Bool = true
     @State private var selectedPadPackId: String = PadLibraryManager.shared.activePackId
     @State private var selectedKey: String = "C"
-    @State private var infiniteLoop: Bool = true
+    @State private var durationMode: ClickAndPadDurationMode = .infiniteLoop
     @State private var measuresText: String = "300"
     @State private var hoveredPadPackId: String? = nil
     @State private var renamingPadPackId: String? = nil
@@ -307,6 +313,64 @@ public struct AddSongMenuPopoverView: View {
                     .background(cardBackground)
                     .cornerRadius(10)
 
+                    // DURATION Section
+                    VStack(alignment: .leading, spacing: 6) {
+                        sectionHeader("DURATION")
+
+                        VStack(spacing: 0) {
+                            Picker("", selection: $durationMode) {
+                                ForEach(ClickAndPadDurationMode.allCases, id: \.self) { mode in
+                                    Text(mode.rawValue).tag(mode)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+
+                            if durationMode == .fixedMeasures {
+                                rowDivider
+
+                                HStack {
+                                    Text("Measures")
+                                        .font(.system(size: 13, weight: .regular))
+                                        .foregroundColor(.white)
+                                    Spacer()
+                                    TextField("300", text: $measuresText)
+                                        .textFieldStyle(.plain)
+                                        .multilineTextAlignment(.trailing)
+                                        .font(.system(size: 13, design: .monospaced))
+                                        .foregroundColor(.white)
+                                        .frame(width: 64)
+                                        .onChange(of: measuresText) { _, newVal in
+                                            let digits = newVal.filter { $0.isNumber }
+                                            if digits != newVal {
+                                                measuresText = digits
+                                            }
+                                        }
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 11)
+                            }
+                        }
+                        .background(cardBackground)
+                        .cornerRadius(10)
+
+                        if durationMode == .infiniteLoop {
+                            Text("Loops a 4-bar click indefinitely after a 2-bar Count Off.")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(Color(white: 0.50))
+                                .padding(.horizontal, 6)
+                                .padding(.top, 2)
+                        } else if durationMode == .fullSong {
+                            Text("Starts with a 2-bar Count Off and opens Edit Mode so you can build out the full song map.")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(Color(white: 0.50))
+                                .padding(.horizontal, 6)
+                                .padding(.top, 2)
+                        }
+                    }
+
                     // CLICK Type + Nudge + Dual Tempo & Time Sig Wheels
                     VStack(alignment: .leading, spacing: 6) {
                         sectionHeader("CLICK")
@@ -398,52 +462,6 @@ public struct AddSongMenuPopoverView: View {
                             .foregroundColor(Color(white: 0.50))
                             .padding(.horizontal, 6)
                             .padding(.top, 2)
-                    }
-
-                    // DURATION Section
-                    VStack(alignment: .leading, spacing: 6) {
-                        sectionHeader("DURATION")
-
-                        VStack(spacing: 0) {
-                            HStack {
-                                Text("Infinite Loop")
-                                    .font(.system(size: 13, weight: .regular))
-                                    .foregroundColor(.white)
-                                Spacer()
-                                Toggle("", isOn: $infiniteLoop)
-                                    .toggleStyle(SwitchToggleStyle(tint: Color(red: 0.25, green: 0.68, blue: 0.98)))
-                                    .labelsHidden()
-                            }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 9)
-
-                            rowDivider
-
-                            HStack {
-                                Text("Measures")
-                                    .font(.system(size: 13, weight: .regular))
-                                    .foregroundColor(.white)
-                                Spacer()
-                                TextField("300", text: $measuresText)
-                                    .textFieldStyle(.plain)
-                                    .multilineTextAlignment(.trailing)
-                                    .font(.system(size: 13, design: .monospaced))
-                                    .foregroundColor(.white)
-                                    .frame(width: 64)
-                                    .onChange(of: measuresText) { _, newVal in
-                                        let digits = newVal.filter { $0.isNumber }
-                                        if digits != newVal {
-                                            measuresText = digits
-                                        }
-                                    }
-                            }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 11)
-                            .disabled(infiniteLoop)
-                            .opacity(infiniteLoop ? 0.42 : 1.0)
-                        }
-                        .background(cardBackground)
-                        .cornerRadius(10)
                     }
                 }
                 .padding(.horizontal, 14)
@@ -1029,6 +1047,7 @@ public struct AddSongMenuPopoverView: View {
         commitTypedTempoInput()
         let ts = selectedTimeSig
         let parsedMeasures = max(1, min(999, Int(measuresText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 300))
+        let isFullSong = (durationMode == .fullSong)
         engine.addClickAndPadToSetlist(
             name: nameText,
             bpm: selectedBPM,
@@ -1037,10 +1056,15 @@ public struct AddSongMenuPopoverView: View {
             ambientPadEnabled: ambientPadEnabled,
             padPresetId: selectedPadPackId,
             musicalKey: selectedKey,
-            infiniteLoop: infiniteLoop,
+            infiniteLoop: durationMode == .infiniteLoop,
             measures: parsedMeasures,
+            fullSongMode: isFullSong,
             at: insertAtIndex
         )
+        if isFullSong {
+            engine.isEditDrawerOpen = true
+            engine.selectEditDrawerItem(.setlistSongMap)
+        }
         onDismiss()
     }
 

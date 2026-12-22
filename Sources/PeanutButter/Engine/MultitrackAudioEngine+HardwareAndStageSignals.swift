@@ -566,7 +566,8 @@ extension MultitrackAudioEngine {
                     bpm: song.bpm,
                     originalBPM: song.originalBPM,
                     keyChangeSignature: song.pitchKeyChangeSignature,
-                    trackIds: targetTrackIds
+                    trackIds: targetTrackIds,
+                    sampleRateHz: Int(getCanonicalProcessingFormat().sampleRate.rounded())
                 )
             } else {
                 canDropTransposed = true
@@ -1090,14 +1091,7 @@ extension MultitrackAudioEngine {
         backgroundPrefetchTasksBySong.values.forEach { $0.cancel() }
         backgroundPrefetchTasksBySong.removeAll()
 
-        transposeTasksBySong.values.forEach { $0.cancel() }
-        transposeTasksBySong.removeAll()
-        transposeTaskTokensBySong.removeAll()
-        transposeProgressBySong.removeAll()
-        transposeGeneration &+= 1
-        isTransposing = false
-        transposingSongId = nil
-        transposeProgress = 0.0
+        cancelAllCoordinatedTransposeJobs()
 
         let shouldRestartActiveHydration = (activeSongHydrationTask != nil)
         activeSongHydrationTask?.cancel()

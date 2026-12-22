@@ -10,6 +10,15 @@ import os
 
 @MainActor
 extension MultitrackAudioEngine {
+    /// True when the active song has only generated Click/Guide tracks (no audio stem tracks),
+    /// such as a Click & Pad song whose sections can be freely created, relabeled, and resized in bars.
+    public var isCurrentSongStemlessClickAndPad: Bool {
+        if !tracks.isEmpty {
+            return tracks.allSatisfy { Self.isClickOrGuideTrack($0) }
+        }
+        return !currentSong.sections.isEmpty && currentSong.clickSource == .generated && currentSong.guideSource == .generated
+    }
+
     /// True when editing sections or arrangement (drawer open to Setlist/Song Map or Song Sections, or in Trim mode)
     public var isEditingArrangement: Bool {
         return (isEditDrawerOpen && (selectedEditDrawerItem == .setlistSongMap || selectedEditDrawerItem == .songSections)) ||
@@ -103,6 +112,10 @@ extension MultitrackAudioEngine {
     public func isMIDICueTrimmedOut(_ cue: MIDICue) -> Bool {
         return isCueInTrimmedRegion(cueTime: cue.time, sectionId: cue.sectionId)
     }
+
+    public func isProPresenterCueTrimmedOut(_ cue: ProPresenterCue) -> Bool {
+        return isCueInTrimmedRegion(cueTime: cue.time, sectionId: cue.sectionId)
+    }
     
     public func isDirectionalCueTrimmedOut(_ cue: DirectionalCue) -> Bool {
         return isCueInTrimmedRegion(cueTime: cue.time, sectionId: cue.sectionId)
@@ -170,6 +183,10 @@ extension MultitrackAudioEngine {
     public func displayTime(forMIDICue cue: MIDICue) -> TimeInterval {
         return displayTimeForCue(cueTime: cue.time, sectionId: cue.sectionId)
     }
+
+    public func displayTime(forProPresenterCue cue: ProPresenterCue) -> TimeInterval {
+        return displayTimeForCue(cueTime: cue.time, sectionId: cue.sectionId)
+    }
     
     public func displayTime(forDirectionalCue cue: DirectionalCue) -> TimeInterval {
         return displayTimeForCue(cueTime: cue.time, sectionId: cue.sectionId)
@@ -205,6 +222,15 @@ extension MultitrackAudioEngine {
         cue.time = rawTime
         if let secId = secId { cue.sectionId = secId }
         updateMIDICue(cue)
+    }
+
+    public func moveProPresenterCue(id: UUID, toDisplayTime displayTime: TimeInterval) {
+        let snappedDisp = snapTimeToBeatGrid(displayTime)
+        let (rawTime, secId) = rawTimeAndSection(forDisplayTime: snappedDisp)
+        guard var cue = currentSong.proPresenterCues.first(where: { $0.id == id }) else { return }
+        cue.time = rawTime
+        if let secId = secId { cue.sectionId = secId }
+        updateProPresenterCue(cue)
     }
 
     public func moveMIDICues(ids: Set<UUID>, byDisplayDelta delta: TimeInterval) {
@@ -260,6 +286,14 @@ extension MultitrackAudioEngine {
                 }
             }
         }
+        for idx in 0..<song.proPresenterCues.count {
+            if rebindByCurrentTime || song.proPresenterCues[idx].sectionId == nil || !validIds.contains(song.proPresenterCues[idx].sectionId!) {
+                let t = song.proPresenterCues[idx].time
+                if let sec = song.sections.first(where: { t >= $0.startTime - 0.005 && t < $0.endTime - 0.005 }) ?? song.sections.last(where: { t >= $0.startTime - 0.005 }) {
+                    song.proPresenterCues[idx].sectionId = sec.id
+                }
+            }
+        }
         for idx in 0..<song.directionalCues.count {
             if rebindByCurrentTime || song.directionalCues[idx].sectionId == nil || !validIds.contains(song.directionalCues[idx].sectionId!) {
                 let t = song.directionalCues[idx].time
@@ -293,6 +327,7 @@ extension MultitrackAudioEngine {
         }
         if currentSong.activeArrangementId == nil && currentSong.isCurrentSectionsMatchingDefault {
             currentSong.defaultMidiCues = currentSong.midiCues
+            currentSong.defaultProPresenterCues = currentSong.proPresenterCues
             currentSong.defaultDirectionalCues = currentSong.directionalCues
             currentSong.defaultAutomationPoints = currentSong.automationPoints
             currentSong.defaultSmpteCue = currentSong.smpteCue
@@ -325,6 +360,11 @@ extension MultitrackAudioEngine {
                 for cueIdx in 0..<currentSong.midiCues.count {
                     if currentSong.midiCues[cueIdx].sectionId == secId {
                         currentSong.midiCues[cueIdx].time += shiftDelta
+                    }
+                }
+                for cueIdx in 0..<currentSong.proPresenterCues.count {
+                    if currentSong.proPresenterCues[cueIdx].sectionId == secId {
+                        currentSong.proPresenterCues[cueIdx].time += shiftDelta
                     }
                 }
                 for cueIdx in 0..<currentSong.directionalCues.count {
@@ -360,15 +400,28 @@ extension MultitrackAudioEngine {
                     timeSignatureDenominator: ts.denominator
                 )
             }
+            let isStemless = isCurrentSongStemlessClickAndPad
             currentSong.sections[i].startTime = currentArrangementTime
             currentSong.sections[i].startMeasure = currentMeasure
+            if isStemless {
+                currentSong.sections[i].audioStartTime = currentArrangementTime
+                currentSong.sections[i].originalAudioStartTime = currentArrangementTime
+                if currentSong.sections[i].leadingTrimDuration <= 0.001 && currentSong.sections[i].trailingTrimDuration <= 0.001 {
+                    currentSong.sections[i].originalDuration = currentSong.sections[i].duration
+                }
+            }
             
             currentArrangementTime += currentSong.sections[i].duration
             currentMeasure += currentSong.sections[i].measureCount
         }
         
+        if isCurrentSongStemlessClickAndPad && currentSong.activeArrangementId == nil {
+            currentSong.defaultSections = currentSong.sections
+        }
+        
         ensureCuesTaggedToSections(in: &currentSong)
         currentSong.midiCues.sort { $0.time < $1.time }
+        currentSong.proPresenterCues.sort { $0.time < $1.time }
         currentSong.directionalCues.sort { $0.time < $1.time }
         currentSong.automationPoints.sort { $0.time < $1.time }
         
@@ -388,9 +441,11 @@ extension MultitrackAudioEngine {
             currentSetlist.songs[currentSongIndex].sections = currentSong.sections
             currentSetlist.songs[currentSongIndex].defaultSections = currentSong.defaultSections
             currentSetlist.songs[currentSongIndex].midiCues = currentSong.midiCues
+            currentSetlist.songs[currentSongIndex].proPresenterCues = currentSong.proPresenterCues
             currentSetlist.songs[currentSongIndex].directionalCues = currentSong.directionalCues
             currentSetlist.songs[currentSongIndex].automationPoints = currentSong.automationPoints
             currentSetlist.songs[currentSongIndex].defaultMidiCues = currentSong.defaultMidiCues
+            currentSetlist.songs[currentSongIndex].defaultProPresenterCues = currentSong.defaultProPresenterCues
             currentSetlist.songs[currentSongIndex].defaultDirectionalCues = currentSong.defaultDirectionalCues
             currentSetlist.songs[currentSongIndex].defaultAutomationPoints = currentSong.defaultAutomationPoints
             currentSetlist.songs[currentSongIndex].smpteCue = currentSong.smpteCue
@@ -459,6 +514,11 @@ extension MultitrackAudioEngine {
                     currentSong.midiCues[cueIdx].time -= leadingTrimDelta
                 }
             }
+            for cueIdx in 0..<currentSong.proPresenterCues.count {
+                if currentSong.proPresenterCues[cueIdx].sectionId == secId {
+                    currentSong.proPresenterCues[cueIdx].time -= leadingTrimDelta
+                }
+            }
             for cueIdx in 0..<currentSong.directionalCues.count {
                 if currentSong.directionalCues[cueIdx].sectionId == secId {
                     currentSong.directionalCues[cueIdx].time -= leadingTrimDelta
@@ -516,6 +576,11 @@ extension MultitrackAudioEngine {
                     currentSong.midiCues[cueIdx].time -= leadingTrimDelta
                 }
             }
+            for cueIdx in 0..<currentSong.proPresenterCues.count {
+                if currentSong.proPresenterCues[cueIdx].sectionId == sectionId {
+                    currentSong.proPresenterCues[cueIdx].time -= leadingTrimDelta
+                }
+            }
             for cueIdx in 0..<currentSong.directionalCues.count {
                 if currentSong.directionalCues[cueIdx].sectionId == sectionId {
                     currentSong.directionalCues[cueIdx].time -= leadingTrimDelta
@@ -541,30 +606,125 @@ extension MultitrackAudioEngine {
         restoreArrangementFromSave(forSongIndex: currentSongIndex)
     }
     
-    public func updateSectionDetails(id: UUID, name: String, abbreviation: String, playGuideCue: Bool, playCountIn: Bool, includeNumberInGuide: Bool = true) {
+    public func updateSectionDetails(
+        id: UUID,
+        name: String,
+        abbreviation: String,
+        playGuideCue: Bool,
+        playCountIn: Bool,
+        includeNumberInGuide: Bool = true,
+        measureCount: Int? = nil
+    ) {
         guard let idx = currentSong.sections.firstIndex(where: { $0.id == id }) else { return }
         currentSong.sections[idx].name = name
         currentSong.sections[idx].abbreviation = abbreviation
         currentSong.sections[idx].playSectionGuideCue = playGuideCue
         currentSong.sections[idx].playSectionCountIn = playCountIn
         currentSong.sections[idx].includeNumberInGuide = includeNumberInGuide
-        if let defIdx = currentSong.defaultSections.firstIndex(where: { $0.id == id }) {
-            currentSong.defaultSections[defIdx].name = name
-            currentSong.defaultSections[defIdx].abbreviation = abbreviation
-            currentSong.defaultSections[defIdx].playSectionGuideCue = playGuideCue
-            currentSong.defaultSections[defIdx].playSectionCountIn = playCountIn
-            currentSong.defaultSections[defIdx].includeNumberInGuide = includeNumberInGuide
-        } else if currentSong.activeArrangementId == nil {
-            currentSong.defaultSections = currentSong.sections.filter { !$0.effectiveIsClickSection }
+        let didResizeStemless: Bool
+        if let newMeasures = measureCount, isCurrentSongStemlessClickAndPad {
+            let clamped = max(1, min(64, newMeasures))
+            let refSourceTime = currentSong.sections[idx].sourceAudioStartTime
+            let localBPM = currentSong.instantaneousBPM(atSourceTime: refSourceTime)
+            let (tsNum, tsDen) = currentSong.timeSignature(atSourceTime: refSourceTime)
+            let beatDur = (60.0 / localBPM) * (4.0 / Double(max(1, tsDen)))
+            let newDur = Double(clamped * max(1, tsNum)) * beatDur
+            currentSong.sections[idx].duration = newDur
+            currentSong.sections[idx].originalDuration = newDur
+            currentSong.sections[idx].measureCount = clamped
+            currentSong.sections[idx].leadingTrimDuration = 0.0
+            currentSong.sections[idx].trailingTrimDuration = 0.0
+            currentSong.sections[idx].isClickSection = false
+            didResizeStemless = true
+        } else {
+            didResizeStemless = false
         }
-        if currentSongIndex >= 0 && currentSongIndex < currentSetlist.songs.count {
-            currentSetlist.songs[currentSongIndex].sections = currentSong.sections
-            currentSetlist.songs[currentSongIndex].defaultSections = currentSong.defaultSections
+        if didResizeStemless {
+            reindexArrangement()
+        } else {
+            if let defIdx = currentSong.defaultSections.firstIndex(where: { $0.id == id }) {
+                currentSong.defaultSections[defIdx].name = name
+                currentSong.defaultSections[defIdx].abbreviation = abbreviation
+                currentSong.defaultSections[defIdx].playSectionGuideCue = playGuideCue
+                currentSong.defaultSections[defIdx].playSectionCountIn = playCountIn
+                currentSong.defaultSections[defIdx].includeNumberInGuide = includeNumberInGuide
+            } else if currentSong.activeArrangementId == nil {
+                currentSong.defaultSections = currentSong.sections.filter { !$0.effectiveIsClickSection }
+            }
+            if currentSongIndex >= 0 && currentSongIndex < currentSetlist.songs.count {
+                currentSetlist.songs[currentSongIndex].sections = currentSong.sections
+                currentSetlist.songs[currentSongIndex].defaultSections = currentSong.defaultSections
+            }
         }
         regenerateGuideTrack()
         regenerateClickTrack()
         markSessionChanged()
         objectWillChange.send()
+    }
+
+    /// Inserts a named section of `measures` bars into a stemless Click & Pad song map and disables auto-infinite loop.
+    public func insertStemlessSongSection(name: String, abbreviation: String, measures: Int, afterIndex: Int) {
+        snapshotDefaultBaselineIfUnmodified()
+        let clampedMeasures = max(1, min(64, measures))
+        let refSourceTime: TimeInterval = (afterIndex >= 0 && afterIndex < currentSong.sections.count)
+            ? (currentSong.sections[afterIndex].sourceAudioStartTime + currentSong.sections[afterIndex].duration)
+            : 0.0
+        let localBPM = currentSong.instantaneousBPM(atSourceTime: refSourceTime)
+        let (tsNum, tsDen) = currentSong.timeSignature(atSourceTime: refSourceTime)
+        let beatDur = (60.0 / localBPM) * (4.0 / Double(max(1, tsDen)))
+        let dur = Double(clampedMeasures * max(1, tsNum)) * beatDur
+        let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isCountOff = (lower == "count off" || lower == "count in")
+
+        let newSection = SongSection(
+            id: UUID(),
+            name: name,
+            abbreviation: abbreviation,
+            startTime: 0.0,
+            audioStartTime: 0.0,
+            duration: dur,
+            startMeasure: 1,
+            measureCount: clampedMeasures,
+            playSectionGuideCue: !isCountOff,
+            playSectionCountIn: true,
+            includeNumberInGuide: !isCountOff,
+            isClickSection: false
+        )
+
+        if currentSong.autoInfiniteLoop {
+            currentSong.autoInfiniteLoop = false
+            if currentSongIndex >= 0 && currentSongIndex < currentSetlist.songs.count {
+                currentSetlist.songs[currentSongIndex].autoInfiniteLoop = false
+            }
+            if isLoopActive {
+                isLoopActive = false
+                loopedSection = nil
+            }
+        }
+
+        let insertPos = max(0, min(currentSong.sections.count, afterIndex + 1))
+        currentSong.sections.insert(newSection, at: insertPos)
+        reindexArrangement()
+        regenerateGuideTrack()
+        regenerateClickTrack()
+        markSessionChanged()
+        objectWillChange.send()
+    }
+
+    /// Duplicates an existing section immediately after itself.
+    public func duplicateSection(id: UUID) {
+        guard let idx = currentSong.sections.firstIndex(where: { $0.id == id }) else { return }
+        if isCurrentSongStemlessClickAndPad && currentSong.autoInfiniteLoop {
+            currentSong.autoInfiniteLoop = false
+            if currentSongIndex >= 0 && currentSongIndex < currentSetlist.songs.count {
+                currentSetlist.songs[currentSongIndex].autoInfiniteLoop = false
+            }
+            if isLoopActive {
+                isLoopActive = false
+                loopedSection = nil
+            }
+        }
+        insertSection(from: currentSong.sections[idx], afterIndex: idx)
     }
     
     
@@ -576,6 +736,7 @@ extension MultitrackAudioEngine {
         
         let removed = currentSong.sections.remove(at: index)
         currentSong.midiCues.removeAll { $0.sectionId == removed.id }
+        currentSong.proPresenterCues.removeAll { $0.sectionId == removed.id }
         currentSong.directionalCues.removeAll { $0.sectionId == removed.id }
         currentSong.automationPoints.removeAll { $0.sectionId == removed.id }
         if loopedSection?.id == removed.id {
@@ -618,6 +779,9 @@ extension MultitrackAudioEngine {
         
         for i in 0..<currentSong.midiCues.count where currentSong.midiCues[i].sectionId == removed.id {
             currentSong.midiCues[i].sectionId = prevId
+        }
+        for i in 0..<currentSong.proPresenterCues.count where currentSong.proPresenterCues[i].sectionId == removed.id {
+            currentSong.proPresenterCues[i].sectionId = prevId
         }
         for i in 0..<currentSong.directionalCues.count where currentSong.directionalCues[i].sectionId == removed.id {
             currentSong.directionalCues[i].sectionId = prevId
@@ -703,6 +867,19 @@ extension MultitrackAudioEngine {
                     ))
                 }
             }
+            for cue in currentSong.proPresenterCues where cue.sectionId == donor.id {
+                let rel = max(0.0, cue.time - donor.startTime)
+                if rel < targetSection.duration {
+                    currentSong.proPresenterCues.append(ProPresenterCue(
+                        id: UUID(),
+                        time: targetSection.startTime + rel,
+                        sectionId: targetSection.id,
+                        action: cue.action,
+                        disableLoop: cue.disableLoop,
+                        cueDescription: cue.cueDescription
+                    ))
+                }
+            }
             for cue in currentSong.directionalCues where cue.sectionId == donor.id {
                 let rel = max(0.0, cue.time - donor.startTime)
                 if rel < targetSection.duration {
@@ -760,8 +937,25 @@ extension MultitrackAudioEngine {
                     ))
                 }
             }
+            let donorProP = currentSong.defaultProPresenterCues.filter {
+                $0.sectionId == sourceSection.id || ($0.time >= sourceSection.startTime - 0.005 && $0.time < sourceSection.endTime - 0.005)
+            }
+            for cue in donorProP {
+                let rel = max(0.0, cue.time - sourceSection.startTime)
+                if rel < targetSection.duration {
+                    currentSong.proPresenterCues.append(ProPresenterCue(
+                        id: UUID(),
+                        time: targetSection.startTime + rel,
+                        sectionId: targetSection.id,
+                        action: cue.action,
+                        disableLoop: cue.disableLoop,
+                        cueDescription: cue.cueDescription
+                    ))
+                }
+            }
         }
         syncCurrentSongMIDICuesToSetlist()
+        syncCurrentSongProPresenterCuesToSetlist()
         syncCurrentSongDirectionalCuesToSetlist()
         syncCurrentSongAutomationToSetlist()
     }
@@ -785,6 +979,7 @@ extension MultitrackAudioEngine {
         
         // Remove previous cues belonging to this click section before re-applying
         currentSong.midiCues.removeAll { $0.sectionId == sec.id }
+        currentSong.proPresenterCues.removeAll { $0.sectionId == sec.id }
         currentSong.directionalCues.removeAll { $0.sectionId == sec.id }
         currentSong.automationPoints.removeAll { $0.sectionId == sec.id }
         
@@ -885,6 +1080,20 @@ extension MultitrackAudioEngine {
                     currentSong.midiCues.append(copy)
                 }
             }
+            let donorProP = currentSong.proPresenterCues.filter { $0.sectionId == activeDonor.id }
+            for cue in donorProP {
+                let rel = max(0.0, cue.time - activeDonor.startTime)
+                if rel < newSection.duration {
+                    currentSong.proPresenterCues.append(ProPresenterCue(
+                        id: UUID(),
+                        time: initialStartTime + rel,
+                        sectionId: newSection.id,
+                        action: cue.action,
+                        disableLoop: cue.disableLoop,
+                        cueDescription: cue.cueDescription
+                    ))
+                }
+            }
             let donorDir = currentSong.directionalCues.filter { $0.sectionId == activeDonor.id }
             for cue in donorDir {
                 let rel = max(0.0, cue.time - activeDonor.startTime)
@@ -944,6 +1153,22 @@ extension MultitrackAudioEngine {
                             cueDescription: cue.cueDescription
                         )
                     )
+                }
+            }
+            let donorDefaultProP = currentSong.defaultProPresenterCues.filter {
+                $0.sectionId == defaultDonor.id || ($0.time >= defaultDonor.startTime - 0.005 && $0.time < defaultDonor.endTime - 0.005)
+            }
+            for cue in donorDefaultProP {
+                let rel = max(0.0, cue.time - defaultDonor.startTime)
+                if rel < newSection.duration {
+                    currentSong.proPresenterCues.append(ProPresenterCue(
+                        id: UUID(),
+                        time: initialStartTime + rel,
+                        sectionId: newSection.id,
+                        action: cue.action,
+                        disableLoop: cue.disableLoop,
+                        cueDescription: cue.cueDescription
+                    ))
                 }
             }
         }
@@ -1289,6 +1514,9 @@ extension MultitrackAudioEngine {
         if !currentSong.defaultMidiCues.isEmpty {
             currentSong.midiCues = currentSong.defaultMidiCues
         }
+        if !currentSong.defaultProPresenterCues.isEmpty {
+            currentSong.proPresenterCues = currentSong.defaultProPresenterCues
+        }
         if !currentSong.defaultDirectionalCues.isEmpty {
             currentSong.directionalCues = currentSong.defaultDirectionalCues
         }
@@ -1632,6 +1860,7 @@ extension MultitrackAudioEngine {
         // If we are currently on Default with unmodified sections, keep Default's baseline cues up to date
         if song.activeArrangementId == nil && song.isCurrentSectionsMatchingDefault {
             song.defaultMidiCues = song.midiCues
+            song.defaultProPresenterCues = song.proPresenterCues
             song.defaultDirectionalCues = song.directionalCues
             song.defaultSmpteCue = song.smpteCue
         }
@@ -1660,6 +1889,16 @@ extension MultitrackAudioEngine {
             } else if arr.usesCustomMIDICues && arr.midiCues.isEmpty && !projMidi.isEmpty {
                 arr.midiCues = projMidi
             }
+            let projProP = projectProPresenterCuesOntoSections(
+                sourceSections: !song.defaultProPresenterCues.isEmpty ? song.defaultSections : song.sections,
+                sourceProPresenter: !song.defaultProPresenterCues.isEmpty ? song.defaultProPresenterCues : song.proPresenterCues,
+                targetSections: arr.sections
+            )
+            if !arr.usesCustomProPresenterCues && !projProP.isEmpty {
+                arr.proPresenterCues = projProP
+            } else if arr.usesCustomProPresenterCues && arr.proPresenterCues.isEmpty && !projProP.isEmpty {
+                arr.proPresenterCues = projProP
+            }
             if arr.directionalCues.isEmpty && !projDir.isEmpty {
                 arr.directionalCues = projDir
             }
@@ -1671,6 +1910,7 @@ extension MultitrackAudioEngine {
             song.activeArrangementId = targetId
             song.sections = arr.sections
             song.midiCues = arr.midiCues
+            song.proPresenterCues = arr.proPresenterCues
             song.directionalCues = arr.directionalCues
             song.automationPoints = arr.automationPoints
             song.smpteCue = arr.smpteCue
@@ -1699,6 +1939,14 @@ extension MultitrackAudioEngine {
             if song.defaultMidiCues.isEmpty && !projMidi.isEmpty {
                 song.defaultMidiCues = projMidi
             }
+            let projProP = projectProPresenterCuesOntoSections(
+                sourceSections: song.sections,
+                sourceProPresenter: song.proPresenterCues,
+                targetSections: song.defaultSections
+            )
+            if song.defaultProPresenterCues.isEmpty && !projProP.isEmpty {
+                song.defaultProPresenterCues = projProP
+            }
             if song.defaultDirectionalCues.isEmpty && !projDir.isEmpty {
                 song.defaultDirectionalCues = projDir
             }
@@ -1725,6 +1973,7 @@ extension MultitrackAudioEngine {
             isLoopActive = false
             queuedNextSection = nil
             selectedMIDICueId = nil
+            selectedProPresenterCueId = nil
             selectedDirectionalCueId = nil
             selectedAutomationPointId = nil
             reindexArrangement()
@@ -1787,6 +2036,7 @@ extension MultitrackAudioEngine {
         )
         ensureCuesTaggedToSections(in: &song)
         let isCustomMidi = midiCuesDifferFromProjectedDefault(for: song, targetSections: song.sections)
+        let isCustomProP = proPresenterCuesDifferFromProjectedDefault(for: song, targetSections: song.sections)
         
         let newArr = SavedArrangement(
             id: UUID(),
@@ -1802,7 +2052,9 @@ extension MultitrackAudioEngine {
             preserveVocalFormants: song.preserveVocalFormants,
             clickGuideState: captureClickGuideState(from: song),
             padTransitionState: capturePadTransitionState(from: song),
-            hasCustomMIDICues: isCustomMidi
+            hasCustomMIDICues: isCustomMidi,
+            proPresenterCues: song.proPresenterCues,
+            hasCustomProPresenterCues: isCustomProP
         )
         
         song.savedArrangements.append(newArr)
@@ -1849,6 +2101,11 @@ extension MultitrackAudioEngine {
         if song.savedArrangements[arrIdx].usesCustomMIDICues ||
            midiCuesDifferFromProjectedDefault(for: song, targetSections: song.sections) {
             song.savedArrangements[arrIdx].hasCustomMIDICues = true
+        }
+        song.savedArrangements[arrIdx].proPresenterCues = song.proPresenterCues
+        if song.savedArrangements[arrIdx].usesCustomProPresenterCues ||
+           proPresenterCuesDifferFromProjectedDefault(for: song, targetSections: song.sections) {
+            song.savedArrangements[arrIdx].hasCustomProPresenterCues = true
         }
         song.savedArrangements[arrIdx].directionalCues = song.directionalCues
         song.savedArrangements[arrIdx].automationPoints = song.automationPoints
@@ -1908,6 +2165,15 @@ extension MultitrackAudioEngine {
                 ).0
             } else {
                 song.midiCues = saved.midiCues
+            }
+            if !saved.usesCustomProPresenterCues && !song.defaultProPresenterCues.isEmpty {
+                song.proPresenterCues = projectProPresenterCuesOntoSections(
+                    sourceSections: !song.defaultSections.isEmpty ? song.defaultSections : song.sections,
+                    sourceProPresenter: song.defaultProPresenterCues,
+                    targetSections: saved.sections
+                )
+            } else {
+                song.proPresenterCues = saved.proPresenterCues
             }
             song.directionalCues = saved.directionalCues
             song.automationPoints = saved.automationPoints
@@ -2106,18 +2372,21 @@ extension MultitrackAudioEngine {
 
         let jsonURL = pkgURL.appendingPathComponent("song.json")
         let data: Data? = {
-            if FileManager.default.isReadableFile(atPath: jsonURL.path),
+            let isCloud = LibraryBrowserManager.isCloudStorageURL(jsonURL)
+            if (!isCloud || LibraryBrowserManager.checkIsDownloaded(at: jsonURL)),
+               FileManager.default.isReadableFile(atPath: jsonURL.path),
                let localData = try? Data(contentsOf: jsonURL) {
                 return localData
             }
-            return LibraryBrowserManager.coordinateReadSmallCloudFile(at: jsonURL, timeout: 4.0)
+            return LibraryBrowserManager.coordinateReadSmallCloudFile(at: jsonURL, timeout: 5.0)
         }()
         guard let data,
               let meta = try? JSONDecoder().decode(SongPackageMetadata.self, from: data) else {
             return
         }
         let hasLibCharts = meta.chart != nil || !(meta.chartVariants ?? []).isEmpty
-        guard !meta.savedArrangements.isEmpty || hasLibCharts else {
+        let hasLibProPresenter = meta.proPresenterTarget != nil || !meta.proPresenterCues.isEmpty || !(meta.defaultProPresenterCues ?? []).isEmpty
+        guard !meta.savedArrangements.isEmpty || hasLibCharts || hasLibProPresenter else {
             return
         }
 
@@ -2136,6 +2405,28 @@ extension MultitrackAudioEngine {
 
         var changed = false
         var chartsChanged = false
+        if song.proPresenterTarget == nil, let libTarget = meta.proPresenterTarget {
+            song.proPresenterTarget = libTarget
+            changed = true
+        }
+        if song.defaultProPresenterCues.isEmpty, let libDefProP = meta.defaultProPresenterCues, !libDefProP.isEmpty {
+            song.defaultProPresenterCues = libDefProP
+            changed = true
+        } else if song.defaultProPresenterCues.isEmpty && !meta.proPresenterCues.isEmpty {
+            song.defaultProPresenterCues = meta.proPresenterCues
+            changed = true
+        }
+        if song.proPresenterCues.isEmpty && !meta.proPresenterCues.isEmpty {
+            let srcSections = !meta.defaultSections.isEmpty ? meta.defaultSections : meta.sections
+            song.proPresenterCues = srcSections.isEmpty
+                ? meta.proPresenterCues
+                : projectProPresenterCuesOntoSections(
+                    sourceSections: srcSections,
+                    sourceProPresenter: meta.proPresenterCues,
+                    targetSections: song.sections
+                )
+            changed = true
+        }
         for rawLibArr in meta.savedArrangements where !rawLibArr.sections.isEmpty {
             let normName = rawLibArr.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let libArr = PlaybackImporter.remapArrangementTrackIDs(
@@ -2205,6 +2496,35 @@ extension MultitrackAudioEngine {
                         song.savedArrangements[existingIdx].midiCues.sort { $0.time < $1.time }
                         if libArr.usesCustomMIDICues {
                             song.savedArrangements[existingIdx].hasCustomMIDICues = true
+                        }
+                        changed = true
+                    }
+                }
+                if !libArr.proPresenterCues.isEmpty {
+                    let targetSections = song.savedArrangements[existingIdx].sections
+                    var addedProP = false
+                    for cue in libArr.proPresenterCues {
+                        let alreadyPresent = song.savedArrangements[existingIdx].proPresenterCues.contains { ex in
+                            abs(ex.time - cue.time) < 0.05 && ex.action == cue.action
+                        }
+                        guard !alreadyPresent else { continue }
+                        let secId = targetSections.first(where: {
+                            cue.time >= $0.startTime - 0.015 && cue.time < $0.endTime - 0.015
+                        })?.id ?? targetSections.last(where: { cue.time >= $0.startTime - 0.015 })?.id
+                        song.savedArrangements[existingIdx].proPresenterCues.append(ProPresenterCue(
+                            id: UUID(),
+                            time: cue.time,
+                            sectionId: secId,
+                            action: cue.action,
+                            disableLoop: cue.disableLoop,
+                            cueDescription: cue.cueDescription
+                        ))
+                        addedProP = true
+                    }
+                    if addedProP {
+                        song.savedArrangements[existingIdx].proPresenterCues.sort { $0.time < $1.time }
+                        if libArr.usesCustomProPresenterCues {
+                            song.savedArrangements[existingIdx].hasCustomProPresenterCues = true
                         }
                         changed = true
                     }
@@ -2292,12 +2612,18 @@ extension MultitrackAudioEngine {
             currentSetlist.songs[idx].chartPdfData = song.chartPdfData
             currentSetlist.songs[idx].chartVariants = song.chartVariants
             currentSetlist.songs[idx].chartsUpdatedAt = song.chartsUpdatedAt
+            currentSetlist.songs[idx].proPresenterTarget = song.proPresenterTarget
+            currentSetlist.songs[idx].proPresenterCues = song.proPresenterCues
+            currentSetlist.songs[idx].defaultProPresenterCues = song.defaultProPresenterCues
             if idx == currentSongIndex {
                 currentSong.savedArrangements = song.savedArrangements
                 currentSong.chart = song.chart
                 currentSong.chartPdfData = song.chartPdfData
                 currentSong.chartVariants = song.chartVariants
                 currentSong.chartsUpdatedAt = song.chartsUpdatedAt
+                currentSong.proPresenterTarget = song.proPresenterTarget
+                currentSong.proPresenterCues = song.proPresenterCues
+                currentSong.defaultProPresenterCues = song.defaultProPresenterCues
             }
             if chartsChanged {
                 remoteServer.broadcastChartsSetlistUpdated()
@@ -2315,14 +2641,39 @@ extension MultitrackAudioEngine {
         let fm = FileManager.default
         let rawTitle = song.title.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        if cloudSongsDirOverride == nil && localSongsDirOverride == nil, !rawTitle.isEmpty {
+        if cloudSongsDirOverride == nil && localSongsDirOverride == nil {
             let librarySongs = LibraryBrowserManager.shared.songs
-            if let cloudMatch = librarySongs.first(where: { $0.source == .cloud && $0.title.caseInsensitiveCompare(rawTitle) == .orderedSame }) {
-                return cloudMatch.url
+            if let cloudIdMatch = librarySongs.first(where: {
+                $0.source == .cloud && ($0.songId == song.sourceSongId || $0.songId == song.id)
+            }) {
+                return cloudIdMatch.url
             }
-            if let localMatch = librarySongs.first(where: { $0.source == .local && $0.title.caseInsensitiveCompare(rawTitle) == .orderedSame }) {
-                return localMatch.url
+            if !rawTitle.isEmpty,
+               let cloudTitleMatch = librarySongs.first(where: {
+                   $0.source == .cloud && $0.title.caseInsensitiveCompare(rawTitle) == .orderedSame
+               }) {
+                return cloudTitleMatch.url
             }
+            if let localIdMatch = librarySongs.first(where: {
+                $0.source == .local && ($0.songId == song.sourceSongId || $0.songId == song.id)
+            }) {
+                return localIdMatch.url
+            }
+            if !rawTitle.isEmpty,
+               let localTitleMatch = librarySongs.first(where: {
+                   $0.source == .local && $0.title.caseInsensitiveCompare(rawTitle) == .orderedSame
+               }) {
+                return localTitleMatch.url
+            }
+        }
+
+        if let cloudDir = cloudSongsDirOverride ?? LibraryBrowserManager.shared.cloudSongsDirectory,
+           let matchedById = findSongPackageURL(matching: song, in: cloudDir) {
+            return matchedById
+        }
+        let localDir = localSongsDirOverride ?? LibraryBrowserManager.shared.songsDirectory
+        if let matchedById = findSongPackageURL(matching: song, in: localDir) {
+            return matchedById
         }
 
         guard !rawTitle.isEmpty else { return nil }
@@ -2330,17 +2681,100 @@ extension MultitrackAudioEngine {
         if let cloudDir = cloudSongsDirOverride ?? LibraryBrowserManager.shared.cloudSongsDirectory {
             let candidate = cloudDir.appendingPathComponent(fileName)
             let songJson = candidate.appendingPathComponent("song.json")
-            let placeholder = candidate.appendingPathComponent(".song.json.icloud")
-            if fm.fileExists(atPath: songJson.path) || fm.fileExists(atPath: placeholder.path) {
+            if PlaybackFileManager.cloudItemOrPlaceholderExists(at: songJson) {
                 return candidate
             }
         }
-        let localDir = localSongsDirOverride ?? LibraryBrowserManager.shared.songsDirectory
         let localCandidate = localDir.appendingPathComponent(fileName)
         if fm.fileExists(atPath: localCandidate.appendingPathComponent("song.json").path) {
             return localCandidate
         }
         return nil
+    }
+
+    private func findSongPackageURL(matching song: Song, in directory: URL) -> URL? {
+        let fm = FileManager.default
+        let targetIds = Set([song.sourceSongId, song.id].compactMap { $0 })
+        guard !targetIds.isEmpty,
+              let entries = try? fm.contentsOfDirectory(
+                  at: directory,
+                  includingPropertiesForKeys: [.isDirectoryKey],
+                  options: [.skipsHiddenFiles]
+              ) else {
+            return nil
+        }
+        for pkgURL in entries where pkgURL.pathExtension.lowercased() == "pbsong" {
+            let songJson = pkgURL.appendingPathComponent("song.json")
+            let isCloud = LibraryBrowserManager.isCloudStorageURL(songJson)
+            guard !isCloud || LibraryBrowserManager.checkIsDownloaded(at: songJson),
+                  fm.fileExists(atPath: songJson.path),
+                  let data = try? Data(contentsOf: songJson),
+                  let meta = try? JSONDecoder().decode(SongPackageMetadata.self, from: data) else {
+                continue
+            }
+            if targetIds.contains(meta.id) {
+                return pkgURL
+            }
+        }
+        return nil
+    }
+
+    func projectProPresenterCuesOntoSections(
+        sourceSections: [SongSection],
+        sourceProPresenter: [ProPresenterCue],
+        targetSections: [SongSection]
+    ) -> [ProPresenterCue] {
+        guard !sourceProPresenter.isEmpty, !targetSections.isEmpty else { return [] }
+        var projected: [ProPresenterCue] = []
+        let validSourceIds = Set(sourceSections.map(\.id))
+
+        for targetSec in targetSections {
+            guard let matchedSource = sourceSections.first(where: { $0.id == targetSec.id }) ??
+                    sourceSections.first(where: {
+                        $0.name.lowercased() == targetSec.name.lowercased() &&
+                        abs($0.baseAudioStartTime - targetSec.baseAudioStartTime) < 0.1
+                    }) ??
+                    sourceSections.first(where: { $0.name.lowercased() == targetSec.name.lowercased() }) else {
+                continue
+            }
+            let secCues = sourceProPresenter.filter {
+                let hasValidTag = $0.sectionId.map { validSourceIds.contains($0) } ?? false
+                return $0.sectionId == matchedSource.id ||
+                    (!hasValidTag && $0.time >= matchedSource.startTime - 0.005 && $0.time < matchedSource.endTime - 0.005)
+            }
+            for cue in secCues {
+                let untrimmedOffset = (cue.time - matchedSource.startTime) + matchedSource.leadingTrimDuration
+                if untrimmedOffset >= -0.005 && untrimmedOffset < targetSec.baseDuration + 0.005 {
+                    let targetTime = targetSec.startTime + untrimmedOffset - targetSec.leadingTrimDuration
+                    projected.append(ProPresenterCue(
+                        id: UUID(),
+                        time: targetTime,
+                        sectionId: targetSec.id,
+                        action: cue.action,
+                        disableLoop: cue.disableLoop,
+                        cueDescription: cue.cueDescription
+                    ))
+                }
+            }
+        }
+        return projected.sorted { $0.time < $1.time }
+    }
+
+    private func proPresenterCuesDifferFromProjectedDefault(for song: Song, targetSections: [SongSection]) -> Bool {
+        let sourceSections = !song.defaultSections.isEmpty ? song.defaultSections : song.sections
+        let sourceProP = !song.defaultProPresenterCues.isEmpty ? song.defaultProPresenterCues : song.proPresenterCues
+        let projected = projectProPresenterCuesOntoSections(
+            sourceSections: sourceSections,
+            sourceProPresenter: sourceProP,
+            targetSections: targetSections
+        )
+        let currentSorted = song.proPresenterCues.sorted { $0.time < $1.time }
+        guard currentSorted.count == projected.count else { return true }
+        return zip(currentSorted, projected).contains { a, b in
+            abs(a.time - b.time) >= 0.05 ||
+            a.action != b.action ||
+            a.disableLoop != b.disableLoop
+        }
     }
 
     private func midiCuesDifferFromProjectedDefault(for song: Song, targetSections: [SongSection]) -> Bool {

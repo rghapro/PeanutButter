@@ -21,6 +21,11 @@ public struct EditSongSectionPopoverView: View {
     @State private var clickIsMirrored: Bool
     @State private var clickMeasures: Int
     @State private var clickSourceSectionId: UUID?
+    @State private var sectionMeasures: Int
+
+    private var isStemlessClickAndPad: Bool {
+        engine.isCurrentSongStemlessClickAndPad
+    }
     
     private var availableSourceSections: [SongSection] {
         let base = engine.currentSong.songMapSourceSections
@@ -46,6 +51,7 @@ public struct EditSongSectionPopoverView: View {
         let isDefaultClick = section.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "click section"
         self._clickIsMirrored = State(initialValue: section.effectiveIsClickSection && !isDefaultClick)
         self._clickMeasures = State(initialValue: max(1, section.measureCount))
+        self._sectionMeasures = State(initialValue: max(1, section.measureCount))
         let base = engine.currentSong.songMapSourceSections
         let nonClick = base.filter { !$0.effectiveIsClickSection && $0.id != section.id }
         let matched = nonClick.first(where: { section.name.lowercased().hasPrefix($0.name.lowercased()) })
@@ -91,7 +97,7 @@ public struct EditSongSectionPopoverView: View {
                 
                 Spacer()
                 
-                Text(section.effectiveIsClickSection ? "Click Section" : "Edit Song Section")
+                Text(section.effectiveIsClickSection && !isStemlessClickAndPad ? "Click Section" : "Edit Song Section")
                     .font(.system(size: 13, weight: .bold))
                     .foregroundColor(.white)
                 
@@ -109,7 +115,7 @@ public struct EditSongSectionPopoverView: View {
             
             // Group 1: Song Section Name (or Click Section Config) & Toggles
             VStack(spacing: 0) {
-                if section.effectiveIsClickSection {
+                if section.effectiveIsClickSection && !isStemlessClickAndPad {
                     VStack(alignment: .leading, spacing: 10) {
                         Text("Click Section Mode")
                             .font(.system(size: 11.5, weight: .semibold))
@@ -212,6 +218,53 @@ public struct EditSongSectionPopoverView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+
+                    if isStemlessClickAndPad {
+                        Divider()
+                            .background(Color(white: 0.22))
+                            .padding(.leading, 14)
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text("Length")
+                                    .font(.system(size: 13, weight: .regular))
+                                    .foregroundColor(.white)
+                                Spacer()
+                                Button(action: { sectionMeasures = max(1, sectionMeasures - 1) }) {
+                                    Image(systemName: "minus.circle.fill")
+                                        .font(.system(size: 15))
+                                        .foregroundColor(Color(white: 0.65))
+                                }
+                                .buttonStyle(.plain)
+                                Text("\(sectionMeasures) \(sectionMeasures == 1 ? "Bar" : "Bars")")
+                                    .font(.system(size: 12.5, weight: .bold, design: .monospaced))
+                                    .foregroundColor(.white)
+                                    .frame(minWidth: 62)
+                                Button(action: { sectionMeasures = min(64, sectionMeasures + 1) }) {
+                                    Image(systemName: "plus.circle.fill")
+                                        .font(.system(size: 15))
+                                        .foregroundColor(Color(red: 0.25, green: 0.60, blue: 1.0))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            HStack(spacing: 5) {
+                                ForEach([1, 2, 4, 8, 16, 32], id: \.self) { bars in
+                                    Button(action: { sectionMeasures = bars }) {
+                                        Text("\(bars)")
+                                            .font(.system(size: 11, weight: .bold))
+                                            .foregroundColor(sectionMeasures == bars ? .white : Color(white: 0.7))
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 4)
+                                            .background(sectionMeasures == bars ? Color(red: 0.25, green: 0.60, blue: 1.0) : Color(white: 0.14))
+                                            .cornerRadius(4)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                    }
                 }
                 
                 Divider()
@@ -252,7 +305,7 @@ public struct EditSongSectionPopoverView: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
 
-                if !section.effectiveIsClickSection {
+                if !section.effectiveIsClickSection || isStemlessClickAndPad {
                     Divider()
                         .background(Color(white: 0.22))
                         .padding(.leading, 14)
@@ -285,95 +338,137 @@ public struct EditSongSectionPopoverView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 18)
             
-            // Section Header: TRIM
-            Text("TRIM")
-                .font(.system(size: 11, weight: .bold))
-                .foregroundColor(Color(white: 0.50))
-                .padding(.horizontal, 18)
-                .padding(.top, 4)
-            
-            // Group 2: Trim Section Button
-            VStack(spacing: 0) {
-                Button(action: {
-                    onDismiss()
-                    onEnterTrimMode()
-                }) {
-                    HStack(alignment: .center) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("Trim Section")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(.white)
-                            
-                            Text("Trim measures from the song section to shorten it.")
-                                .font(.system(size: 10, weight: .regular))
-                                .foregroundColor(Color(white: 0.50))
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        
-                        Spacer()
-                        
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(Color(white: 0.45))
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-            .background(Color(red: 0.18, green: 0.19, blue: 0.22))
-            .cornerRadius(10)
-            .padding(.horizontal, 14)
-            
-            // Action Buttons: Remove Section Label / Reset Section / Reset All Sections
-            VStack(spacing: 12) {
-                if engine.currentSong.sections.first?.id != section.id {
+            if isStemlessClickAndPad {
+                VStack(spacing: 0) {
                     Button(action: {
-                        engine.removeSectionLabel(id: section.id)
+                        engine.duplicateSection(id: section.id)
                         onDismiss()
                     }) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Remove Section Label")
+                        HStack {
+                            Image(systemName: "plus.square.on.square")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundColor(Color(red: 0.25, green: 0.60, blue: 1.0))
+                            Text("Duplicate Section")
                                 .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(Color(red: 0.98, green: 0.35, blue: 0.40))
-                            Text("Merges this section into the section before it.")
-                                .font(.system(size: 10, weight: .regular))
-                                .foregroundColor(Color(white: 0.50))
-                                .fixedSize(horizontal: false, vertical: true)
+                                .foregroundColor(.white)
+                            Spacer()
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 18)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 11)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
-                
-                Button(action: {
-                    engine.resetSectionToDefault(sectionId: section.id)
-                    onDismiss()
-                }) {
-                    Text("Reset Section to Default")
-                        .font(.system(size: 13, weight: .regular))
-                        .foregroundColor(Color(red: 0.25, green: 0.60, blue: 1.0))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 18)
+                .background(Color(red: 0.18, green: 0.19, blue: 0.22))
+                .cornerRadius(10)
+                .padding(.horizontal, 14)
+
+                if engine.currentSong.sections.count > 1,
+                   let idx = engine.currentSong.sections.firstIndex(where: { $0.id == section.id }) {
+                    Button(action: {
+                        engine.removeSection(at: idx)
+                        onDismiss()
+                    }) {
+                        Text("Remove Section")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(Color(red: 0.98, green: 0.35, blue: 0.40))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 18)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 4)
                 }
-                .buttonStyle(.plain)
+            } else {
+                // Section Header: TRIM
+                Text("TRIM")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(Color(white: 0.50))
+                    .padding(.horizontal, 18)
+                    .padding(.top, 4)
                 
-                Button(action: {
-                    engine.resetAllSectionsToDefault()
-                    onDismiss()
-                }) {
-                    Text("Reset All Sections to Default")
-                        .font(.system(size: 13, weight: .regular))
-                        .foregroundColor(Color(red: 0.25, green: 0.60, blue: 1.0))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 18)
+                // Group 2: Trim Section Button
+                VStack(spacing: 0) {
+                    Button(action: {
+                        onDismiss()
+                        onEnterTrimMode()
+                    }) {
+                        HStack(alignment: .center) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Trim Section")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundColor(.white)
+                                
+                                Text("Trim measures from the song section to shorten it.")
+                                    .font(.system(size: 10, weight: .regular))
+                                    .foregroundColor(Color(white: 0.50))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            
+                            Spacer()
+                            
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(Color(white: 0.45))
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
+                .background(Color(red: 0.18, green: 0.19, blue: 0.22))
+                .cornerRadius(10)
+                .padding(.horizontal, 14)
+                
+                // Action Buttons: Remove Section Label / Reset Section / Reset All Sections
+                VStack(spacing: 12) {
+                    if engine.currentSong.sections.first?.id != section.id {
+                        Button(action: {
+                            engine.removeSectionLabel(id: section.id)
+                            onDismiss()
+                        }) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Remove Section Label")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundColor(Color(red: 0.98, green: 0.35, blue: 0.40))
+                                Text("Merges this section into the section before it.")
+                                    .font(.system(size: 10, weight: .regular))
+                                    .foregroundColor(Color(white: 0.50))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 18)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    
+                    Button(action: {
+                        engine.resetSectionToDefault(sectionId: section.id)
+                        onDismiss()
+                    }) {
+                        Text("Reset Section to Default")
+                            .font(.system(size: 13, weight: .regular))
+                            .foregroundColor(Color(red: 0.25, green: 0.60, blue: 1.0))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 18)
+                    }
+                    .buttonStyle(.plain)
+                    
+                    Button(action: {
+                        engine.resetAllSectionsToDefault()
+                        onDismiss()
+                    }) {
+                        Text("Reset All Sections to Default")
+                            .font(.system(size: 13, weight: .regular))
+                            .foregroundColor(Color(red: 0.25, green: 0.60, blue: 1.0))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 18)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.top, 4)
             }
-            .padding(.top, 4)
-            .padding(.bottom, 16)
+            Spacer().frame(height: 12)
         }
     }
     
@@ -502,7 +597,7 @@ public struct EditSongSectionPopoverView: View {
     }
     
     private func saveAndDismiss() {
-        if section.effectiveIsClickSection {
+        if section.effectiveIsClickSection && !isStemlessClickAndPad {
             let basedOn = availableSourceSections.first(where: { $0.id == clickSourceSectionId })
             engine.updateClickSection(
                 id: section.id,
@@ -519,7 +614,8 @@ public struct EditSongSectionPopoverView: View {
                 abbreviation: abbreviation,
                 playGuideCue: playSectionGuideCue,
                 playCountIn: playSectionCountIn,
-                includeNumberInGuide: includeNumberInGuide
+                includeNumberInGuide: includeNumberInGuide,
+                measureCount: isStemlessClickAndPad ? sectionMeasures : nil
             )
         }
         onDismiss()

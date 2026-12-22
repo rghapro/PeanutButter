@@ -797,80 +797,73 @@ public:
     }
 
     double getEffectiveRatio(double ratio) const {
-        return m_resampler->getEffectiveRatio(ratio);
+        return m_planarResamplers[0]->getEffectiveRatio(ratio);
     }
 
     void reset();
 
 protected:
-    BQResampler *m_resampler;
-    float *m_iin;
-    float *m_iout;
+    // PeanutButter Workstream 1C: Process multi-channel audio as m_channels planar
+    // 1-channel BQResamplers sharing the immutable cached polyphase filter, enabling
+    // contiguous vDSP_dotpr per channel with zero interleave/deinterleave overhead.
+    BQResampler::Parameters m_rparams;
+    std::vector<BQResampler *> m_planarResamplers;
+    BQResampler *m_interleavedResampler;
     int m_channels;
-    int m_iinsize;
-    int m_ioutsize;
     int m_debugLevel;
 };
 
 D_BQResampler::D_BQResampler(Resampler::Parameters params, int channels) :
-    m_resampler(0),
-    m_iin(0),
-    m_iout(0),
+    m_interleavedResampler(0),
     m_channels(channels),
-    m_iinsize(0),
-    m_ioutsize(0),
     m_debugLevel(params.debugLevel)
 {
     if (m_debugLevel > 0) {
-        cerr << "Resampler::Resampler: using implementation: BQResampler" << endl;
+        cerr << "Resampler::Resampler: using implementation: BQResampler (planar SIMD)" << endl;
     }
 
-    BQResampler::Parameters rparams;
     switch (params.quality) {
     case Resampler::Best:
-        rparams.quality = BQResampler::Best;
+        m_rparams.quality = BQResampler::Best;
         break;
     case Resampler::FastestTolerable:
-        rparams.quality = BQResampler::FastestTolerable;
+        m_rparams.quality = BQResampler::FastestTolerable;
         break;
     case Resampler::Fastest:
-        rparams.quality = BQResampler::Fastest;
+        m_rparams.quality = BQResampler::Fastest;
         break;
     }
     switch (params.dynamism) {
     case Resampler::RatioOftenChanging:
-        rparams.dynamism = BQResampler::RatioOftenChanging;
+        m_rparams.dynamism = BQResampler::RatioOftenChanging;
         break;
     case Resampler::RatioMostlyFixed:
-        rparams.dynamism = BQResampler::RatioMostlyFixed;
+        m_rparams.dynamism = BQResampler::RatioMostlyFixed;
         break;
     }
     switch (params.ratioChange) {
     case Resampler::SmoothRatioChange:
-        rparams.ratioChange = BQResampler::SmoothRatioChange;
+        m_rparams.ratioChange = BQResampler::SmoothRatioChange;
         break;
     case Resampler::SuddenRatioChange:
-        rparams.ratioChange = BQResampler::SuddenRatioChange;
+        m_rparams.ratioChange = BQResampler::SuddenRatioChange;
         break;
     }
-    rparams.referenceSampleRate = params.initialSampleRate;
-    rparams.debugLevel = params.debugLevel;
+    m_rparams.referenceSampleRate = params.initialSampleRate;
+    m_rparams.debugLevel = params.debugLevel;
 
-    m_resampler = new BQResampler(rparams, m_channels);
-    
-    if (params.maxBufferSize > 0 && m_channels > 1) {
-        m_iinsize = params.maxBufferSize * m_channels;
-        m_ioutsize = params.maxBufferSize * m_channels * 2;
-        m_iin = allocate<float>(m_iinsize);
-        m_iout = allocate<float>(m_ioutsize);
+    m_planarResamplers.reserve(static_cast<size_t>(m_channels));
+    for (int c = 0; c < m_channels; ++c) {
+        m_planarResamplers.push_back(new BQResampler(m_rparams, 1));
     }
 }
 
 D_BQResampler::~D_BQResampler()
 {
-    delete m_resampler;
-    deallocate(m_iin);
-    deallocate(m_iout);
+    for (BQResampler *r : m_planarResamplers) {
+        delete r;
+    }
+    delete m_interleavedResampler;
 }
 
 int
@@ -881,25 +874,12 @@ D_BQResampler::resample(float *const BQ_R__ *const BQ_R__ out,
                         double ratio,
                         bool final)
 {
-    if (m_channels == 1) {
-        return resampleInterleaved(*out, outcount, *in, incount, ratio, final);
+    int n = 0;
+    for (int c = 0; c < m_channels; ++c) {
+        n = m_planarResamplers[static_cast<size_t>(c)]->resampleInterleaved(
+            out[c], outcount, in[c], incount, ratio, final
+        );
     }
-
-    if (incount * m_channels > m_iinsize) {
-        m_iin = reallocate<float>(m_iin, m_iinsize, incount * m_channels);
-        m_iinsize = incount * m_channels;
-    }
-    if (outcount * m_channels > m_ioutsize) {
-        m_iout = reallocate<float>(m_iout, m_ioutsize, outcount * m_channels);
-        m_ioutsize = outcount * m_channels;
-    }
-    
-    v_interleave(m_iin, in, m_channels, incount);
-    
-    int n = resampleInterleaved(m_iout, outcount, m_iin, incount, ratio, final);
-
-    v_deinterleave(out, m_iout, m_channels, n);
-
     return n;
 }
 
@@ -911,15 +891,26 @@ D_BQResampler::resampleInterleaved(float *const BQ_R__ out,
                                    double ratio,
                                    bool final)
 {
-    return m_resampler->resampleInterleaved(out, outcount,
-                                            in, incount,
-                                            ratio, final);
+    if (m_channels == 1) {
+        return m_planarResamplers[0]->resampleInterleaved(out, outcount, in, incount, ratio, final);
+    }
+    if (!m_interleavedResampler) {
+        m_interleavedResampler = new BQResampler(m_rparams, m_channels);
+    }
+    return m_interleavedResampler->resampleInterleaved(out, outcount,
+                                                       in, incount,
+                                                       ratio, final);
 }
 
 void
 D_BQResampler::reset()
 {
-    m_resampler->reset();
+    for (BQResampler *r : m_planarResamplers) {
+        r->reset();
+    }
+    if (m_interleavedResampler) {
+        m_interleavedResampler->reset();
+    }
 }
 
 #endif /* USE_BQRESAMPLER */

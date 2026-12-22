@@ -39,11 +39,20 @@ inline float modf(float x, float y) {
     return x - (y * float(floor(x / y)));
 }
 
+// PeanutButter Workstream 1D: Division-free reciprocal phase wrapping preserving
+// exact upstream (-pi, pi] boundary semantics of mod(a + M_PI, -2.0 * M_PI) + M_PI.
 inline double princarg(double a) {
-    return mod(a + M_PI, -2.0 * M_PI) + M_PI;
+    constexpr double kNegTwoPi = -2.0 * M_PI;
+    constexpr double kInvNegTwoPi = 1.0 / kNegTwoPi;
+    const double x = a + M_PI;
+    return (x - (kNegTwoPi * floor(x * kInvNegTwoPi))) + M_PI;
 }
 inline float princargf(float a) {
-    return modf(a + (float)M_PI, -2.f * (float)M_PI) + (float)M_PI;
+    constexpr float kPiF = static_cast<float>(M_PI);
+    constexpr float kNegTwoPiF = -2.f * kPiF;
+    constexpr float kInvNegTwoPiF = 1.f / kNegTwoPiF;
+    const float x = a + kPiF;
+    return (x - (kNegTwoPiF * float(floor(double(x) * double(kInvNegTwoPiF))))) + kPiF;
 }
 
 inline int binForFrequency(double f, int fftSize, double sampleRate) {

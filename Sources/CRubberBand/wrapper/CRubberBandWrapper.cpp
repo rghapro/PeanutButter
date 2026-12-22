@@ -17,6 +17,34 @@ extern "C" bool rubberband_r3_process_exact(
     double formantSemitones,
     bool preserveFormants
 ) {
+    return rubberband_r3_process_exact_with_progress(
+        inputs,
+        inputFrames,
+        outputs,
+        outputFrames,
+        channels,
+        sampleRate,
+        semitones,
+        formantSemitones,
+        preserveFormants,
+        nullptr,
+        nullptr
+    );
+}
+
+extern "C" bool rubberband_r3_process_exact_with_progress(
+    const float * const *inputs,
+    size_t inputFrames,
+    float * const *outputs,
+    size_t outputFrames,
+    int channels,
+    double sampleRate,
+    double semitones,
+    double formantSemitones,
+    bool preserveFormants,
+    rubberband_progress_fn progressCallback,
+    void *progressContext
+) {
     if (!inputs || !outputs || channels <= 0 || inputFrames == 0 || outputFrames == 0 ||
         !std::isfinite(sampleRate) || sampleRate <= 0.0 ||
         !std::isfinite(semitones) || !std::isfinite(formantSemitones)) {
@@ -36,6 +64,9 @@ extern "C" bool rubberband_r3_process_exact(
                 if (inputs[c] != outputs[c]) {
                     std::memcpy(outputs[c], inputs[c], outputFrames * sizeof(float));
                 }
+            }
+            if (progressCallback && !progressCallback(progressContext, inputFrames, inputFrames)) {
+                return false;
             }
             return true;
         }
@@ -84,20 +115,12 @@ extern "C" bool rubberband_r3_process_exact(
             scratchPtrs[static_cast<size_t>(c)] = scratch[static_cast<size_t>(c)].data();
         }
 
-        // Pass 1: Offline study pass
-        size_t inPos = 0;
-        while (inPos < inputFrames) {
-            size_t chunk = std::min(kBlockFrames, inputFrames - inPos);
-            bool isFinal = (inPos + chunk >= inputFrames);
-            for (int c = 0; c < channels; ++c) {
-                inPtrs[static_cast<size_t>(c)] = inputs[c] + inPos;
-            }
-            stretcher.study(inPtrs.data(), chunk, isFinal);
-            inPos += chunk;
-        }
+        // Pass 1: Inform R3 stretcher of exact expected input frame count directly
+        // (R3Stretcher::study ignores input audio samples and only accumulates duration).
+        stretcher.setExpectedInputDuration(inputFrames);
 
         // Pass 2: Offline process + retrieve pass
-        inPos = 0;
+        size_t inPos = 0;
         size_t outPos = 0;
         auto drainAvailable = [&]() {
             while (true) {
@@ -127,6 +150,9 @@ extern "C" bool rubberband_r3_process_exact(
         };
 
         while (inPos < inputFrames) {
+            if (inPos == 0 && progressCallback && !progressCallback(progressContext, 0, inputFrames)) {
+                return false;
+            }
             size_t chunk = std::min(kBlockFrames, inputFrames - inPos);
             bool isFinal = (inPos + chunk >= inputFrames);
             for (int c = 0; c < channels; ++c) {
@@ -135,6 +161,9 @@ extern "C" bool rubberband_r3_process_exact(
             stretcher.process(inPtrs.data(), chunk, isFinal);
             drainAvailable();
             inPos += chunk;
+            if (progressCallback && !progressCallback(progressContext, inPos, inputFrames)) {
+                return false;
+            }
         }
 
         // Pad any remaining tail frames if Rubber Band returned slightly fewer than outputFrames

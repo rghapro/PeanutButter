@@ -132,16 +132,15 @@ public:
             m_reported = true;
         }
         
+        const double binsPerHz = double(m_parameters.fftSize) / m_parameters.sampleRate;
         for (int c = 0; c < channels; ++c) {
             for (int i = lowest; i <= highest; ++i) {
                 m_currentPeaks[c][i] = i;
             }
             for (int i = 0; i < guidance[c]->phaseLockBandCount; ++i) {
                 const auto &band = guidance[c]->phaseLockBands[i];
-                int startBin = binForFrequency
-                    (band.f0, m_parameters.fftSize, m_parameters.sampleRate);
-                int endBin = binForFrequency
-                    (band.f1, m_parameters.fftSize, m_parameters.sampleRate);
+                int startBin = int(round(band.f0 * binsPerHz));
+                int endBin = int(round(band.f1 * binsPerHz));
                 if (startBin > highest || endBin < lowest) continue;
                 if (endBin > highest) endBin = highest;
                 int count = endBin - startBin + 1;
@@ -185,12 +184,13 @@ public:
             }
         }
 
+        const process_t invFftSampleRate =
+            process_t(m_parameters.sampleRate) / process_t(m_parameters.fftSize);
         for (int c = 0; c < channels; ++c) {
             const Guide::Guidance *g = guidance[c];
             int phaseLockBand = 0;
             for (int i = lowest; i <= highest; ++i) {
-                process_t f = frequencyForBin
-                    (i, m_parameters.fftSize, m_parameters.sampleRate);
+                process_t f = process_t(i) * invFftSampleRate;
                 while (f > g->phaseLockBands[phaseLockBand].f1 &&
                        phaseLockBand + 1 < g->phaseLockBandCount) {
                     ++phaseLockBand;
