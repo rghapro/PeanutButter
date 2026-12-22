@@ -93,6 +93,16 @@ public struct JellyCloudChartIndexEntry: Codable, Sendable, Equatable {
     }
 }
 
+public struct JellyCloudChartVariantsManifest: Codable, Sendable, Equatable {
+    public var chartsUpdatedAt: Date
+    public var variants: [SongChartVariantMetadata]
+
+    public init(chartsUpdatedAt: Date, variants: [SongChartVariantMetadata]) {
+        self.chartsUpdatedAt = chartsUpdatedAt
+        self.variants = variants
+    }
+}
+
 public struct JellyCloudBackfillResult: Sendable, Equatable {
     public let setlistCount: Int
     public let chartCount: Int
@@ -191,7 +201,7 @@ public final class JellyCloudMirror: @unchecked Sendable {
                         for: song,
                         chartsDir: dirs.charts,
                         previousVariantIds: previousVariantIdsBySong[song.id] ?? [],
-                        updatedAt: now
+                        updatedAt: song.chartsUpdatedAt ?? now
                     ) {
                         overrides[song.id] = entry
                     }
@@ -212,11 +222,12 @@ public final class JellyCloudMirror: @unchecked Sendable {
                 let dirs = try ensureJellyDirectories(at: cloudRoot)
                 let previousVariantIdsBySong = loadExistingVariantIdsBySong(at: dirs.jellyRoot)
                 var overrides: [UUID: JellyCloudChartIndexEntry] = [:]
+                let now = Date()
                 if let entry = try writeChartFilesIfNeeded(
                     for: song,
                     chartsDir: dirs.charts,
                     previousVariantIds: previousVariantIdsBySong[song.id] ?? [],
-                    updatedAt: Date()
+                    updatedAt: song.chartsUpdatedAt ?? now
                 ) {
                     overrides[song.id] = entry
                 }
@@ -316,7 +327,7 @@ public final class JellyCloudMirror: @unchecked Sendable {
                 }
                 idsToDelete.insert(songId)
                 for id in idsToDelete {
-                    for ext in ["jellychart", "pdf", "musicxml"] {
+                    for ext in ["jellychart", "pdf", "musicxml", "variants.json"] {
                         let file = dirs.charts.appendingPathComponent("\(id.uuidString).\(ext)")
                         if fm.fileExists(atPath: file.path) {
                             try fm.removeItem(at: file)
@@ -707,6 +718,9 @@ public final class JellyCloudMirror: @unchecked Sendable {
             try? FileManager.default.removeItem(at: defaultXmlURL)
         }
 
+        let effectiveUpdatedAt = max(song.chartsUpdatedAt ?? updatedAt, updatedAt)
+        var variantMetas: [SongChartVariantMetadata] = []
+
         // 2. Write per-variant sidecar files (<variantId>.jellychart / .pdf / .musicxml)
         for variant in variants {
             var vChart = variant.chart
@@ -715,21 +729,47 @@ public final class JellyCloudMirror: @unchecked Sendable {
             try writeDataIfChanged(try encoder.encode(vChart), to: vChartURL)
 
             let vPdfURL = chartsDir.appendingPathComponent("\(variant.id.uuidString).pdf")
-            if vChart.sourceFormat == .pdf, let vPdf = variant.pdfData {
+            let vHasPdf = (vChart.sourceFormat == .pdf && variant.pdfData != nil)
+            if vHasPdf, let vPdf = variant.pdfData {
                 try writeDataIfChanged(vPdf, to: vPdfURL)
             } else if FileManager.default.fileExists(atPath: vPdfURL.path) {
                 try? FileManager.default.removeItem(at: vPdfURL)
             }
 
             let vXmlURL = chartsDir.appendingPathComponent("\(variant.id.uuidString).musicxml")
-            if vChart.sourceFormat == .musicXml, let vXml = variant.musicXmlData {
+            let vHasXml = (vChart.sourceFormat == .musicXml && variant.musicXmlData != nil)
+            if vHasXml, let vXml = variant.musicXmlData {
                 try writeDataIfChanged(vXml, to: vXmlURL)
             } else if FileManager.default.fileExists(atPath: vXmlURL.path) {
                 try? FileManager.default.removeItem(at: vXmlURL)
             }
+
+            variantMetas.append(
+                SongChartVariantMetadata(
+                    id: variant.id,
+                    name: variant.name,
+                    instrumentRole: variant.instrumentRole,
+                    sourceFormat: vChart.sourceFormat,
+                    isDefault: variant.isDefault,
+                    musicXmlFilename: vChart.musicXmlFilename,
+                    partNames: variant.partNames,
+                    revisionHash: vChart.revisionHash,
+                    hasPdf: vHasPdf,
+                    hasMusicXml: vHasXml
+                )
+            )
         }
 
-        let modDate = (try? chartURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? updatedAt
+        if !variantMetas.isEmpty {
+            let manifest = JellyCloudChartVariantsManifest(
+                chartsUpdatedAt: effectiveUpdatedAt,
+                variants: variantMetas
+            )
+            let manifestURL = chartsDir.appendingPathComponent("\(song.id.uuidString).variants.json")
+            try writeDataIfChanged(try encoder.encode(manifest), to: manifestURL)
+        }
+
+        let modDate = (try? chartURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? effectiveUpdatedAt
         return JellyCloudChartIndexEntry(
             songId: song.id,
             sourceSongId: song.sourceSongId,
@@ -741,9 +781,187 @@ public final class JellyCloudMirror: @unchecked Sendable {
             timeSignatureDenominator: song.timeSignatureDenominator,
             hasPdf: hasPdf,
             revisionHash: defaultChart.revisionHash,
-            updatedAt: modDate,
+            updatedAt: max(modDate, effectiveUpdatedAt),
             variantIds: variants.map(\.id)
         )
+    }
+
+    // MARK: - Canonical Cloud Chart Read Helper (PeanutButter Cross-Setlist Sync)
+
+    /// Loads canonical chord chart variants from `<cloudRoot>/Jelly/Charts/` for `song`,
+    /// supporting both multi-variant manifests (`<songId>.variants.json`) and legacy single-file
+    /// `<songId>.jellychart` / `.pdf` / `.musicxml` exports. Safe for evicted cloud placeholders.
+    public static func loadCanonicalCloudChart(
+        for song: Song,
+        cloudRoot: URL
+    ) -> (variants: [SongChartVariant], updatedAt: Date)? {
+        let didAccess = cloudRoot.startAccessingSecurityScopedResource()
+        defer {
+            if didAccess {
+                cloudRoot.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        let fm = FileManager.default
+        let jellyRoot = cloudRoot.appendingPathComponent("Jelly", isDirectory: true)
+        let chartsDir = jellyRoot.appendingPathComponent("Charts", isDirectory: true)
+        let indexURL = jellyRoot.appendingPathComponent("index.json")
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+
+        func cloudItemExists(_ url: URL) -> Bool {
+            if fm.fileExists(atPath: url.path) { return true }
+            let placeholder = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).icloud")
+            return fm.fileExists(atPath: placeholder.path)
+        }
+
+        func readFile(_ url: URL) -> Data? {
+            if !LibraryBrowserManager.isCloudStorageURL(url) {
+                guard fm.fileExists(atPath: url.path) else { return nil }
+                return try? Data(contentsOf: url)
+            }
+            guard cloudItemExists(url) else { return nil }
+            if fm.fileExists(atPath: url.path), LibraryBrowserManager.checkIsDownloaded(at: url),
+               let local = try? Data(contentsOf: url) {
+                return local
+            }
+            return LibraryBrowserManager.coordinateReadSmallCloudFile(at: url, timeout: 6.0)
+        }
+
+        var index: JellyCloudIndex? = nil
+        if let indexData = readFile(indexURL) {
+            index = try? decoder.decode(JellyCloudIndex.self, from: indexData)
+        }
+
+        var matchedSongId: UUID? = nil
+        var matchedEntry: JellyCloudChartIndexEntry? = nil
+
+        // Priority 1: Direct ID match in Jelly/index.json
+        if let charts = index?.charts {
+            let idMatches = charts.filter { entry in
+                if entry.songId == song.id || entry.sourceSongId == song.id { return true }
+                if let src = song.sourceSongId, entry.songId == src || entry.sourceSongId == src { return true }
+                return false
+            }
+            if let best = idMatches.max(by: { $0.updatedAt < $1.updatedAt }) {
+                matchedSongId = best.songId
+                matchedEntry = best
+            }
+        }
+
+        // Priority 2: Direct <uuid>.jellychart existence (handles lagging/missing index.json)
+        if matchedSongId == nil {
+            let candidates = [song.sourceSongId, song.id].compactMap { $0 }
+            for cid in candidates {
+                let candidateChartURL = chartsDir.appendingPathComponent("\(cid.uuidString).jellychart")
+                if cloudItemExists(candidateChartURL) {
+                    matchedSongId = cid
+                    break
+                }
+            }
+        }
+
+        // Priority 3: Title match in Jelly/index.json
+        if matchedSongId == nil, let charts = index?.charts {
+            let trimmedTitle = song.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedTitle.isEmpty {
+                let titleMatches = charts.filter {
+                    $0.title.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(trimmedTitle) == .orderedSame
+                }
+                if let best = titleMatches.max(by: { $0.updatedAt < $1.updatedAt }) {
+                    matchedSongId = best.songId
+                    matchedEntry = best
+                }
+            }
+        }
+
+        guard let songId = matchedSongId else { return nil }
+
+        let songChartURL = chartsDir.appendingPathComponent("\(songId.uuidString).jellychart")
+        let chartFileModDate = (try? songChartURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+        let manifestURL = chartsDir.appendingPathComponent("\(songId.uuidString).variants.json")
+
+        // Prefer multi-variant manifest when present
+        if let manifestData = readFile(manifestURL),
+           let manifest = try? decoder.decode(JellyCloudChartVariantsManifest.self, from: manifestData),
+           !manifest.variants.isEmpty {
+            let legacyDefaultChart: SongChart? = readFile(songChartURL).flatMap { try? decoder.decode(SongChart.self, from: $0) }
+            let legacyDefaultPdfURL = chartsDir.appendingPathComponent("\(songId.uuidString).pdf")
+            var loaded: [SongChartVariant] = []
+            for vm in manifest.variants {
+                let vChartURL = chartsDir.appendingPathComponent("\(vm.id.uuidString).jellychart")
+                var decodedChart: SongChart? = readFile(vChartURL).flatMap { try? decoder.decode(SongChart.self, from: $0) }
+                if decodedChart == nil, vm.isDefault {
+                    decodedChart = legacyDefaultChart
+                }
+                guard var chart = decodedChart else { continue }
+                chart.refreshRevisionHash()
+
+                var pdfData: Data? = nil
+                if vm.hasPdf || chart.sourceFormat == .pdf {
+                    let vPdfURL = chartsDir.appendingPathComponent("\(vm.id.uuidString).pdf")
+                    pdfData = readFile(vPdfURL) ?? (vm.isDefault ? readFile(legacyDefaultPdfURL) : nil)
+                }
+
+                var xmlData: Data? = nil
+                if vm.hasMusicXml || chart.sourceFormat == .musicXml {
+                    let vXmlURL = chartsDir.appendingPathComponent("\(vm.id.uuidString).musicxml")
+                    xmlData = readFile(vXmlURL)
+                }
+
+                loaded.append(
+                    SongChartVariant(
+                        id: vm.id,
+                        name: vm.name,
+                        instrumentRole: vm.instrumentRole,
+                        chart: chart,
+                        pdfData: pdfData,
+                        musicXmlData: xmlData,
+                        partNames: vm.partNames,
+                        isDefault: vm.isDefault
+                    )
+                )
+            }
+            if !loaded.isEmpty {
+                let ts = max(manifest.chartsUpdatedAt, matchedEntry?.updatedAt ?? .distantPast)
+                return (loaded, ts)
+            }
+        }
+
+        // Legacy fallback: single <songId>.jellychart (+ optional .pdf / .musicxml)
+        guard let chartData = readFile(songChartURL),
+              var chart = try? decoder.decode(SongChart.self, from: chartData) else {
+            return nil
+        }
+        chart.refreshRevisionHash()
+
+        var pdfData: Data? = nil
+        if chart.sourceFormat == .pdf || matchedEntry?.hasPdf == true {
+            let pdfURL = chartsDir.appendingPathComponent("\(songId.uuidString).pdf")
+            pdfData = readFile(pdfURL)
+        }
+
+        var xmlData: Data? = nil
+        if chart.sourceFormat == .musicXml {
+            let xmlURL = chartsDir.appendingPathComponent("\(songId.uuidString).musicxml")
+            xmlData = readFile(xmlURL)
+        }
+
+        let defaultName = chart.sourceFormat == .pdf ? "PDF Chart" : (chart.sourceFormat == .musicXml ? "MusicXML Score" : "Chord Chart")
+        let variant = SongChartVariant(
+            id: chart.id,
+            name: defaultName,
+            instrumentRole: .chordChart,
+            chart: chart,
+            pdfData: pdfData,
+            musicXmlData: xmlData,
+            isDefault: true
+        )
+
+        let maxTs = max(matchedEntry?.updatedAt ?? .distantPast, chartFileModDate ?? .distantPast)
+        let resolvedTs = (maxTs == .distantPast) ? Date() : maxTs
+        return ([variant], resolvedTs)
     }
 
     @discardableResult

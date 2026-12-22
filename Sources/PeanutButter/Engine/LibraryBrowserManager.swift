@@ -190,6 +190,8 @@ public final class LibraryBrowserManager: ObservableObject {
     private var activeSecurityScopedCloudURL: URL? = nil
     private var cloudSongsFSEventWatcher: RecursiveDirectoryFSEventWatcher?
     private var cloudSetlistsFSEventWatcher: RecursiveDirectoryFSEventWatcher?
+    private var cloudJellyFSEventWatcher: RecursiveDirectoryFSEventWatcher?
+    private var lastSeenJellyIndexModDate: Date? = nil
     private var watcherDebounceWorkItem: DispatchWorkItem?
     private var cloudSetlistPollTimer: Timer?
     private var isPlaybackActive: Bool = false
@@ -747,7 +749,7 @@ public final class LibraryBrowserManager: ObservableObject {
 
     private func ensureCloudSubdirectoriesExist(at root: URL) {
         let fm = FileManager.default
-        for sub in ["Songs", "Setlists", "Stems", "Pads", "ClickSamples", "GuideSamples"] {
+        for sub in ["Songs", "Setlists", "Stems", "Pads", "ClickSamples", "GuideSamples", "Jelly/Charts"] {
             try? fm.createDirectory(at: root.appendingPathComponent(sub, isDirectory: true), withIntermediateDirectories: true)
         }
     }
@@ -767,6 +769,26 @@ public final class LibraryBrowserManager: ObservableObject {
                         return
                     }
                     self.scheduleCloudRefresh(bumpCloudSongsRevision: true)
+                }
+            }
+        }
+        if let cloudRoot = cloudRootURL {
+            let jellyDir = cloudRoot.appendingPathComponent("Jelly", isDirectory: true)
+            if FileManager.default.fileExists(atPath: jellyDir.path) {
+                cloudJellyFSEventWatcher = RecursiveDirectoryFSEventWatcher(rootURL: jellyDir) { [weak self] changedPaths in
+                    Task { @MainActor [weak self] in
+                        guard let self = self else { return }
+                        let hitsCharts = changedPaths.contains { rawPath in
+                            let std = URL(fileURLWithPath: rawPath).standardizedFileURL.path
+                            return std.contains("/Jelly/Charts") || std.hasSuffix("/Jelly/index.json")
+                        }
+                        guard hitsCharts else { return }
+                        if self.isPlaybackActive {
+                            self.needsDeferredSetlistRefresh = true
+                            return
+                        }
+                        self.scheduleCloudRefresh(bumpCloudSongsRevision: true)
+                    }
                 }
             }
         }
@@ -809,6 +831,18 @@ public final class LibraryBrowserManager: ObservableObject {
                     if !self.isSongScanInFlight {
                         self.refreshSongs()
                     }
+                    if let jellyIndexURL = self.cloudRootURL?.appendingPathComponent("Jelly/index.json") {
+                        var fresh = URL(fileURLWithPath: jellyIndexURL.path)
+                        fresh.removeAllCachedResourceValues()
+                        if let mod = try? fresh.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+                           mod != self.lastSeenJellyIndexModDate {
+                            let isFirstSample = (self.lastSeenJellyIndexModDate == nil)
+                            self.lastSeenJellyIndexModDate = mod
+                            if !isFirstSample {
+                                self.cloudSongsRevision &+= 1
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -817,6 +851,9 @@ public final class LibraryBrowserManager: ObservableObject {
     private func stopCloudWatchers() {
         cloudSongsFSEventWatcher?.stop()
         cloudSongsFSEventWatcher = nil
+        cloudJellyFSEventWatcher?.stop()
+        cloudJellyFSEventWatcher = nil
+        lastSeenJellyIndexModDate = nil
         cloudSetlistsFSEventWatcher?.stop()
         cloudSetlistsFSEventWatcher = nil
         watcherDebounceWorkItem?.cancel()
@@ -3486,7 +3523,8 @@ public final class LibraryBrowserManager: ObservableObject {
     public func persistSongChartsToExistingLibraries(
         song: Song,
         cloudSongsDirOverride: URL? = nil,
-        localSongsDirOverride: URL? = nil
+        localSongsDirOverride: URL? = nil,
+        cloudRootOverride: URL? = nil
     ) -> [String] {
         let fm = FileManager.default
         let rawTitle = song.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Untitled Song" : song.title
@@ -3584,9 +3622,18 @@ public final class LibraryBrowserManager: ObservableObject {
             }()
             if updatePackage(at: cloudMatch) {
                 updatedLocations.append("Cloud")
-                if cloudSongsDirOverride == nil, let cloudRoot = cloudRootURL {
-                    JellyCloudMirror.shared.mirrorSongAsync(song, cloudRoot: cloudRoot)
-                }
+            }
+        }
+
+        let hasAnyChart = !song.resolvedChartVariants.isEmpty || song.chart != nil
+        if hasAnyChart, let effectiveCloudRoot = cloudRootOverride ?? (cloudSongsDirOverride == nil ? cloudRootURL : nil) {
+            if cloudRootOverride != nil {
+                try? JellyCloudMirror.shared.mirrorSongSync(song, cloudRoot: effectiveCloudRoot)
+            } else {
+                JellyCloudMirror.shared.mirrorSongAsync(song, cloudRoot: effectiveCloudRoot)
+            }
+            if !updatedLocations.contains("Cloud") {
+                updatedLocations.append("Cloud")
             }
         }
 
