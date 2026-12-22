@@ -994,9 +994,6 @@ extension MultitrackAudioEngine {
             for i in song.savedArrangements[aIdx].midiCues.indices {
                 song.savedArrangements[aIdx].midiCues[i].time *= scale
             }
-            for i in song.savedArrangements[aIdx].proPresenterCues.indices {
-                song.savedArrangements[aIdx].proPresenterCues[i].time *= scale
-            }
             for i in song.savedArrangements[aIdx].directionalCues.indices {
                 song.savedArrangements[aIdx].directionalCues[i].time *= scale
             }
@@ -1027,7 +1024,6 @@ extension MultitrackAudioEngine {
             song.beatGrid[i].instantaneousBPM /= scale
         }
         for i in song.midiCues.indices { song.midiCues[i].time *= scale }
-        for i in song.proPresenterCues.indices { song.proPresenterCues[i].time *= scale }
         for i in song.directionalCues.indices { song.directionalCues[i].time *= scale }
         for i in song.automationPoints.indices { song.automationPoints[i].time *= scale }
         if var s = song.smpteCue {
@@ -1035,7 +1031,6 @@ extension MultitrackAudioEngine {
             song.smpteCue = s
         }
         for i in song.defaultMidiCues.indices { song.defaultMidiCues[i].time *= scale }
-        for i in song.defaultProPresenterCues.indices { song.defaultProPresenterCues[i].time *= scale }
         for i in song.defaultDirectionalCues.indices { song.defaultDirectionalCues[i].time *= scale }
         for i in song.defaultAutomationPoints.indices { song.defaultAutomationPoints[i].time *= scale }
         if var s = song.defaultSmpteCue {
@@ -1875,7 +1870,6 @@ extension MultitrackAudioEngine {
         var exportSong = song
         if song.activeArrangementId == nil {
             exportSong.defaultMidiCues = song.midiCues
-            exportSong.defaultProPresenterCues = song.proPresenterCues
             exportSong.defaultDirectionalCues = song.directionalCues
             exportSong.defaultAutomationPoints = song.automationPoints
             exportSong.defaultSmpteCue = song.smpteCue
@@ -2042,9 +2036,6 @@ extension MultitrackAudioEngine {
             s.transitionType = ov.transitionType
             s.proPresenterPlaylist = ov.proPresenterPlaylist
             s.proPresenterPlaylistItem = ov.proPresenterPlaylistItem
-            s.proPresenterTarget = ov.proPresenterTarget
-            s.proPresenterCues = ov.proPresenterCues
-            s.defaultProPresenterCues = ov.defaultProPresenterCues
             s.excludesClickAndGuide = ov.excludesClickAndGuide
             s.chart = ov.chart
             s.chartPdfData = ov.chartPdfData

@@ -9,7 +9,6 @@ public struct MainView: View {
     @ObservedObject private var midiManager = MIDIMappingManager.shared
     @ObservedObject private var keyboardManager = KeyboardMappingManager.shared
     @ObservedObject private var updateManager = AppUpdateManager.shared
-    @ObservedObject private var proPresenterClient = ProPresenterAPIClient.shared
     @AppStorage(ConsoleUIScaleMode.defaultsKey) private var uiScaleModeRaw: String = ConsoleUIScaleMode.auto.rawValue
     
     // UI Drawer & Modal State
@@ -31,8 +30,6 @@ public struct MainView: View {
     @State private var isTopLeftDirectionalCuesMenuOpen: Bool = false
     @State private var isTopLeftAutomationMenuOpen: Bool = false
     @State private var isTopLeftSMPTEMenuOpen: Bool = false
-    @State private var isTopLeftProPresenterCuesMenuOpen: Bool = false
-    @State private var isShowingDeleteAllProPresenterCuesAlert: Bool = false
     @State private var isSongBuilderPresented: Bool = false
     @State private var isSongLibraryBrowserPresented: Bool = false
     @State private var isOfflineBouncePresented: Bool = false
@@ -612,11 +609,6 @@ public struct MainView: View {
             selectedSettingsTab = .playback
             isSettingsSheetPresented = true
         }
-        .onChange(of: proPresenterClient.isEnabled) { _, enabled in
-            if !enabled && engine.selectedEditDrawerItem == .proPresenter {
-                engine.selectEditDrawerItem(.setlistSongMap)
-            }
-        }
         .sheet(isPresented: $isOfflineBouncePresented) {
             OfflineBounceSheetView(engine: engine) {
                 isOfflineBouncePresented = false
@@ -835,6 +827,49 @@ public struct MainView: View {
             }
             .buttonStyle(.plain)
             .disabled(!hasAnyCues)
+
+            Divider()
+                .background(Color(white: 0.22))
+
+            Text("TAP-ALONG BUS (KEY: N)")
+                .font(.system(size: 10.5, weight: .bold))
+                .foregroundColor(Color(white: 0.55))
+                .padding(.horizontal, 14)
+                .padding(.top, 9)
+                .padding(.bottom, 4)
+
+            ForEach(MIDIBus.allCases.filter { MIDICueEngine.shared.isBusEnabled($0) }.isEmpty ? Array(MIDIBus.allCases) : MIDIBus.allCases.filter { MIDICueEngine.shared.isBusEnabled($0) }, id: \.self) { bus in
+                let isActive = bus == engine.resolvedMIDITapAlongBus
+                let channel = MIDICueEngine.shared.busChannels[bus] ?? Int(bus.defaultChannel)
+                Button(action: {
+                    engine.midiTapAlongBus = bus
+                    isTopLeftMIDICuesMenuOpen = false
+                    showStatus("Tap-Along Bus: \(bus.rawValue)")
+                }) {
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(bus.color)
+                            .frame(width: 8, height: 8)
+                        Text(bus.rawValue)
+                            .font(.system(size: 12.5, weight: isActive ? .semibold : .medium))
+                            .foregroundColor(isActive ? .white : Color(white: 0.78))
+                        Spacer()
+                        Text("Ch \(channel)")
+                            .font(.system(size: 11, weight: .regular, design: .monospaced))
+                            .foregroundColor(Color(white: 0.52))
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(Color(red: 0.25, green: 0.90, blue: 0.45))
+                            .frame(width: 14)
+                            .opacity(isActive ? 1 : 0)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6.5)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.bottom, 4)
             
             Divider()
                 .background(Color(white: 0.22))
@@ -884,7 +919,7 @@ public struct MainView: View {
             .buttonStyle(.plain)
             .disabled(!hasAnyCues)
         }
-        .frame(width: 210)
+        .frame(width: 232)
         .background(Color(red: 0.12, green: 0.12, blue: 0.13))
     }
 
@@ -941,14 +976,6 @@ public struct MainView: View {
                     Text(" (SMPTE)")
                         .font(.system(size: 12, weight: .bold))
                         .foregroundColor(Color(red: 0.25, green: 0.88, blue: 0.45))
-                } else if engine.isEditProPresenterMode && engine.isEditDrawerOpen && engine.selectedEditDrawerItem == .proPresenter {
-                    let songPart = engine.currentSong.title.isEmpty ? baseSessionName : engine.currentSong.title
-                    Text(songPart)
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundColor(.white)
-                    Text(" (ProPresenter)")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundColor(Color(red: 0.22, green: 0.78, blue: 0.92))
                 } else {
                     Text(sessionDisplayName)
                         .font(.system(size: 12, weight: .bold))
@@ -1124,7 +1151,8 @@ public struct MainView: View {
                         
                         // PLAY / PAUSE Button - 194x67 box with green outline triangle
                         Button(action: {
-                            if engine.playbackState != .playing && (engine.isEditDrawerOpen || engine.isEditingArrangement) {
+                            let keepCueEditOpen = engine.isCueTapAlongEditModeActive
+                            if !keepCueEditOpen && engine.playbackState != .playing && (engine.isEditDrawerOpen || engine.isEditingArrangement) {
                                 withAnimation(.easeInOut(duration: 0.2)) {
                                     engine.closeEditMode()
                                 }
@@ -1889,89 +1917,6 @@ public struct MainView: View {
                                 }
                                 .buttonStyle(.plain)
                                 .help("Nudge SMPTE Later (1 Beat)")
-                            }
-                        } else if engine.isEditProPresenterMode && engine.isEditDrawerOpen && engine.selectedEditDrawerItem == .proPresenter {
-                            // Top-Left ProPresenter Cue Navigation & Actions Cluster ([ < ] [ ... / ✓ ] [ > ])
-                            HStack(spacing: 4) {
-                                Button(action: {
-                                    engine.stepLeftProPresenterCueButton()
-                                }) {
-                                    Image(systemName: "arrowtriangle.left")
-                                        .font(.system(size: 15, weight: .regular))
-                                        .foregroundColor(Color(white: 0.80))
-                                        .frame(width: metrics.scaled(55), height: metrics.transportHeight)
-                                        .background(boxBackground)
-                                        .cornerRadius(4)
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 4)
-                                                .stroke(boxBorder, lineWidth: 1)
-                                        )
-                                }
-                                .buttonStyle(.plain)
-                                .help(engine.isNudgingProPresenterCue ? "Nudge ProPresenter Cue Earlier (1/16th Note)" : "Select Previous ProPresenter Cue")
-
-                                if engine.isNudgingProPresenterCue {
-                                    Button(action: {
-                                        withAnimation(.easeInOut(duration: 0.15)) {
-                                            engine.isNudgingProPresenterCue = false
-                                        }
-                                    }) {
-                                        Image(systemName: "checkmark.circle")
-                                            .font(.system(size: 20, weight: .regular))
-                                            .foregroundColor(Color(red: 0.22, green: 0.78, blue: 0.92))
-                                            .frame(width: metrics.scaled(55), height: metrics.transportHeight)
-                                            .background(boxBackground)
-                                            .cornerRadius(4)
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: 4)
-                                                    .stroke(boxBorder, lineWidth: 1)
-                                            )
-                                    }
-                                    .buttonStyle(.plain)
-                                    .help("Accept ProPresenter Cue Position")
-                                } else {
-                                    Button(action: {
-                                        if engine.selectedProPresenterCueId == nil,
-                                           let first = engine.currentSong.proPresenterCues.sorted(by: { $0.time < $1.time }).first {
-                                            engine.selectedProPresenterCueId = first.id
-                                        }
-                                        isTopLeftProPresenterCuesMenuOpen.toggle()
-                                    }) {
-                                        Image(systemName: "ellipsis")
-                                            .font(.system(size: 16.5, weight: .bold))
-                                            .foregroundColor(Color(white: 0.80))
-                                            .frame(width: metrics.scaled(55), height: metrics.transportHeight)
-                                            .background(boxBackground)
-                                            .cornerRadius(4)
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: 4)
-                                                    .stroke(boxBorder, lineWidth: 1)
-                                            )
-                                    }
-                                    .buttonStyle(.plain)
-                                    .frame(width: metrics.scaled(55), height: metrics.transportHeight)
-                                    .help("ProPresenter Cue Actions (Edit, Nudge, Copy/Paste, Delete)")
-                                    .popover(isPresented: $isTopLeftProPresenterCuesMenuOpen, arrowEdge: .bottom) {
-                                        proPresenterCuesActionsPopover
-                                    }
-                                }
-
-                                Button(action: {
-                                    engine.stepRightProPresenterCueButton()
-                                }) {
-                                    Image(systemName: "arrowtriangle.right")
-                                        .font(.system(size: 15, weight: .regular))
-                                        .foregroundColor(Color(white: 0.80))
-                                        .frame(width: metrics.scaled(55), height: metrics.transportHeight)
-                                        .background(boxBackground)
-                                        .cornerRadius(4)
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 4)
-                                                .stroke(boxBorder, lineWidth: 1)
-                                        )
-                                }
-                                .buttonStyle(.plain)
-                                .help(engine.isNudgingProPresenterCue ? "Nudge ProPresenter Cue Later (1/16th Note)" : "Select Next ProPresenter Cue")
                             }
                         } else {
                             // Stacked BPM & Time Signature (isolated view so live ritardando BPM changes never redraw MainView)
@@ -2896,170 +2841,7 @@ public struct MainView: View {
     // MARK: - Bottom-Right Edit Menu Drawer (MultiTracks Playback Style)
     
     private var visibleEditDrawerItems: [MultitrackAudioEngine.EditDrawerItem] {
-        MultitrackAudioEngine.EditDrawerItem.allCases.filter { item in
-            if item == .proPresenter {
-                return proPresenterClient.isEnabled
-            }
-            return true
-        }
-    }
-
-    private var proPresenterCuesActionsPopover: some View {
-        let selectedCue = engine.currentSong.proPresenterCues.first(where: { $0.id == engine.selectedProPresenterCueId })
-        let hasAny = !engine.currentSong.proPresenterCues.isEmpty
-        let playheadTime = engine.transportPosition.currentTime
-        let activeSection = engine.currentSong.sections.first(where: { playheadTime >= $0.startTime && playheadTime < $0.endTime })
-            ?? engine.currentSong.sections.first
-        let hasClipboard = !(engine.copiedProPresenterCuesClipboard ?? []).isEmpty
-
-        return VStack(alignment: .leading, spacing: 0) {
-            Button(action: {
-                isTopLeftProPresenterCuesMenuOpen = false
-                if let selId = selectedCue?.id {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                        engine.requestedEditProPresenterCueId = selId
-                    }
-                }
-            }) {
-                HStack {
-                    Text("Edit ProPresenter Cue")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(selectedCue != nil ? .white : Color(white: 0.45))
-                    Spacer()
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(selectedCue == nil)
-
-            Divider().background(Color(white: 0.22))
-
-            Button(action: {
-                isTopLeftProPresenterCuesMenuOpen = false
-                withAnimation(.easeInOut(duration: 0.15)) {
-                    engine.isNudgingProPresenterCue = true
-                }
-            }) {
-                HStack {
-                    Text("Nudge ProPresenter Cue")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(selectedCue != nil ? .white : Color(white: 0.45))
-                    Spacer()
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(selectedCue == nil)
-
-            Divider().background(Color(white: 0.22))
-
-            Button(action: {
-                isTopLeftProPresenterCuesMenuOpen = false
-                if let cue = selectedCue {
-                    proPresenterClient.fire(cue: cue, songTarget: engine.currentSong.proPresenterTarget, kind: .manualTest)
-                }
-            }) {
-                HStack {
-                    Text("Test ProPresenter Cue")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(selectedCue != nil ? Color(red: 0.22, green: 0.78, blue: 0.92) : Color(white: 0.45))
-                    Spacer()
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(selectedCue == nil)
-
-            Divider().background(Color(white: 0.22))
-
-            Button(action: {
-                isTopLeftProPresenterCuesMenuOpen = false
-                if let sec = activeSection {
-                    engine.copyProPresenterCues(from: sec)
-                }
-            }) {
-                HStack {
-                    Text("Copy Section Cues")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(activeSection != nil ? .white : Color(white: 0.45))
-                    Spacer()
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(activeSection == nil)
-
-            Divider().background(Color(white: 0.22))
-
-            Button(action: {
-                isTopLeftProPresenterCuesMenuOpen = false
-                if let sec = activeSection {
-                    engine.pasteProPresenterCues(to: sec)
-                }
-            }) {
-                HStack {
-                    Text("Paste Section Cues")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(hasClipboard && activeSection != nil ? .white : Color(white: 0.45))
-                    Spacer()
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(!hasClipboard || activeSection == nil)
-
-            Divider().background(Color(white: 0.22))
-
-            Button(action: {
-                isTopLeftProPresenterCuesMenuOpen = false
-                if let cue = selectedCue {
-                    engine.removeProPresenterCue(id: cue.id)
-                }
-            }) {
-                HStack {
-                    Text("Delete ProPresenter Cue")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(selectedCue != nil ? Color(red: 0.98, green: 0.24, blue: 0.28) : Color(white: 0.45))
-                    Spacer()
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(selectedCue == nil)
-
-            Divider().background(Color(white: 0.22))
-
-            Button(action: {
-                isTopLeftProPresenterCuesMenuOpen = false
-                isShowingDeleteAllProPresenterCuesAlert = true
-            }) {
-                HStack {
-                    Text("Delete All ProPresenter Cues")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(hasAny ? Color(red: 0.98, green: 0.24, blue: 0.28) : Color(white: 0.45))
-                    Spacer()
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(!hasAny)
-        }
-        .frame(width: 230)
-        .background(Color(red: 0.12, green: 0.12, blue: 0.13))
+        MultitrackAudioEngine.EditDrawerItem.allCases
     }
 
     private var editBottomDrawerView: some View {
@@ -3099,14 +2881,6 @@ public struct MainView: View {
                 .stroke(Color.black.opacity(0.8), lineWidth: 1)
         )
         .shadow(color: Color.black.opacity(0.65), radius: 8, x: 0, y: 2)
-        .alert("Delete All ProPresenter Cues?", isPresented: $isShowingDeleteAllProPresenterCuesAlert) {
-            Button("Cancel", role: .cancel) {}
-            Button("Delete All", role: .destructive) {
-                engine.clearAllProPresenterCues()
-            }
-        } message: {
-            Text("This removes all ProPresenter API cues from \"\(engine.currentSong.title)\".")
-        }
     }
 
     private func editDrawerPillsRow(items: [MultitrackAudioEngine.EditDrawerItem], pillHPad: CGFloat) -> some View {
@@ -3818,7 +3592,8 @@ public struct MainView: View {
             
             // Spacebar: Play / Pause
             if event.keyCode == 49 {
-                if engine.playbackState != .playing && (engine.isEditDrawerOpen || engine.isEditingArrangement) {
+                let keepCueEditOpen = engine.isCueTapAlongEditModeActive
+                if !keepCueEditOpen && engine.playbackState != .playing && (engine.isEditDrawerOpen || engine.isEditingArrangement) {
                     withAnimation(.easeInOut(duration: 0.2)) {
                         engine.closeEditMode()
                     }
@@ -3828,6 +3603,14 @@ public struct MainView: View {
             }
             if let chars = chars {
                 switch chars {
+                case "n":
+                    if !event.modifierFlags.contains(.option) && !event.modifierFlags.contains(.control),
+                       engine.isMIDICuesEditModeActive {
+                        if let cue = engine.stampNextMIDICue() {
+                            showStatus("MIDI Cue: \(cue.displaySummary)")
+                        }
+                        return nil
+                    }
                 case "p":
                     engine.togglePadPlayer()
                     if engine.isEditAutomationMode {

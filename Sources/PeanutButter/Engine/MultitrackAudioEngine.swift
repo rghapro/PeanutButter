@@ -200,7 +200,6 @@ public final class MultitrackAudioEngine: ObservableObject {
         case keyboardMapping = "Keyboard Mapping"
         case songSections = "Song Sections"
         case smpte = "SMPTE"
-        case proPresenter = "ProPresenter"
     }
     @Published public var isEditDrawerOpen: Bool = false
     @Published public var isEditDrawerCollapsed: Bool = false
@@ -506,24 +505,35 @@ public final class MultitrackAudioEngine: ObservableObject {
     @Published public var copiedMIDICuesClipboard: [CopiedMIDICueItem]? = nil
     @Published public var copiedSourceSectionName: String? = nil
 
-    // ProPresenter 7+ API Cues Edit State & Clipboard
-    @Published public var isEditProPresenterMode: Bool = false
-    @Published public var selectedProPresenterCueId: UUID? = nil
-    @Published public var isNudgingProPresenterCue: Bool = false
-    @Published public var requestedEditProPresenterCueId: UUID? = nil
-
-    public struct CopiedProPresenterCueItem: Sendable {
-        public let relativeTime: TimeInterval
-        public let action: ProPresenterCueAction
-        public let disableLoop: Bool
-        public let cueDescription: String
+    // MIDI Cues Tap-Along Edit State & Bus Lock
+    public var isMIDICuesEditModeActive: Bool {
+        isEditMIDICuesMode && isEditDrawerOpen && selectedEditDrawerItem == .midiCues
+    }
+    public var isCueTapAlongEditModeActive: Bool {
+        isMIDICuesEditModeActive
+    }
+    var recentlyLiveFiredMIDICueIds: Set<UUID> = []
+    @Published public var midiTapAlongBus: MIDIBus = {
+        if let raw = UserDefaults.standard.string(forKey: "PB_MIDI_tapAlongBus"),
+           let saved = MIDIBus(rawValue: raw) {
+            return saved
+        }
+        return .lyrics
+    }() {
+        didSet {
+            UserDefaults.standard.set(midiTapAlongBus.rawValue, forKey: "PB_MIDI_tapAlongBus")
+        }
     }
 
-    @Published public var copiedProPresenterCuesClipboard: [CopiedProPresenterCueItem]? = nil
-    @Published public var copiedProPresenterSourceSectionName: String? = nil
-
-    public var isProPresenterOutputMuted: Bool {
-        ProPresenterAPIClient.shared.muteFollowsMIDIMute && isMIDIMuted
+    /// Resolves the active Tap-Along MIDI bus, defaulting to `.lyrics` when the saved bus is disabled.
+    public var resolvedMIDITapAlongBus: MIDIBus {
+        if MIDICueEngine.shared.isBusEnabled(midiTapAlongBus) {
+            return midiTapAlongBus
+        }
+        if MIDICueEngine.shared.isBusEnabled(.lyrics) {
+            return .lyrics
+        }
+        return MIDIBus.allCases.first(where: { MIDICueEngine.shared.isBusEnabled($0) }) ?? .lyrics
     }
     
     // Master MIDI Mute State ("MUTE MIDI" on right toolbar)
@@ -566,7 +576,7 @@ public final class MultitrackAudioEngine: ObservableObject {
     var cachedEditSubdivisionMarkers: [BeatGridMarker] = []
 
     public func closeEditMode() {
-        if isEditDrawerOpen || isEditingTempoCurve || isEditSectionsMode || isEditSongMapMode || isEditMIDICuesMode || isEditDirectionalCuesMode || isEditAutomationMode || isEditMIDIMappingMode || isEditKeyboardMappingMode || isEditSMPTEMode || isEditProPresenterMode || trimmingSection != nil {
+        if isEditDrawerOpen || isEditingTempoCurve || isEditSectionsMode || isEditSongMapMode || isEditMIDICuesMode || isEditDirectionalCuesMode || isEditAutomationMode || isEditMIDIMappingMode || isEditKeyboardMappingMode || isEditSMPTEMode || trimmingSection != nil {
             let wasEditAutomationMode = isEditAutomationMode
             isEditDrawerOpen = false
             isEditDrawerCollapsed = false
@@ -579,9 +589,7 @@ public final class MultitrackAudioEngine: ObservableObject {
             isEditMIDIMappingMode = false
             isEditKeyboardMappingMode = false
             isEditSMPTEMode = false
-            isEditProPresenterMode = false
             isNudgingMIDICue = false
-            isNudgingProPresenterCue = false
             selectedMIDICueIds = []
             isMultiSelectingMIDICues = false
             requestedBatchEditMIDICues = false
@@ -634,9 +642,7 @@ public final class MultitrackAudioEngine: ObservableObject {
         isEditMIDIMappingMode = false
         isEditKeyboardMappingMode = false
         isEditSMPTEMode = false
-        isEditProPresenterMode = false
         isNudgingMIDICue = false
-        isNudgingProPresenterCue = false
         selectedMIDICueIds = []
         isMultiSelectingMIDICues = false
         requestedBatchEditMIDICues = false
@@ -688,12 +694,6 @@ public final class MultitrackAudioEngine: ObservableObject {
             isEditKeyboardMappingMode = true
         case .smpte:
             isEditSMPTEMode = true
-        case .proPresenter:
-            isEditProPresenterMode = true
-            let activeProPCues = currentSong.proPresenterCues.filter { !isProPresenterCueTrimmedOut($0) }.sorted(by: { $0.time < $1.time })
-            if selectedProPresenterCueId == nil || !activeProPCues.contains(where: { $0.id == selectedProPresenterCueId }), let first = activeProPCues.first {
-                selectedProPresenterCueId = first.id
-            }
         default:
             break
         }

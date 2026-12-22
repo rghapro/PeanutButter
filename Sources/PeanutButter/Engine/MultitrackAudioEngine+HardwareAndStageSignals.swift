@@ -340,6 +340,61 @@ extension MultitrackAudioEngine {
             return max(0.0, beatIndex * beatSec)
         }
     }
+
+    /// Snaps `rawTime` to the nearest 1/8th-note grid point using the active song's beat grid and meter.
+    public func snapTimeToEighthNoteGrid(_ rawTime: TimeInterval) -> TimeInterval {
+        let isEdit = isEditingArrangement
+        let baseMax = currentSongDuration > 0 ? currentSongDuration : max(300.0, currentSong.totalDuration)
+        let maxTime = isEdit ? max(baseMax, displaySections.map { $0.endTime }.max() ?? baseMax) : baseMax
+        let clamped = max(0.0, min(maxTime, rawTime))
+        let grid = timelineBeatGrid(forEditMode: isEdit, totalDuration: maxTime).all
+        if !grid.isEmpty {
+            var low = 0
+            var high = grid.count - 1
+            while low < high {
+                let mid = (low + high) / 2
+                if grid[mid].time < clamped {
+                    low = mid + 1
+                } else {
+                    high = mid
+                }
+            }
+            if low == 0 {
+                return grid[0].time
+            }
+            let t1 = grid[low - 1].time
+            let t2 = grid[low].time
+            let meter = currentSong.timeSignature(atSourceTime: t1)
+            let subdivisions: Int
+            if meter.denominator >= 8 {
+                subdivisions = 1
+            } else if meter.denominator == 2 {
+                subdivisions = 4
+            } else {
+                subdivisions = 2
+            }
+            if subdivisions <= 1 {
+                return abs(clamped - t1) <= abs(clamped - t2) ? t1 : t2
+            }
+            var best = t1
+            var bestDist = abs(clamped - t1)
+            let span = t2 - t1
+            for s in 1...subdivisions {
+                let cand = t1 + span * (Double(s) / Double(subdivisions))
+                let dist = abs(clamped - cand)
+                if dist < bestDist {
+                    best = cand
+                    bestDist = dist
+                }
+            }
+            return max(0.0, min(maxTime, best))
+        } else {
+            let activeBPM = max(20.0, currentSong.bpm)
+            let eighthSec = (60.0 / activeBPM) * 0.5
+            let idx = round(clamped / eighthSec)
+            return max(0.0, min(maxTime, idx * eighthSec))
+        }
+    }
     
     @discardableResult
     public func addSMPTECue(at time: TimeInterval, snapToGrid: Bool = true) -> SMPTECue {

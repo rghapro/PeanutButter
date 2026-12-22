@@ -215,9 +215,6 @@ public struct SongPackageMetadata: Codable, Sendable {
     public var defaultSmpteCue: SMPTECue? = nil
     public var proPresenterPlaylist: Int? = nil
     public var proPresenterPlaylistItem: Int? = nil
-    public var proPresenterTarget: ProPresenterSongTarget? = nil
-    public var proPresenterCues: [ProPresenterCue] = []
-    public var defaultProPresenterCues: [ProPresenterCue]? = nil
     public var transitionType: SongTransitionType = .cueNextSong
     public var continuePad: Bool = false
     public var continueClick: Bool = false
@@ -362,9 +359,6 @@ public struct SongPackageMetadata: Codable, Sendable {
         defaultSmpteCue: SMPTECue? = nil,
         proPresenterPlaylist: Int? = nil,
         proPresenterPlaylistItem: Int? = nil,
-        proPresenterTarget: ProPresenterSongTarget? = nil,
-        proPresenterCues: [ProPresenterCue] = [],
-        defaultProPresenterCues: [ProPresenterCue]? = nil,
         transitionType: SongTransitionType = .cueNextSong,
         continuePad: Bool = false,
         continueClick: Bool = false,
@@ -445,9 +439,6 @@ public struct SongPackageMetadata: Codable, Sendable {
         self.defaultSmpteCue = defaultSmpteCue
         self.proPresenterPlaylist = proPresenterPlaylist
         self.proPresenterPlaylistItem = proPresenterPlaylistItem
-        self.proPresenterTarget = proPresenterTarget
-        self.proPresenterCues = proPresenterCues
-        self.defaultProPresenterCues = defaultProPresenterCues
         self.transitionType = transitionType
         self.continuePad = continuePad
         self.continueClick = continueClick
@@ -503,8 +494,8 @@ public struct SongPackageMetadata: Codable, Sendable {
         case version, id, title, artist, bpm, originalBPM, timeSignatureNumerator, timeSignatureDenominator
         case musicalKey, transposeSemitones, preserveVocalFormants, sections, defaultSections, savedArrangements, activeArrangementId, tracks
         case beatGrid, timeSignatureChanges, tempoEvents, keyChanges, midiCues, directionalCues, automationPoints, smpteCue
-        case defaultMidiCues, defaultDirectionalCues, defaultAutomationPoints, defaultSmpteCue, defaultProPresenterCues
-        case proPresenterPlaylist, proPresenterPlaylistItem, proPresenterTarget, proPresenterCues, transitionType, continuePad, continueClick, autoLinkDelaySeconds, autoLinkDelayMeasures, continuePadKeySource, autoLinkClickTempoSource, cueNextSongSection, announceSongEnabled, endFadeOutEnabled, fadeEndSectionEnabled, startPadWithSong, padPresetId, padIntroOutroOnly, artworkData, compositeWaveformPreviewData
+        case defaultMidiCues, defaultDirectionalCues, defaultAutomationPoints, defaultSmpteCue
+        case proPresenterPlaylist, proPresenterPlaylistItem, transitionType, continuePad, continueClick, autoLinkDelaySeconds, autoLinkDelayMeasures, continuePadKeySource, autoLinkClickTempoSource, cueNextSongSection, announceSongEnabled, endFadeOutEnabled, fadeEndSectionEnabled, startPadWithSong, padPresetId, padIntroOutroOnly, artworkData, compositeWaveformPreviewData
         case clickSource, guideSource, guideVoice, guideFallbackVoice, clickSound, usesDefaultClickSound, usesDefaultGuideVoice, usesDefaultGuideFallback
         case clickAccentEnabled, clickQuarterEnabled, clickEighthEnabled, clickSixteenthEnabled
         case clickAccentVolume, clickQuarterVolume, clickEighthVolume, clickSixteenthVolume
@@ -545,9 +536,6 @@ public struct SongPackageMetadata: Codable, Sendable {
         self.defaultSmpteCue = try container.decodeIfPresent(SMPTECue.self, forKey: .defaultSmpteCue)
         self.proPresenterPlaylist = try container.decodeIfPresent(Int.self, forKey: .proPresenterPlaylist)
         self.proPresenterPlaylistItem = try container.decodeIfPresent(Int.self, forKey: .proPresenterPlaylistItem)
-        self.proPresenterTarget = try container.decodeIfPresent(ProPresenterSongTarget.self, forKey: .proPresenterTarget)
-        self.proPresenterCues = try container.decodeIfPresent([ProPresenterCue].self, forKey: .proPresenterCues) ?? []
-        self.defaultProPresenterCues = try container.decodeIfPresent([ProPresenterCue].self, forKey: .defaultProPresenterCues)
         self.transitionType = try container.decodeIfPresent(SongTransitionType.self, forKey: .transitionType) ?? .cueNextSong
         self.continuePad = try container.decodeIfPresent(Bool.self, forKey: .continuePad) ?? false
         self.continueClick = try container.decodeIfPresent(Bool.self, forKey: .continueClick) ?? false
@@ -4061,7 +4049,6 @@ public final class PlaybackFileManager: @unchecked Sendable {
                 defaultDirectionalCues: songEntry.defaultDirectionalCues,
                 defaultAutomationPoints: songEntry.defaultAutomationPoints,
                 defaultSmpteCue: songEntry.defaultSmpteCue,
-                defaultProPresenterCues: songEntry.defaultProPresenterCues,
                 stemURLs: stemURLs,
                 timeSignatureChanges: songEntry.timeSignatureChanges,
                 tempoEvents: songEntry.tempoEvents,
@@ -4073,8 +4060,6 @@ public final class PlaybackFileManager: @unchecked Sendable {
                 smpteCue: songEntry.smpteCue,
                 proPresenterPlaylist: songEntry.proPresenterPlaylist,
                 proPresenterPlaylistItem: songEntry.proPresenterPlaylistItem,
-                proPresenterTarget: songEntry.proPresenterTarget,
-                proPresenterCues: songEntry.proPresenterCues,
                 transitionType: songEntry.transitionType,
                 continuePad: songEntry.continuePad,
                 continueClick: songEntry.continueClick,
@@ -5040,7 +5025,6 @@ public final class PlaybackFileManager: @unchecked Sendable {
             defaultDirectionalCues: songEntry.defaultDirectionalCues,
             defaultAutomationPoints: songEntry.defaultAutomationPoints,
             defaultSmpteCue: songEntry.defaultSmpteCue,
-            defaultProPresenterCues: songEntry.defaultProPresenterCues,
             stemURLs: stemURLs,
             timeSignatureChanges: songEntry.timeSignatureChanges,
             tempoEvents: songEntry.tempoEvents,
@@ -5052,8 +5036,6 @@ public final class PlaybackFileManager: @unchecked Sendable {
             smpteCue: songEntry.smpteCue,
             proPresenterPlaylist: songEntry.proPresenterPlaylist,
             proPresenterPlaylistItem: songEntry.proPresenterPlaylistItem,
-            proPresenterTarget: songEntry.proPresenterTarget,
-            proPresenterCues: songEntry.proPresenterCues,
             transitionType: songEntry.transitionType,
             continuePad: songEntry.continuePad,
             continueClick: songEntry.continueClick,
@@ -5143,9 +5125,6 @@ public final class PlaybackFileManager: @unchecked Sendable {
             defaultSmpteCue: song.defaultSmpteCue,
             proPresenterPlaylist: song.proPresenterPlaylist,
             proPresenterPlaylistItem: song.proPresenterPlaylistItem,
-            proPresenterTarget: song.proPresenterTarget,
-            proPresenterCues: song.proPresenterCues,
-            defaultProPresenterCues: song.defaultProPresenterCues,
             transitionType: song.transitionType,
             continuePad: song.continuePad,
             continueClick: song.continueClick,

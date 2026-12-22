@@ -98,7 +98,9 @@ extension MultitrackAudioEngine {
         }
         guard !channels.isEmpty else { return }
         cancelSongAnnouncement(stopClockIfIdle: false)
-        closeEditMode()
+        if !isCueTapAlongEditModeActive {
+            closeEditMode()
+        }
         if isPostSongClickActive {
             mixState.stopPostSongClick()
             isPostSongClickActive = false
@@ -134,13 +136,6 @@ extension MultitrackAudioEngine {
                 playlist: currentSong.proPresenterPlaylist,
                 playlistItem: currentSong.proPresenterPlaylistItem
             )
-        }
-        if !isProPresenterOutputMuted, let proPTarget = currentSong.proPresenterTarget {
-            let isMidSong = downbeatTime > 0.05
-            ProPresenterAPIClient.shared.fireSongStart(target: proPTarget, isMidSongStart: isMidSong)
-            if isMidSong {
-                chaseProPresenterCue(at: downbeatTime)
-            }
         }
         
         scheduledStartOffset = preTime
@@ -848,7 +843,9 @@ extension MultitrackAudioEngine {
     }
 
     private func startPreSongAnnouncementThenPlay() {
-        closeEditMode()
+        if !isCueTapAlongEditModeActive {
+            closeEditMode()
+        }
         if isPostSongClickActive {
             mixState.stopPostSongClick()
             isPostSongClickActive = false
@@ -977,8 +974,10 @@ extension MultitrackAudioEngine {
             isAnnouncingSong = false
         }
 
-        // Return UI to main page if in edit mode (just like pressing "DONE")
-        closeEditMode()
+        // Return UI to main page if in edit mode (just like pressing "DONE"), except during cue Tap-Along
+        if !isCueTapAlongEditModeActive {
+            closeEditMode()
+        }
         if isPostSongClickActive {
             mixState.stopPostSongClick()
             isPostSongClickActive = false
@@ -1075,13 +1074,6 @@ extension MultitrackAudioEngine {
             let activeBPM = currentSong.activeMarker(at: playbackOffsetSeconds)?.instantaneousBPM ?? currentSong.bpm
             MIDICueEngine.shared.startMIDIClock(bpm: activeBPM, isResume: playbackOffsetSeconds > 0.01)
         }
-        if !isProPresenterOutputMuted, let proPTarget = currentSong.proPresenterTarget {
-            let isMidSong = playbackOffsetSeconds > 0.05
-            ProPresenterAPIClient.shared.fireSongStart(target: proPTarget, isMidSongStart: isMidSong)
-            if isMidSong {
-                chaseProPresenterCue(at: playbackOffsetSeconds)
-            }
-        }
         
         startAudioClockTransportTimer()
         startMeteringTimer()
@@ -1102,6 +1094,7 @@ extension MultitrackAudioEngine {
         crossfadeTimer = nil
         hasTriggeredEarlyTransition = false
         hasTriggeredDualTransitionPad = false
+        recentlyLiveFiredMIDICueIds.removeAll()
         pendingTransitionNextSongIndex = nil
         pendingTransitionStartOffset = 0.0
         mixState.setMasterGain(currentMasterLinearGain)
@@ -1135,6 +1128,7 @@ extension MultitrackAudioEngine {
         crossfadeTimer = nil
         hasTriggeredEarlyTransition = false
         hasTriggeredDualTransitionPad = false
+        recentlyLiveFiredMIDICueIds.removeAll()
         pendingTransitionNextSongIndex = nil
         pendingTransitionStartOffset = 0.0
         playbackState = .stopped
@@ -1319,6 +1313,7 @@ extension MultitrackAudioEngine {
         preRollTargetSectionId = nil
         hasTriggeredEarlyTransition = false
         hasTriggeredDualTransitionPad = false
+        recentlyLiveFiredMIDICueIds.removeAll()
         let isPlayingNow = (playbackState == .playing)
         let clampedTime: TimeInterval
         if isPlayingNow && currentSongDuration > 0 {
@@ -1406,7 +1401,6 @@ extension MultitrackAudioEngine {
         // Sample-accurate queued section jump completed on CoreAudio render thread
         if didJumpToQueuedSection {
             queuedNextSection = nil
-            chaseProPresenterCue(at: currentSec)
             if !currentSong.excludesClickAndGuide {
                 if currentSong.guideSource == .generated {
                     regenerateGuideTrack()
@@ -1495,20 +1489,11 @@ extension MultitrackAudioEngine {
                 matched.sort { $0.time < $1.time }
             }
             for cue in matched {
+                if recentlyLiveFiredMIDICueIds.remove(cue.id) != nil {
+                    continue
+                }
                 MIDICueEngine.shared.fire(cue: cue)
             }
-        }
-
-        // Fire any ProPresenter 7+ API Cues crossed during this tick
-        if !isPreRollActive && !isProPresenterOutputMuted && !currentSong.proPresenterCues.isEmpty {
-            let includeStart = (prevSec == scheduledStartOffset) || justFinishedPreRoll
-            fireProPresenterCuesInRange(
-                from: prevSec,
-                to: currentSec,
-                includeStart: includeStart,
-                isLooping: isLoopActive,
-                loopSection: loopedSection
-            )
         }
         
         // Execute timeline automation transitions & parameter ramps
@@ -1903,7 +1888,9 @@ extension MultitrackAudioEngine {
     private func completeAutoLinkPostClickHandover(switchPadKey: Bool) {
         cancelPendingAutoLinkDelay()
         isPostSongClickActive = false
-        closeEditMode()
+        if !isCueTapAlongEditModeActive {
+            closeEditMode()
+        }
         scheduledStartOffset = 0.0
         playbackState = .playing
         hasTriggeredEarlyTransition = false
@@ -1930,9 +1917,6 @@ extension MultitrackAudioEngine {
             )
             let activeBPM = currentSong.activeMarker(at: 0.0)?.instantaneousBPM ?? currentSong.bpm
             MIDICueEngine.shared.startMIDIClock(bpm: activeBPM, isResume: false)
-        }
-        if !isProPresenterOutputMuted, let proPTarget = currentSong.proPresenterTarget {
-            ProPresenterAPIClient.shared.fireSongStart(target: proPTarget, isMidSongStart: false)
         }
 
         startAudioClockTransportTimer()
@@ -2531,18 +2515,6 @@ extension MultitrackAudioEngine {
                 .sorted { $0.time < $1.time }
             for cue in catchUpCues {
                 MIDICueEngine.shared.fire(cue: cue)
-            }
-        }
-        if !isProPresenterOutputMuted {
-            let proPTarget = currentSong.proPresenterTarget
-            if let proPTarget {
-                ProPresenterAPIClient.shared.fireSongStart(target: proPTarget, isMidSongStart: false)
-            }
-            let catchUpProPCues = currentSong.proPresenterCues
-                .filter { $0.time >= 0.0 && $0.time <= currentSeconds && !isProPresenterCueTrimmedOut($0) }
-                .sorted { $0.time < $1.time }
-            for cue in catchUpProPCues {
-                ProPresenterAPIClient.shared.fire(cue: cue, songTarget: proPTarget, kind: .timelineCue)
             }
         }
         

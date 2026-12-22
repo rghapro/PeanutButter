@@ -336,10 +336,6 @@ extension MultitrackAudioEngine {
         }
 
         currentSong = snapshot.currentSong
-        if let selId = selectedProPresenterCueId,
-           !currentSong.proPresenterCues.contains(where: { $0.id == selId }) {
-            selectedProPresenterCueId = nil
-        }
         if currentSongIndex >= 0 && currentSongIndex < currentSetlist.songs.count &&
            currentSetlist.songs[currentSongIndex].id == snapshot.currentSong.id {
             currentSetlist.songs[currentSongIndex] = snapshot.currentSong

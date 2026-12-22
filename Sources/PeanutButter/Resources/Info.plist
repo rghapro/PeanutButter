@@ -36,18 +36,11 @@
     <true/>
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>PeanutButter uses speech recognition to analyze the Guide track and automatically label song sections.</string>
-    <key>NSAppTransportSecurity</key>
-    <dict>
-        <key>NSAllowsLocalNetworking</key>
-        <true/>
-    </dict>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>PeanutButter uses the local network to host PeanutButter Remote and trigger ProPresenter presentations and lyrics over LAN.</string>
+    <string>PeanutButter uses the local network to host PeanutButter Remote for wireless stage control.</string>
     <key>NSBonjourServices</key>
     <array>
         <string>_peanutbutter._tcp</string>
-        <string>_pro7._tcp</string>
-        <string>_pro6proremote._tcp</string>
     </array>
     <key>CFBundleDocumentTypes</key>
     <array>

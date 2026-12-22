@@ -7,7 +7,6 @@ public struct MasterMixerControlView: View {
     @ObservedObject var engine: MultitrackAudioEngine
     @ObservedObject private var midiManager = MIDIMappingManager.shared
     @ObservedObject private var keyboardManager = KeyboardMappingManager.shared
-    @ObservedObject private var proPresenter = ProPresenterAPIClient.shared
     let onOpenBussesSheet: () -> Void
     let onTogglePadPlayer: () -> Void
     
@@ -133,11 +132,7 @@ public struct MasterMixerControlView: View {
                     )
                     .cornerRadius(4)
                 }
-                .help(
-                    proPresenter.shouldMuteWithMIDIMute
-                        ? "Mute all outgoing MIDI and ProPresenter API cues"
-                        : "Mute all outgoing MIDI cues"
-                )
+                .help("Mute all outgoing MIDI cues")
                 
                 // Single Loop Button (1x)
                 MIDIMappableButton(targetId: "toggle_single_loop", isMappingMode: engine.isEditMIDIMappingMode, action: {

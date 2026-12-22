@@ -261,271 +261,6 @@ extension MultitrackAudioEngine {
         objectWillChange.send()
     }
 
-    // MARK: - ProPresenter 7+ Native Network API Target & Cues
-
-    public func setProPresenterTarget(_ target: ProPresenterSongTarget?, forSongIndex targetIndex: Int? = nil) {
-        let idx = targetIndex ?? currentSongIndex
-        if idx == currentSongIndex {
-            currentSong.proPresenterTarget = target
-        }
-        if idx >= 0 && idx < currentSetlist.songs.count {
-            currentSetlist.songs[idx].proPresenterTarget = target
-        }
-        markSessionChanged()
-        objectWillChange.send()
-    }
-
-    func syncCurrentSongProPresenterCuesToSetlist() {
-        currentSong.proPresenterCues.sort { $0.time < $1.time }
-        if currentSong.activeArrangementId == nil && currentSong.isCurrentSectionsMatchingDefault {
-            currentSong.defaultProPresenterCues = currentSong.proPresenterCues
-        }
-        if currentSongIndex >= 0 && currentSongIndex < currentSetlist.songs.count {
-            currentSetlist.songs[currentSongIndex].proPresenterCues = currentSong.proPresenterCues
-            currentSetlist.songs[currentSongIndex].defaultProPresenterCues = currentSong.defaultProPresenterCues
-        }
-        markSessionChanged()
-        objectWillChange.send()
-    }
-
-    public func addProPresenterCue(_ cue: ProPresenterCue) {
-        var newCue = cue
-        if newCue.sectionId == nil,
-           let matchedSection = currentSong.sections.first(where: { newCue.time >= $0.startTime && newCue.time < $0.endTime })
-               ?? currentSong.sections.last(where: { newCue.time >= $0.startTime - 0.005 }) {
-            newCue.sectionId = matchedSection.id
-        }
-        currentSong.proPresenterCues.append(newCue)
-        selectedProPresenterCueId = newCue.id
-        syncCurrentSongProPresenterCuesToSetlist()
-    }
-
-    public func updateProPresenterCue(_ cue: ProPresenterCue) {
-        guard let idx = currentSong.proPresenterCues.firstIndex(where: { $0.id == cue.id }) else { return }
-        currentSong.proPresenterCues[idx] = cue
-        selectedProPresenterCueId = cue.id
-        syncCurrentSongProPresenterCuesToSetlist()
-    }
-
-    public func removeProPresenterCue(id: UUID) {
-        currentSong.proPresenterCues.removeAll { $0.id == id }
-        if selectedProPresenterCueId == id {
-            selectedProPresenterCueId = currentSong.proPresenterCues.first?.id
-        }
-        syncCurrentSongProPresenterCuesToSetlist()
-    }
-
-    public func clearAllProPresenterCues() {
-        currentSong.proPresenterCues.removeAll()
-        if currentSong.activeArrangementId == nil && currentSong.isCurrentSectionsMatchingDefault {
-            currentSong.defaultProPresenterCues = []
-        }
-        selectedProPresenterCueId = nil
-        syncCurrentSongProPresenterCuesToSetlist()
-    }
-
-    public func stepLeftProPresenterCueButton() {
-        if isNudgingProPresenterCue {
-            nudgeSelectedProPresenterCue(bySixteenthNotes: -1)
-            return
-        }
-        let sorted = currentSong.proPresenterCues.filter { !isProPresenterCueTrimmedOut($0) }.sorted { $0.time < $1.time }
-        guard !sorted.isEmpty else { return }
-        if let currentId = selectedProPresenterCueId,
-           let idx = sorted.firstIndex(where: { $0.id == currentId }) {
-            selectedProPresenterCueId = sorted[max(0, idx - 1)].id
-        } else if let prevCue = sorted.last(where: { $0.time <= playbackOffsetSeconds + 0.05 }) {
-            selectedProPresenterCueId = prevCue.id
-        } else {
-            selectedProPresenterCueId = sorted.first?.id
-        }
-    }
-
-    public func stepRightProPresenterCueButton() {
-        if isNudgingProPresenterCue {
-            nudgeSelectedProPresenterCue(bySixteenthNotes: 1)
-            return
-        }
-        let sorted = currentSong.proPresenterCues.filter { !isProPresenterCueTrimmedOut($0) }.sorted { $0.time < $1.time }
-        guard !sorted.isEmpty else { return }
-        if let currentId = selectedProPresenterCueId,
-           let idx = sorted.firstIndex(where: { $0.id == currentId }) {
-            selectedProPresenterCueId = sorted[min(sorted.count - 1, idx + 1)].id
-        } else if let nextCue = sorted.first(where: { $0.time >= playbackOffsetSeconds - 0.05 }) {
-            selectedProPresenterCueId = nextCue.id
-        } else {
-            selectedProPresenterCueId = sorted.last?.id
-        }
-    }
-
-    public func nudgeSelectedProPresenterCue(bySixteenthNotes step: Int) {
-        guard let selId = selectedProPresenterCueId,
-              let idx = currentSong.proPresenterCues.firstIndex(where: { $0.id == selId }) else { return }
-        var cue = currentSong.proPresenterCues[idx]
-        let activeBPM = currentSong.activeMarker(at: cue.time)?.instantaneousBPM ?? currentSong.bpm
-        let beatSec = (60.0 / max(20.0, activeBPM)) * (4.0 / Double(max(1, currentSong.timeSignatureDenominator)))
-        let sixteenthSec = (currentSong.timeSignatureDenominator == 8) ? (beatSec / 2.0) : (beatSec / 4.0)
-        let maxTime = currentSongDuration > 0 ? currentSongDuration : max(300.0, currentSong.totalDuration)
-        cue.time = max(0.0, min(maxTime, cue.time + Double(step) * sixteenthSec))
-        if let matchedSection = currentSong.sections.first(where: { cue.time >= $0.startTime && cue.time < $0.endTime }) {
-            cue.sectionId = matchedSection.id
-        }
-        currentSong.proPresenterCues[idx] = cue
-        syncCurrentSongProPresenterCuesToSetlist()
-    }
-
-    public func proPresenterCues(in section: SongSection) -> [ProPresenterCue] {
-        currentSong.proPresenterCues.filter { cue in
-            if isProPresenterCueTrimmedOut(cue) { return false }
-            if let secId = cue.sectionId, secId == section.id {
-                return true
-            }
-            return cue.time >= section.startTime - 0.005 && cue.time < section.endTime - 0.005
-        }.sorted { $0.time < $1.time }
-    }
-
-    public func copyProPresenterCues(from section: SongSection) {
-        let cues = proPresenterCues(in: section)
-        guard !cues.isEmpty else {
-            copiedProPresenterCuesClipboard = nil
-            copiedProPresenterSourceSectionName = nil
-            return
-        }
-        copiedProPresenterCuesClipboard = cues.map { cue in
-            CopiedProPresenterCueItem(
-                relativeTime: max(0.0, cue.time - section.startTime),
-                action: cue.action,
-                disableLoop: cue.disableLoop,
-                cueDescription: cue.cueDescription
-            )
-        }
-        copiedProPresenterSourceSectionName = section.name
-        objectWillChange.send()
-    }
-
-    public func pasteProPresenterCues(to section: SongSection) {
-        guard let clipboard = copiedProPresenterCuesClipboard, !clipboard.isEmpty else { return }
-        currentSong.proPresenterCues.removeAll { cue in
-            if let secId = cue.sectionId, secId == section.id { return true }
-            return cue.time >= section.startTime - 0.005 && cue.time < section.endTime - 0.005
-        }
-        var pasted: [ProPresenterCue] = []
-        for item in clipboard {
-            let targetTime = section.startTime + item.relativeTime
-            if targetTime < section.endTime - 0.001 || section.duration <= 0.01 {
-                let cue = ProPresenterCue(
-                    id: UUID(),
-                    time: min(max(section.startTime, targetTime), max(section.startTime, section.endTime - 0.001)),
-                    sectionId: section.id,
-                    action: item.action,
-                    disableLoop: item.disableLoop,
-                    cueDescription: item.cueDescription
-                )
-                currentSong.proPresenterCues.append(cue)
-                pasted.append(cue)
-            }
-        }
-        if let first = pasted.first {
-            selectedProPresenterCueId = first.id
-        }
-        syncCurrentSongProPresenterCuesToSetlist()
-    }
-
-    /// Chases the most recent active Audience Look and Slide/Group cue strictly before `time`
-    /// (skipping a category if an active cue of that category sits right at `[time - 0.005, time + 0.025]`).
-    public func chaseProPresenterCue(
-        at time: TimeInterval,
-        client: ProPresenterAPIClient? = nil
-    ) {
-        let resolvedClient = client ?? .shared
-        let muted = resolvedClient.muteFollowsMIDIMute && isMIDIMuted
-        guard resolvedClient.isEnabled,
-              !resolvedClient.suppressOutputForBackupRig,
-              resolvedClient.chaseOnSectionJump,
-              !muted,
-              !currentSong.proPresenterCues.isEmpty else {
-            return
-        }
-
-        let activeCues = currentSong.proPresenterCues.filter { !isProPresenterCueTrimmedOut($0) }
-        let atWindowLow = time - 0.005
-        let atWindowHigh = time + 0.025
-
-        let hasLookAtTime = activeCues.contains {
-            $0.action.isChaseableLook && $0.time >= atWindowLow && $0.time <= atWindowHigh
-        }
-        let hasSlideAtTime = activeCues.contains {
-            $0.action.isChaseableSlideOrGroup && $0.time >= atWindowLow && $0.time <= atWindowHigh
-        }
-
-        var batch: [ProPresenterCue] = []
-        if !hasLookAtTime,
-           let lastLook = activeCues
-               .filter({ $0.action.isChaseableLook && $0.time < atWindowLow })
-               .max(by: { $0.time < $1.time }) {
-            batch.append(lastLook)
-        }
-        if !hasSlideAtTime,
-           let lastSlide = activeCues
-               .filter({ $0.action.isChaseableSlideOrGroup && $0.time < atWindowLow })
-               .max(by: { $0.time < $1.time }) {
-            batch.append(lastSlide)
-        }
-
-        guard !batch.isEmpty else { return }
-        resolvedClient.fireChaseBatch(cues: batch, songTarget: currentSong.proPresenterTarget)
-    }
-
-    /// Evaluates and dispatches all non-trimmed ProPresenter timeline cues crossed in `(prevSec, currentSec]`
-    /// (handling `includeStart`, loop wrap-around, `disableLoop`, and `muteFollowsMIDIMute`).
-    public func fireProPresenterCuesInRange(
-        from prevSec: TimeInterval,
-        to currentSec: TimeInterval,
-        includeStart: Bool,
-        isLooping: Bool,
-        loopSection: SongSection?,
-        client: ProPresenterAPIClient? = nil
-    ) {
-        let resolvedClient = client ?? .shared
-        let muted = resolvedClient.muteFollowsMIDIMute && isMIDIMuted
-        guard resolvedClient.isEnabled,
-              !resolvedClient.suppressOutputForBackupRig,
-              !muted,
-              !currentSong.proPresenterCues.isEmpty else {
-            return
-        }
-
-        let cues = currentSong.proPresenterCues
-        var matched: [ProPresenterCue] = []
-        if currentSec >= prevSec {
-            for cue in cues {
-                let hit = includeStart
-                    ? (cue.time >= prevSec - 0.002 && cue.time <= currentSec)
-                    : (cue.time > prevSec && cue.time <= currentSec)
-                if hit {
-                    if isLooping && cue.disableLoop { continue }
-                    if isProPresenterCueTrimmedOut(cue) { continue }
-                    matched.append(cue)
-                }
-            }
-        } else if isLooping, let loopSec = loopSection {
-            for cue in cues {
-                if cue.disableLoop { continue }
-                if (cue.time > prevSec && cue.time <= loopSec.endTime) ||
-                   (cue.time >= loopSec.startTime - 0.002 && cue.time <= currentSec) {
-                    if isProPresenterCueTrimmedOut(cue) { continue }
-                    matched.append(cue)
-                }
-            }
-        }
-
-        if matched.count > 1 {
-            matched.sort { $0.time < $1.time }
-        }
-        for cue in matched {
-            resolvedClient.fire(cue: cue, songTarget: currentSong.proPresenterTarget, kind: .timelineCue)
-        }
-    }
     /// Resolves the most recent `.pbsong` package URL for `song` in either Cloud or Local libraries.
     func resolveSongLibraryPackageURL(for song: Song) -> (url: URL, isCloud: Bool)? {
         let fm = FileManager.default
@@ -597,9 +332,6 @@ extension MultitrackAudioEngine {
                 meta.defaultMidiCues = song.defaultMidiCues
                 meta.proPresenterPlaylist = song.proPresenterPlaylist
                 meta.proPresenterPlaylistItem = song.proPresenterPlaylistItem
-                meta.proPresenterTarget = song.proPresenterTarget
-                meta.proPresenterCues = song.proPresenterCues
-                meta.defaultProPresenterCues = song.defaultProPresenterCues
                 meta.savedArrangements = song.savedArrangements
                 meta.activeArrangementId = song.activeArrangementId
                 if let encoded = try? JSONEncoder().encode(meta) {
@@ -686,9 +418,7 @@ extension MultitrackAudioEngine {
         
         let libDefaultSections = !meta.defaultSections.isEmpty ? meta.defaultSections : meta.sections
         let libDefaultMidi = meta.defaultMidiCues ?? meta.midiCues
-        let libDefaultProP = meta.defaultProPresenterCues ?? meta.proPresenterCues
         song.defaultMidiCues = libDefaultMidi
-        song.defaultProPresenterCues = libDefaultProP
 
         let songBPM = song.originalBPM > 0 ? song.originalBPM : song.bpm
         func sectionsMatch(_ lhs: [SongSection], _ rhs: [SongSection]) -> Bool {
@@ -754,73 +484,29 @@ extension MultitrackAudioEngine {
         }
 
         song.midiCues = refreshedMidiCues
-        let refreshedProPCues: [ProPresenterCue]
-        if let activeId = song.activeArrangementId {
-            let activeName = song.savedArrangements
-                .first(where: { $0.id == activeId })?.name
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .lowercased()
-            let matchingLibArr = meta.savedArrangements.first(where: { arr in
-                arr.id == activeId || (activeName != nil && !activeName!.isEmpty &&
-                    arr.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == activeName)
-            })
-            if let libArr = matchingLibArr, libArr.usesCustomProPresenterCues, !libArr.proPresenterCues.isEmpty {
-                refreshedProPCues = sectionsMatch(libArr.sections, song.sections)
-                    ? libArr.proPresenterCues
-                    : projectProPresenterCuesOntoSections(
-                        sourceSections: libArr.sections,
-                        sourceProPresenter: libArr.proPresenterCues,
-                        targetSections: song.sections
-                    )
-            } else {
-                refreshedProPCues = projectProPresenterCuesOntoSections(
-                    sourceSections: libDefaultSections,
-                    sourceProPresenter: libDefaultProP,
-                    targetSections: song.sections
-                )
-            }
-        } else if sectionsMatch(libDefaultSections, song.sections) {
-            refreshedProPCues = libDefaultProP
-        } else {
-            refreshedProPCues = projectProPresenterCuesOntoSections(
-                sourceSections: libDefaultSections,
-                sourceProPresenter: libDefaultProP,
-                targetSections: song.sections
-            )
-        }
-        song.proPresenterCues = refreshedProPCues
         if let pp = meta.proPresenterPlaylist { song.proPresenterPlaylist = pp }
         if let ppi = meta.proPresenterPlaylistItem { song.proPresenterPlaylistItem = ppi }
-        if let pt = meta.proPresenterTarget { song.proPresenterTarget = pt }
         ensureCuesTaggedToSections(in: &song)
 
         if let activeId = song.activeArrangementId,
            let arrIdx = song.savedArrangements.firstIndex(where: { $0.id == activeId }) {
             song.savedArrangements[arrIdx].midiCues = song.midiCues
-            song.savedArrangements[arrIdx].proPresenterCues = song.proPresenterCues
         }
         
         if idx == currentSongIndex {
             currentSong.midiCues = song.midiCues
             currentSong.defaultMidiCues = song.defaultMidiCues
-            currentSong.proPresenterCues = song.proPresenterCues
-            currentSong.defaultProPresenterCues = song.defaultProPresenterCues
             currentSong.savedArrangements = song.savedArrangements
             currentSong.proPresenterPlaylist = song.proPresenterPlaylist
             currentSong.proPresenterPlaylistItem = song.proPresenterPlaylistItem
-            currentSong.proPresenterTarget = song.proPresenterTarget
             selectedMIDICueId = nil
-            selectedProPresenterCueId = nil
         }
         if idx >= 0 && idx < currentSetlist.songs.count {
             currentSetlist.songs[idx].midiCues = song.midiCues
             currentSetlist.songs[idx].defaultMidiCues = song.defaultMidiCues
-            currentSetlist.songs[idx].proPresenterCues = song.proPresenterCues
-            currentSetlist.songs[idx].defaultProPresenterCues = song.defaultProPresenterCues
             currentSetlist.songs[idx].savedArrangements = song.savedArrangements
             currentSetlist.songs[idx].proPresenterPlaylist = song.proPresenterPlaylist
             currentSetlist.songs[idx].proPresenterPlaylistItem = song.proPresenterPlaylistItem
-            currentSetlist.songs[idx].proPresenterTarget = song.proPresenterTarget
         }
         markSessionChanged()
         objectWillChange.send()
@@ -830,12 +516,69 @@ extension MultitrackAudioEngine {
     
     /// Computes the default velocity for a new MIDI cue added at `time`:
     /// Starts at 1 for the first cue, and defaults to `N + 1` where `N` is the velocity of the previous MIDI cue.
-    public func defaultVelocityForNewMIDICue(at time: TimeInterval) -> Int {
-        let sorted = currentSong.midiCues.sorted { $0.time < $1.time }
+    /// When `bus` is provided, only prior cues on that bus are considered.
+    public func defaultVelocityForNewMIDICue(at time: TimeInterval, bus: MIDIBus? = nil) -> Int {
+        let sorted = currentSong.midiCues
+            .filter { bus == nil || $0.bus == bus }
+            .sorted { $0.time < $1.time }
         if let prevCue = sorted.last(where: { $0.time <= time + 0.005 }) {
             return min(127, max(1, prevCue.secondaryValue + 1))
         }
         return 1
+    }
+
+    /// Stamps the next sequential MIDI cue at the current playhead (or `overrideTime`), snapped to the 1/8th-note grid.
+    /// Locks bus assignment, note/velocity inheritance, and double-bounce collision checking to `overrideBus` or `resolvedMIDITapAlongBus`.
+    @discardableResult
+    public func stampNextMIDICue(at overrideTime: TimeInterval? = nil, bus overrideBus: MIDIBus? = nil) -> MIDICue? {
+        let rawTime = overrideTime ?? (playbackState == .playing ? transportPosition.currentTime : playbackOffsetSeconds)
+        let snappedTime = snapTimeToEighthNoteGrid(rawTime)
+        let targetBus = overrideBus ?? resolvedMIDITapAlongBus
+
+        // Avoid accidental double-bounce taps on the same 1/8th-note slot for the target bus
+        if currentSong.midiCues.contains(where: { $0.bus == targetBus && abs($0.time - snappedTime) < 0.04 }) {
+            return nil
+        }
+
+        let busSorted = currentSong.midiCues
+            .filter { $0.bus == targetBus }
+            .sorted { $0.time < $1.time }
+        let prevCue = busSorted.last(where: { $0.time <= snappedTime + 0.005 })
+        let defaultNote = (prevCue?.messageType == .note) ? (prevCue?.primaryValue ?? 19) : 19
+        let defaultVel = defaultVelocityForNewMIDICue(at: snappedTime, bus: targetBus)
+
+        let secId = currentSong.sections.first(where: {
+            snappedTime >= $0.startTime && snappedTime < $0.endTime
+        })?.id ?? currentSong.sections.last(where: {
+            snappedTime >= $0.startTime - 0.005
+        })?.id
+
+        let newCue = MIDICue(
+            id: UUID(),
+            time: snappedTime,
+            sectionId: secId,
+            bus: targetBus,
+            messageType: .note,
+            primaryValue: defaultNote,
+            secondaryValue: defaultVel,
+            disableLoop: false,
+            cueDescription: ""
+        )
+
+        // Append directly rather than calling `addMIDICue(_:)` so the 1/8th-note snap is preserved.
+        currentSong.midiCues.append(newCue)
+        selectedMIDICueId = newCue.id
+        selectedMIDICueIds = [newCue.id]
+        syncCurrentSongMIDICuesToSetlist()
+
+        if !isMIDIMuted {
+            if playbackState == .playing {
+                recentlyLiveFiredMIDICueIds.insert(newCue.id)
+            }
+            MIDICueEngine.shared.fire(cue: newCue)
+        }
+
+        return newCue
     }
     
     public func addMIDICue(_ cue: MIDICue) {
