@@ -418,9 +418,36 @@ public struct PlaybackImportWizardView: View {
     }
     
     // MARK: - Step 2: Audio Folder
+
+    private var originalKeyAudioTipBanner: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "lightbulb.fill")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(accentBlue)
+                .padding(.top, 1)
+            (
+                Text("Tip: ").fontWeight(.semibold).foregroundColor(accentBlue)
+                + Text("Use each song's ")
+                + Text("original-key").fontWeight(.semibold).foregroundColor(.white)
+                + Text(" audio stems when matching. PeanutButter will automatically transpose the song to your setlist's target key on import.")
+            )
+            .font(.system(size: 11.5))
+            .foregroundColor(Color.white.opacity(0.88))
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(accentBlue.opacity(0.10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(accentBlue.opacity(0.30), lineWidth: 1)
+        )
+        .cornerRadius(8)
+    }
     
     private var step2AudioFolder: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 12) {
             VStack(spacing: 6) {
                 Text("Point to Your Song Audio Folder")
                     .font(.system(size: 15, weight: .semibold))
@@ -467,7 +494,7 @@ public struct PlaybackImportWizardView: View {
                 }
             }
             .frame(maxWidth: .infinity)
-            .frame(height: 220)
+            .frame(height: 185)
             .background(isDropTargeted ? accentBlue.opacity(0.18) : cardBg)
             .overlay(
                 RoundedRectangle(cornerRadius: 12)
@@ -480,6 +507,8 @@ public struct PlaybackImportWizardView: View {
             .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
                 handleAudioFolderDrop(providers)
             }
+
+            originalKeyAudioTipBanner
             
             let clickPadCount = uniqueSongs.filter { $0.isClickAndPad }.count
             if clickPadCount > 0 {
@@ -537,6 +566,8 @@ public struct PlaybackImportWizardView: View {
                         .font(.system(size: 11))
                         .foregroundColor(Color(white: 0.55))
                 }
+
+                originalKeyAudioTipBanner
                 
                 ScrollView {
                     LazyVStack(spacing: 8) {

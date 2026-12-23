@@ -790,4 +790,131 @@ struct PlaybackImporterAndClickRaceTests {
         #expect(merged.tracks.count == 1)
         #expect(merged.buffers[merged.tracks[0].id]?.frameLength == 48000)
     }
+
+    @Test
+    func resolveOriginalAudioKeyPrefersLocalWavFolderKeyOverPlaybackM4A() {
+        let keyMap: [Int64: String] = [1: "D", 2: "Eb"]
+        let wavURL = URL(fileURLWithPath: "/tmp/O Come All Ye Faithful (His Name Shall Be)-Hope Has a Name-Eb-76.00bpm/MultiTracks/Piano.wav")
+        let cachedM4AURL = URL(fileURLWithPath: "/tmp/PlaybackCache/piano.m4a")
+        let slot = PlaybackTrackSlot(
+            pk: 101,
+            title: "Piano",
+            abbreviation: "PNO",
+            volume: 0.8,
+            isMuted: false,
+            isClickOrGuide: false,
+            filename: "piano.m4a",
+            orderBy: 1,
+            partId: 1,
+            storedUUID: "u-1",
+            localM4AURL: cachedM4AURL
+        )
+
+        let resolved = PlaybackImporter.resolveOriginalAudioKey(
+            trackSlots: [slot],
+            trackFileMatches: [101: wavURL],
+            matchedFolderURL: wavURL.deletingLastPathComponent(),
+            origKeyId: 1,
+            officialKeyId: 2,
+            keyId: 1,
+            keyMap: keyMap
+        )
+
+        #expect(resolved == "Eb")
+        #expect(PlaybackImporter.shared.computeSemitoneDelta(from: resolved, to: "D") == -1)
+    }
+
+    @Test
+    func resolveOriginalAudioKeyUsesOfficialKeyWhenMatchedLocalWavFolderHasNoKey() {
+        let keyMap: [Int64: String] = [1: "D", 2: "Eb"]
+        let wavURL = URL(fileURLWithPath: "/tmp/My Song/Stems/Piano.wav")
+        let cachedM4AURL = URL(fileURLWithPath: "/tmp/PlaybackCache/piano.m4a")
+        let slot = PlaybackTrackSlot(
+            pk: 102,
+            title: "Piano",
+            abbreviation: "PNO",
+            volume: 0.8,
+            isMuted: false,
+            isClickOrGuide: false,
+            filename: "piano.m4a",
+            orderBy: 1,
+            partId: 1,
+            storedUUID: "u-2",
+            localM4AURL: cachedM4AURL
+        )
+
+        let resolved = PlaybackImporter.resolveOriginalAudioKey(
+            trackSlots: [slot],
+            trackFileMatches: [102: wavURL],
+            matchedFolderURL: wavURL.deletingLastPathComponent(),
+            origKeyId: 1,
+            officialKeyId: 2,
+            keyId: 1,
+            keyMap: keyMap
+        )
+
+        #expect(resolved == "Eb")
+    }
+
+    @Test
+    func resolveOriginalAudioKeyRespectsMatchedLocalWavFolderKeyOverOfficialKey() {
+        let keyMap: [Int64: String] = [1: "D", 2: "Eb"]
+        let wavURL = URL(fileURLWithPath: "/tmp/Song-Album-D-76.00bpm/MultiTracks/Piano.wav")
+        let slot = PlaybackTrackSlot(
+            pk: 103,
+            title: "Piano",
+            abbreviation: "PNO",
+            volume: 0.8,
+            isMuted: false,
+            isClickOrGuide: false,
+            filename: "piano.m4a",
+            orderBy: 1,
+            partId: 1,
+            storedUUID: "u-3",
+            localM4AURL: nil
+        )
+
+        let resolved = PlaybackImporter.resolveOriginalAudioKey(
+            trackSlots: [slot],
+            trackFileMatches: [103: wavURL],
+            matchedFolderURL: wavURL.deletingLastPathComponent(),
+            origKeyId: 1,
+            officialKeyId: 2,
+            keyId: 1,
+            keyMap: keyMap
+        )
+
+        #expect(resolved == "D")
+    }
+
+    @Test
+    func resolveOriginalAudioKeyUsesOriginalKeyIdForPurePlaybackM4AImport() {
+        let keyMap: [Int64: String] = [1: "D", 2: "Eb"]
+        let cachedM4AURL = URL(fileURLWithPath: "/tmp/PlaybackCache/piano.m4a")
+        let slot = PlaybackTrackSlot(
+            pk: 104,
+            title: "Piano",
+            abbreviation: "PNO",
+            volume: 0.8,
+            isMuted: false,
+            isClickOrGuide: false,
+            filename: "piano.m4a",
+            orderBy: 1,
+            partId: 1,
+            storedUUID: "u-4",
+            localM4AURL: cachedM4AURL
+        )
+
+        let resolved = PlaybackImporter.resolveOriginalAudioKey(
+            trackSlots: [slot],
+            trackFileMatches: nil,
+            matchedFolderURL: nil,
+            origKeyId: 1,
+            officialKeyId: 2,
+            keyId: 1,
+            keyMap: keyMap
+        )
+
+        #expect(resolved == "D")
+    }
 }

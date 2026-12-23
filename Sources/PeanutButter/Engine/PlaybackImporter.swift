@@ -2271,16 +2271,15 @@ public final class PlaybackImporter {
                 padTitleMap: padTitleMap
             )
             
-            let usesPlaybackM4A = trackSlots.contains { $0.localM4AURL != nil }
-            let resolvedOrigKeyId: Int64 = {
-                if !usesPlaybackM4A && officialKeyId > 0 {
-                    return officialKeyId
-                }
-                if origKeyId > 0 { return origKeyId }
-                if officialKeyId > 0 { return officialKeyId }
-                return keyId
-            }()
-            let originalKey = keyMap[resolvedOrigKeyId] ?? "C"
+            let originalKey = Self.resolveOriginalAudioKey(
+                trackSlots: trackSlots,
+                trackFileMatches: songMatch?.trackFileMatches,
+                matchedFolderURL: songMatch?.matchedFolderURL,
+                origKeyId: origKeyId,
+                officialKeyId: officialKeyId,
+                keyId: keyId,
+                keyMap: keyMap
+            )
             let targetKey = keyMap[keyId] ?? originalKey
             let transposeSemitones = computeSemitoneDelta(from: originalKey, to: targetKey)
             
@@ -4031,7 +4030,53 @@ public final class PlaybackImporter {
         }
     }
     
-    private func computeSemitoneDelta(from originalKey: String, to targetKey: String) -> Int {
+    static func resolveOriginalAudioKey(
+        trackSlots: [PlaybackTrackSlot],
+        trackFileMatches: [Int64: URL]?,
+        matchedFolderURL: URL?,
+        origKeyId: Int64,
+        officialKeyId: Int64,
+        keyId: Int64,
+        keyMap: [Int64: String]
+    ) -> String {
+        let eligibleSlots = trackSlots.filter { !$0.isGeneratedClickSubdivision }
+        let musicalSlots = eligibleSlots.filter { !$0.isClickOrGuide }
+        let inspectionSlots = musicalSlots.isEmpty ? eligibleSlots : musicalSlots
+
+        let matchedURLs = inspectionSlots.compactMap { trackFileMatches?[$0.pk] }
+        let usesMatchedLocalAudio = !matchedURLs.isEmpty
+        let actuallyUsesPlaybackM4A = inspectionSlots.contains { slot in
+            trackFileMatches?[slot.pk] == nil && slot.localM4AURL != nil
+        }
+
+        if usesMatchedLocalAudio || (matchedFolderURL != nil && !actuallyUsesPlaybackM4A) {
+            if let folder = matchedFolderURL,
+               let folderKey = SongFolderImporter.parseMetadata(from: folder).musicalKey,
+               !folderKey.isEmpty {
+                return folderKey
+            }
+            if let firstMatchedDir = matchedURLs.first?.deletingLastPathComponent(),
+               let dirKey = SongFolderImporter.parseMetadata(from: firstMatchedDir).musicalKey,
+               !dirKey.isEmpty {
+                return dirKey
+            }
+            if officialKeyId > 0, let key = keyMap[officialKeyId] { return key }
+            if origKeyId > 0, let key = keyMap[origKeyId] { return key }
+            return keyMap[keyId] ?? "C"
+        }
+
+        if actuallyUsesPlaybackM4A {
+            if origKeyId > 0, let key = keyMap[origKeyId] { return key }
+            if officialKeyId > 0, let key = keyMap[officialKeyId] { return key }
+            return keyMap[keyId] ?? "C"
+        }
+
+        if officialKeyId > 0, let key = keyMap[officialKeyId] { return key }
+        if origKeyId > 0, let key = keyMap[origKeyId] { return key }
+        return keyMap[keyId] ?? "C"
+    }
+
+    func computeSemitoneDelta(from originalKey: String, to targetKey: String) -> Int {
         guard originalKey != targetKey else { return 0 }
         let list = MusicalKeyHelper.chromaticKeys
         let sharpList = MusicalKeyHelper.chromaticSharpKeys

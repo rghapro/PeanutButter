@@ -9,6 +9,7 @@ public struct SongBuilderView: View {
     let isCreatingNewSong: Bool
     let previousSongIndex: Int?
     let initialImportFolder: SongFolderScanResult?
+    private let initialSavedKey: String
     
     // Local editable song state
     @State private var songTitle: String
@@ -62,6 +63,7 @@ public struct SongBuilderView: View {
         self._bpm = State(initialValue: initialBPM)
         self._bpmText = State(initialValue: Self.formatBPM(initialBPM))
         let baseKey = s.musicalKey == "—" ? "C" : s.musicalKey
+        self.initialSavedKey = baseKey
         let initialKey = (isCreatingNewSong ? initialImportFolder?.inferredKey : nil).flatMap { Self.availableKeys.contains($0) ? $0 : nil } ?? baseKey
         self._musicalKey = State(initialValue: initialKey)
         self._timeSigNum = State(initialValue: s.timeSignatureNumerator)
@@ -81,6 +83,12 @@ public struct SongBuilderView: View {
             return max(20.0, min(300.0, (parsed * 100.0).rounded() / 100.0))
         }
         return max(20.0, min(300.0, (bpm * 100.0).rounded() / 100.0))
+    }
+
+    private var isRelabelingExistingAudioKey: Bool {
+        !isCreatingNewSong
+            && engine.tracks.contains(where: { $0.role == .stem })
+            && musicalKey != initialSavedKey
     }
 
     private var hasPendingTempoOrGridChanges: Bool {
@@ -377,9 +385,11 @@ public struct SongBuilderView: View {
                 
                 HStack(spacing: 16) {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("KEY")
+                        Text("ORIGINAL KEY (AUDIO)")
                             .font(.system(size: 9, weight: .black))
                             .foregroundColor(Color(white: 0.5))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                         
                         Picker("", selection: $musicalKey) {
                             ForEach(Self.availableKeys, id: \.self) { key in
@@ -388,6 +398,7 @@ public struct SongBuilderView: View {
                         }
                         .frame(width: 90)
                     }
+                    .help("Original key of the raw audio files. To transpose, use Song Menu -> Key instead.")
                     
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
@@ -521,6 +532,29 @@ public struct SongBuilderView: View {
                             .frame(width: 50)
                         }
                     }
+                }
+
+                if isRelabelingExistingAudioKey {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(.orange)
+                        Text("Changing Original Key relabels the raw audio from \(initialSavedKey) to \(musicalKey) without transposing it. Use Song Menu -> Key to transpose.")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(.orange)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.orange.opacity(0.12))
+                    .cornerRadius(6)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color.orange.opacity(0.35), lineWidth: 1)
+                    )
+                } else {
+                    Text("Original Key should match the raw audio files. Use Song Menu -> Key to transpose.")
+                        .font(.system(size: 10))
+                        .foregroundColor(Color(white: 0.45))
                 }
 
                 Divider()
