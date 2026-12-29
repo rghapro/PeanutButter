@@ -229,8 +229,13 @@ extension MultitrackAudioEngine {
         pendingPlaySectionAfterHydration = nil
         pendingPlaySkipAnnouncement = false
 
-        if !currentSong.title.isEmpty && currentSong.id != song.id && !currentSong.automationPoints.isEmpty {
-            restoreAutomatedParametersToBaseMix(updateAudioMatrix: false)
+        if !currentSong.title.isEmpty && currentSong.id != song.id {
+            if !currentSong.automationPoints.isEmpty {
+                restoreAutomatedParametersToBaseMix(updateAudioMatrix: false)
+            }
+            if isEditMIDICuesMode && dirtyMIDICuesSongIds.contains(currentSong.id) {
+                autoSaveDirtyMIDICuesToLibraryIfNeeded(forSong: currentSong)
+            }
         }
         stop()
         isEditingTempoCurve = false
@@ -480,7 +485,7 @@ extension MultitrackAudioEngine {
         captureBaseMixSnapshot()
         // When the pad is already playing and tracks are paused/stopped, keep the original pad key & type
         // until the next song actually fires (via play/jumpToSection/handover).
-        if !isArmingAutoLinkDelay && !(padPlayer.isPlaying && playbackState != .playing) {
+        if !isArmingAutoLinkDelay && !isHoldingContinuePadKey && !(padPlayer.isPlaying && playbackState != .playing) {
             syncActivePadToCurrentSongIfNeeded()
         }
         if !isMetadataPlaceholder {
@@ -1866,10 +1871,21 @@ extension MultitrackAudioEngine {
         }
     }
 
-    private func sanitizedSongForLibraryMaster(_ song: Song) -> Song {
+    internal func sanitizedSongForLibraryMaster(_ song: Song) -> Song {
         var exportSong = song
-        if song.activeArrangementId == nil {
-            exportSong.defaultMidiCues = song.midiCues
+        let targetDefaultSections = !song.defaultSections.isEmpty ? song.defaultSections : song.sections
+        exportSong.defaultSections = targetDefaultSections
+        let origBPM = song.originalBPM > 0 ? song.originalBPM : song.bpm
+        exportSong.defaultMidiCues = projectedDefaultMIDICuesForLibraryMaster(
+            from: song.sections,
+            sourceMidiCues: song.midiCues,
+            onto: targetDefaultSections,
+            preservingExistingDefaultCues: song.defaultMidiCues,
+            bpm: origBPM,
+            timeSignatureNumerator: song.timeSignatureNumerator,
+            timeSignatureDenominator: song.timeSignatureDenominator
+        )
+        if song.activeArrangementId == nil && song.isCurrentSectionsMatchingDefault {
             exportSong.defaultDirectionalCues = song.directionalCues
             exportSong.defaultAutomationPoints = song.automationPoints
             exportSong.defaultSmpteCue = song.smpteCue
@@ -3763,6 +3779,9 @@ extension MultitrackAudioEngine {
     
     public func performAutoSave() {
         guard !currentSetlist.songs.isEmpty else { return }
+        if isEditMIDICuesMode && dirtyMIDICuesSongIds.contains(currentSong.id) {
+            autoSaveDirtyMIDICuesToLibraryIfNeeded(forSong: currentSong)
+        }
         if !hasUnsavedChanges && currentSessionURL != nil {
             return
         }

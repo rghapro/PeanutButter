@@ -214,8 +214,11 @@ extension MultitrackAudioEngine {
     
     // MARK: - MIDI Cues Management
     
-    func syncCurrentSongMIDICuesToSetlist() {
+    func syncCurrentSongMIDICuesToSetlist(markDirtyForLibraryAutoSave: Bool = true) {
         currentSong.midiCues.sort { $0.time < $1.time }
+        if markDirtyForLibraryAutoSave && !currentSong.title.isEmpty {
+            dirtyMIDICuesSongIds.insert(currentSong.id)
+        }
         if currentSong.activeArrangementId == nil && currentSong.isCurrentSectionsMatchingDefault {
             currentSong.defaultMidiCues = currentSong.midiCues
         }
@@ -315,27 +318,213 @@ extension MultitrackAudioEngine {
         return nil
     }
     
+    internal func applyMIDICuesToLibraryMetadata(_ meta: inout SongPackageMetadata, from song: inout Song) {
+        let libDefaultSections = !meta.defaultSections.isEmpty
+            ? meta.defaultSections
+            : (!meta.sections.isEmpty
+                ? meta.sections
+                : (!song.defaultSections.isEmpty ? song.defaultSections : song.sections))
+        let existingValidDefaultMidi: [MIDICue] = (meta.defaultMidiCues ?? []).isEmpty
+            ? []
+            : (meta.defaultMidiCues ?? [])
+        let songBPM = song.originalBPM > 0 ? song.originalBPM : song.bpm
+        let projectedDefaultMidi = projectedDefaultMIDICuesForLibraryMaster(
+            from: song.sections,
+            sourceMidiCues: song.midiCues,
+            onto: libDefaultSections,
+            preservingExistingDefaultCues: existingValidDefaultMidi,
+            bpm: songBPM,
+            timeSignatureNumerator: song.timeSignatureNumerator,
+            timeSignatureDenominator: song.timeSignatureDenominator
+        )
+
+        song.defaultMidiCues = projectedDefaultMidi
+        if let activeId = song.activeArrangementId,
+           let arrIdx = song.savedArrangements.firstIndex(where: { $0.id == activeId }) {
+            song.savedArrangements[arrIdx].midiCues = song.midiCues
+            song.savedArrangements[arrIdx].hasCustomMIDICues = midiCuesDifferFromProjectedDefault(
+                for: song,
+                targetSections: song.sections
+            )
+        }
+
+        meta.sections = libDefaultSections
+        meta.defaultSections = libDefaultSections
+        meta.activeArrangementId = nil
+        meta.defaultMidiCues = projectedDefaultMidi
+        meta.midiCues = projectedDefaultMidi
+        meta.proPresenterPlaylist = song.proPresenterPlaylist
+        meta.proPresenterPlaylistItem = song.proPresenterPlaylistItem
+
+        for songArr in song.savedArrangements {
+            let normName = songArr.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if let metaIdx = meta.savedArrangements.firstIndex(where: {
+                $0.id == songArr.id ||
+                (!normName.isEmpty && $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normName)
+            }) {
+                meta.savedArrangements[metaIdx].midiCues = songArr.midiCues
+                meta.savedArrangements[metaIdx].hasCustomMIDICues = songArr.hasCustomMIDICues
+            } else {
+                meta.savedArrangements.append(songArr)
+            }
+        }
+    }
+
+    /// Saves dirty MIDI cue edits to an already-existing Cloud or Local `.pbsong` package when exiting MIDI Edit Mode.
+    /// Skips empty cue lists (Clear All guardrail) and pauses cleanly when `autoSaveMIDICuesToLibrary` is disabled.
+    @discardableResult
+    public func autoSaveDirtyMIDICuesToLibraryIfNeeded(
+        forSong songOverride: Song? = nil,
+        libraryPackageURLOverride: URL? = nil
+    ) -> Bool {
+        let targetSong = songOverride ?? currentSong
+        guard dirtyMIDICuesSongIds.contains(targetSong.id) else { return false }
+        // Always consume the dirty flag so paused edits do not retroactively push later when re-enabled.
+        dirtyMIDICuesSongIds.remove(targetSong.id)
+
+        guard autoSaveMIDICuesToLibrary else { return false }
+        guard !targetSong.midiCues.isEmpty else { return false }
+
+        let match: (url: URL, isCloud: Bool)? = {
+            if let overrideURL = libraryPackageURLOverride ?? midiCuesAutoSavePackageOverride {
+                return (overrideURL, LibraryBrowserManager.isURLInCloudLibrary(overrideURL))
+            }
+            return resolveSongLibraryPackageURL(for: targetSong)
+        }()
+        guard let match else { return false }
+
+        var songSnapshot = targetSong
+        ensureCuesTaggedToSections(in: &songSnapshot)
+        let jsonURL = match.url.appendingPathComponent("song.json")
+        let isCloud = match.isCloud
+        let toastText = isCloud ? "MIDI Cues Saved to Cloud" : "MIDI Cues Saved Locally"
+
+        if runMIDICuesAutoSaveSynchronously {
+            let data: Data? = {
+                let isCloudURL = LibraryBrowserManager.isCloudStorageURL(jsonURL)
+                if (!isCloudURL || LibraryBrowserManager.checkIsDownloaded(at: jsonURL)),
+                   FileManager.default.isReadableFile(atPath: jsonURL.path),
+                   let localData = try? Data(contentsOf: jsonURL) {
+                    return localData
+                }
+                return LibraryBrowserManager.coordinateReadSmallCloudFile(at: jsonURL, timeout: 5.0)
+            }()
+            guard let data,
+                  var meta = try? JSONDecoder().decode(SongPackageMetadata.self, from: data) else {
+                return false
+            }
+            applyMIDICuesToLibraryMetadata(&meta, from: &songSnapshot)
+            guard let encoded = try? JSONEncoder().encode(meta) else { return false }
+            do {
+                try PlaybackFileManager.shared.coordinatedWriteData(encoded, to: jsonURL)
+            } catch {
+                return false
+            }
+            if currentSong.id == songSnapshot.id {
+                currentSong.defaultMidiCues = songSnapshot.defaultMidiCues
+                currentSong.savedArrangements = songSnapshot.savedArrangements
+            }
+            if let setIdx = currentSetlist.songs.firstIndex(where: { $0.id == songSnapshot.id }) {
+                currentSetlist.songs[setIdx].defaultMidiCues = songSnapshot.defaultMidiCues
+                currentSetlist.songs[setIdx].savedArrangements = songSnapshot.savedArrangements
+            }
+            LibraryBrowserManager.shared.refreshSongs()
+            showMIDICuesAutoSaveToast(toastText)
+            return true
+        }
+
+        Task.detached(priority: .utility) { [weak self, songSnapshot, jsonURL, toastText] in
+            let data: Data? = {
+                let isCloudURL = LibraryBrowserManager.isCloudStorageURL(jsonURL)
+                if (!isCloudURL || LibraryBrowserManager.checkIsDownloaded(at: jsonURL)),
+                   FileManager.default.isReadableFile(atPath: jsonURL.path),
+                   let localData = try? Data(contentsOf: jsonURL) {
+                    return localData
+                }
+                return LibraryBrowserManager.coordinateReadSmallCloudFile(at: jsonURL, timeout: 5.0)
+            }()
+            guard let data,
+                  let decodedMeta = try? JSONDecoder().decode(SongPackageMetadata.self, from: data) else {
+                return
+            }
+
+            let prepared: (encoded: Data, defaultMidi: [MIDICue], savedArrs: [SavedArrangement])? = await MainActor.run {
+                guard let self else { return nil }
+                var mutableMeta = decodedMeta
+                var mutableSong = songSnapshot
+                self.applyMIDICuesToLibraryMetadata(&mutableMeta, from: &mutableSong)
+                guard let encoded = try? JSONEncoder().encode(mutableMeta) else { return nil }
+                if self.currentSong.id == mutableSong.id {
+                    self.currentSong.defaultMidiCues = mutableSong.defaultMidiCues
+                    self.currentSong.savedArrangements = mutableSong.savedArrangements
+                }
+                if let setIdx = self.currentSetlist.songs.firstIndex(where: { $0.id == mutableSong.id }) {
+                    self.currentSetlist.songs[setIdx].defaultMidiCues = mutableSong.defaultMidiCues
+                    self.currentSetlist.songs[setIdx].savedArrangements = mutableSong.savedArrangements
+                }
+                return (encoded, mutableSong.defaultMidiCues, mutableSong.savedArrangements)
+            }
+
+            guard let prepared else { return }
+            do {
+                try PlaybackFileManager.shared.coordinatedWriteData(prepared.encoded, to: jsonURL)
+            } catch {
+                return
+            }
+
+            await MainActor.run { [weak self] in
+                LibraryBrowserManager.shared.refreshSongs()
+                self?.showMIDICuesAutoSaveToast(toastText)
+            }
+        }
+        return true
+    }
+
     /// Saves the target song's MIDI cues (and ProPresenter MIDI playlist/item) to its Cloud or Local `.pbsong` package.
     @discardableResult
-    public func saveMIDICuesToLibrary(forSongIndex targetIndex: Int? = nil) -> String {
+    public func saveMIDICuesToLibrary(
+        forSongIndex targetIndex: Int? = nil,
+        libraryPackageURLOverride: URL? = nil
+    ) -> String {
         let idx = targetIndex ?? currentSongIndex
         var song: Song = (idx == currentSongIndex) ? currentSong : (
             (idx >= 0 && idx < currentSetlist.songs.count) ? currentSetlist.songs[idx] : currentSong
         )
         ensureCuesTaggedToSections(in: &song)
+        dirtyMIDICuesSongIds.remove(song.id)
         
-        if let match = resolveSongLibraryPackageURL(for: song) {
+        let match: (url: URL, isCloud: Bool)? = {
+            if let overrideURL = libraryPackageURLOverride {
+                return (overrideURL, LibraryBrowserManager.isURLInCloudLibrary(overrideURL))
+            }
+            return resolveSongLibraryPackageURL(for: song)
+        }()
+        
+        if let match = match {
             let jsonURL = match.url.appendingPathComponent("song.json")
-            if let data = try? Data(contentsOf: jsonURL),
+            let data: Data? = {
+                let isCloud = LibraryBrowserManager.isCloudStorageURL(jsonURL)
+                if (!isCloud || LibraryBrowserManager.checkIsDownloaded(at: jsonURL)),
+                   FileManager.default.isReadableFile(atPath: jsonURL.path),
+                   let localData = try? Data(contentsOf: jsonURL) {
+                    return localData
+                }
+                return LibraryBrowserManager.coordinateReadSmallCloudFile(at: jsonURL, timeout: 5.0)
+            }()
+            if let data,
                var meta = try? JSONDecoder().decode(SongPackageMetadata.self, from: data) {
-                meta.midiCues = song.midiCues
-                meta.defaultMidiCues = song.defaultMidiCues
-                meta.proPresenterPlaylist = song.proPresenterPlaylist
-                meta.proPresenterPlaylistItem = song.proPresenterPlaylistItem
-                meta.savedArrangements = song.savedArrangements
-                meta.activeArrangementId = song.activeArrangementId
+                applyMIDICuesToLibraryMetadata(&meta, from: &song)
+
                 if let encoded = try? JSONEncoder().encode(meta) {
-                    try? encoded.write(to: jsonURL, options: .atomic)
+                    try? PlaybackFileManager.shared.coordinatedWriteData(encoded, to: jsonURL)
+                }
+                if idx == currentSongIndex {
+                    currentSong.defaultMidiCues = song.defaultMidiCues
+                    currentSong.savedArrangements = song.savedArrangements
+                }
+                if idx >= 0 && idx < currentSetlist.songs.count {
+                    currentSetlist.songs[idx].defaultMidiCues = song.defaultMidiCues
+                    currentSetlist.songs[idx].savedArrangements = song.savedArrangements
                 }
                 if currentSessionURL != nil {
                     saveCurrentSession()
@@ -374,13 +563,20 @@ extension MultitrackAudioEngine {
         }
         
         do {
+            let masterSong = sanitizedSongForLibraryMaster(song)
             try PlaybackFileManager.shared.exportSongPackage(
-                song: song,
+                song: masterSong,
                 tracks: songTracks,
                 buffers: songBuffers,
                 transposedBuffers: [:],
                 to: destURL
             )
+            if idx == currentSongIndex {
+                currentSong.defaultMidiCues = masterSong.defaultMidiCues
+            }
+            if idx >= 0 && idx < currentSetlist.songs.count {
+                currentSetlist.songs[idx].defaultMidiCues = masterSong.defaultMidiCues
+            }
             if currentSessionURL != nil {
                 saveCurrentSession()
             }
@@ -417,19 +613,10 @@ extension MultitrackAudioEngine {
         }
         
         let libDefaultSections = !meta.defaultSections.isEmpty ? meta.defaultSections : meta.sections
-        let libDefaultMidi = meta.defaultMidiCues ?? meta.midiCues
+        let libDefaultMidi = resolvedLibraryDefaultMIDICues(from: meta)
         song.defaultMidiCues = libDefaultMidi
 
         let songBPM = song.originalBPM > 0 ? song.originalBPM : song.bpm
-        func sectionsMatch(_ lhs: [SongSection], _ rhs: [SongSection]) -> Bool {
-            guard lhs.count == rhs.count else { return false }
-            return zip(lhs, rhs).allSatisfy { a, b in
-                a.name.lowercased() == b.name.lowercased() &&
-                abs(a.baseAudioStartTime - b.baseAudioStartTime) < 0.1 &&
-                abs(a.duration - b.duration) < 0.05 &&
-                a.isTrimmed == b.isTrimmed
-            }
-        }
 
         let refreshedMidiCues: [MIDICue]
         if let activeId = song.activeArrangementId {
@@ -442,7 +629,7 @@ extension MultitrackAudioEngine {
                     arr.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == activeName)
             })
             if let libArr = matchingLibArr, libArr.usesCustomMIDICues, !libArr.midiCues.isEmpty {
-                if sectionsMatch(libArr.sections, song.sections) {
+                if sectionsMatchLayout(libArr.sections, song.sections) {
                     refreshedMidiCues = libArr.midiCues
                 } else {
                     refreshedMidiCues = projectCuesOntoSections(
@@ -468,7 +655,7 @@ extension MultitrackAudioEngine {
                     timeSignatureDenominator: song.timeSignatureDenominator
                 ).0
             }
-        } else if sectionsMatch(libDefaultSections, song.sections) {
+        } else if sectionsMatchLayout(libDefaultSections, song.sections) {
             refreshedMidiCues = libDefaultMidi
         } else {
             refreshedMidiCues = projectCuesOntoSections(
@@ -508,6 +695,7 @@ extension MultitrackAudioEngine {
             currentSetlist.songs[idx].proPresenterPlaylist = song.proPresenterPlaylist
             currentSetlist.songs[idx].proPresenterPlaylistItem = song.proPresenterPlaylistItem
         }
+        dirtyMIDICuesSongIds.remove(song.id)
         markSessionChanged()
         objectWillChange.send()
         return match.isCloud ? "Refreshed from Cloud" : "Refreshed Locally"
@@ -650,9 +838,10 @@ extension MultitrackAudioEngine {
         isNudgingMIDICue = false
         requestedEditMIDICueId = nil
         requestedBatchEditMIDICues = false
+        dirtyMIDICuesSongIds.remove(currentSong.id)
         guard !currentSong.midiCues.isEmpty else { return }
         currentSong.midiCues.removeAll()
-        syncCurrentSongMIDICuesToSetlist()
+        syncCurrentSongMIDICuesToSetlist(markDirtyForLibraryAutoSave: false)
     }
     
     public var selectedMIDICue: MIDICue? {

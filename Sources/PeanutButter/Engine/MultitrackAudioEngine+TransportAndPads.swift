@@ -1693,6 +1693,10 @@ extension MultitrackAudioEngine {
         let prevType = currentSetlist.songs[index].transitionType
         let prevCueNext = currentSetlist.songs[index].isCueNextSongSectionEffective(isLastSongInSetlist: isLastSong)
         currentSetlist.songs[index].transitionType = type
+        let shouldResetPadKeySource = (type != prevType) && (type == .stayInSong || type == .cueNextSong)
+        if shouldResetPadKeySource {
+            currentSetlist.songs[index].continuePadKeySource = type.defaultContinuePadKeySource
+        }
         if incompatible {
             currentSetlist.songs[index].continuePad = false
             currentSetlist.songs[index].continueClick = false
@@ -1716,6 +1720,9 @@ extension MultitrackAudioEngine {
         }
         if index == currentSongIndex {
             currentSong.transitionType = type
+            if shouldResetPadKeySource {
+                currentSong.continuePadKeySource = type.defaultContinuePadKeySource
+            }
             if incompatible {
                 currentSong.continuePad = false
                 currentSong.continueClick = false
@@ -1777,7 +1784,15 @@ extension MultitrackAudioEngine {
     
     public func updateSongContinuePad(at index: Int, continuePad: Bool) {
         guard index >= 0 && index < currentSetlist.songs.count else { return }
+        let wasContinuePad = currentSetlist.songs[index].continuePad
         currentSetlist.songs[index].continuePad = continuePad
+        if !wasContinuePad && continuePad {
+            let defaultSource = currentSetlist.songs[index].transitionType.defaultContinuePadKeySource
+            currentSetlist.songs[index].continuePadKeySource = defaultSource
+            if index == currentSongIndex {
+                currentSong.continuePadKeySource = defaultSource
+            }
+        }
         if index == currentSongIndex {
             currentSong.continuePad = continuePad
         }
@@ -3170,16 +3185,23 @@ extension MultitrackAudioEngine {
         let shouldContinueClick = outgoingSong.isContinueClickEffective(isLastSongInSetlist: isLastSong)
         isTransitioningIntoPostSongClick = shouldContinueClick
         
+        let transitionPadToSong: (Song) -> Void = { [weak self] targetSong in
+            guard let self = self else { return }
+            let candidateKey = !targetSong.currentTransposedKey.isEmpty && targetSong.currentTransposedKey != "—"
+                ? targetSong.currentTransposedKey
+                : (!targetSong.musicalKey.isEmpty && targetSong.musicalKey != "—" ? targetSong.musicalKey : "C")
+            let normalized = AudioSampleBank.normalizeKeyForPad(candidateKey)
+            if self.currentPadKey != normalized || self.padPlayer.activePackId != targetSong.padPresetId {
+                self.currentPadKey = normalized
+                self.padPlayer.transitionToKey(normalized, packId: targetSong.padPresetId)
+            }
+        }
+
         let updatePadForKeyOfNewSong: (_ holdCurrentKey: Bool) -> Void = { [weak self] holdCurrentKey in
             guard let self = self else { return }
             if continuePad && self.isPadActive {
                 guard !holdCurrentKey else { return }
-                let candidateKey = !self.currentSong.currentTransposedKey.isEmpty && self.currentSong.currentTransposedKey != "—" ? self.currentSong.currentTransposedKey : (!self.currentSong.musicalKey.isEmpty && self.currentSong.musicalKey != "—" ? self.currentSong.musicalKey : "C")
-                let normalized = AudioSampleBank.normalizeKeyForPad(candidateKey)
-                if self.currentPadKey != normalized || self.padPlayer.activePackId != self.currentSong.padPresetId {
-                    self.currentPadKey = normalized
-                    self.padPlayer.transitionToKey(normalized, packId: self.currentSong.padPresetId)
-                }
+                transitionPadToSong(self.currentSong)
             } else if !continuePad && (self.isPadActive || self.padPlayer.isPlaying) {
                 self.stopPadPlayer()
             }
@@ -3212,7 +3234,13 @@ extension MultitrackAudioEngine {
         
         switch transition {
         case .stayInSong:
-            if !continuePad && (isPadActive || padPlayer.isPlaying) {
+            if continuePad && isPadActive {
+                if outgoingSong.continuePadKeySource == .nextSong,
+                   currentSongIndex + 1 < currentSetlist.songs.count {
+                    let nextSong = currentSetlist.songs[currentSongIndex + 1]
+                    transitionPadToSong(nextSong)
+                }
+            } else if !continuePad && (isPadActive || padPlayer.isPlaying) {
                 stopPadPlayer()
             }
             stop()
@@ -3222,8 +3250,13 @@ extension MultitrackAudioEngine {
                 stopPostSongClick()
             }
         case .cueNextSong:
+            let holdCurrentPadKey = continuePad && (outgoingSong.continuePadKeySource == .currentSong)
+            if holdCurrentPadKey {
+                isHoldingContinuePadKey = true
+            }
+            defer { isHoldingContinuePadKey = false }
             selectSongInSetlist(at: currentSongIndex + 1)
-            updatePadForKeyOfNewSong(false)
+            updatePadForKeyOfNewSong(holdCurrentPadKey)
             stop()
             if shouldContinueClick && !currentSong.excludesClickAndGuide {
                 activateOrRefreshPostSongClick(mode: .cuedSongStart, preserveRunningPhase: true)

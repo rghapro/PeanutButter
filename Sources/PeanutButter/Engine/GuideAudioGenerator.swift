@@ -1382,9 +1382,29 @@ public final class GuideAudioGenerator: @unchecked Sendable {
         
         func halfwayBeatTime(in barTimes: [TimeInterval]) -> TimeInterval? {
             if barTimes.count == 6 { return barTimes[3] } // Beat 4 in 6/8 or 6/4
-            if barTimes.count >= 3 { return barTimes[2] } // Beat 3 in 4/4, 3/4, etc.
+            if barTimes.count >= 4 { return barTimes[2] } // Beat 3 in 4/4, etc.
             if barTimes.count == 2 { return barTimes[1] } // Beat 2 in 2/4
             return nil
+        }
+
+        func speakLeadInBar(for barTimes: [TimeInterval], before cutoffTime: TimeInterval?) {
+            guard countInEnabled, !barTimes.isEmpty else { return }
+            func isBeforeCutoff(_ t: TimeInterval) -> Bool {
+                guard let cutoffTime else { return true }
+                return t < cutoffTime - 0.05
+            }
+            if barTimes.count == 3 {
+                for bIdx in 0..<barTimes.count where isBeforeCutoff(barTimes[bIdx]) {
+                    speak(phrase: "\(bIdx + 1)", atTime: barTimes[bIdx], category: .sections)
+                }
+                return
+            }
+            if isBeforeCutoff(barTimes[0]) {
+                speak(phrase: "1", atTime: barTimes[0], category: .sections)
+            }
+            if let halfBeat = halfwayBeatTime(in: barTimes), isBeforeCutoff(halfBeat) {
+                speak(phrase: "2", atTime: halfBeat, category: .sections)
+            }
         }
         
         func speakHalfNoteLeadIn(before cueStartTime: TimeInterval) {
@@ -1394,11 +1414,7 @@ public final class GuideAudioGenerator: @unchecked Sendable {
                   (prevBarTimes.last ?? 0.0) < cueStartTime - 0.05 else {
                 return
             }
-            speak(phrase: "1", atTime: prevBarTimes[0], category: .sections)
-            if let halfBeat = halfwayBeatTime(in: prevBarTimes),
-               halfBeat < cueStartTime - 0.05 {
-                speak(phrase: "2", atTime: halfBeat, category: .sections)
-            }
+            speakLeadInBar(for: prevBarTimes, before: cueStartTime)
         }
         
         // MARK: - 1. Count In at beginning of song
@@ -1422,12 +1438,7 @@ public final class GuideAudioGenerator: @unchecked Sendable {
                 }
             } else if firstSec.duration >= 2.0 * secPerBar - 0.1,
                       (fallbackBar2Times.last ?? 0.0) < firstSec.endTime - 0.02 {
-                if countInEnabled, let bar1Start = bar1Times.first {
-                    speak(phrase: "1", atTime: bar1Start, category: .sections)
-                    if let halfBeat = halfwayBeatTime(in: bar1Times) {
-                        speak(phrase: "2", atTime: halfBeat, category: .sections)
-                    }
-                }
+                speakLeadInBar(for: bar1Times, before: nil)
                 speakSectionCue(for: firstSec, beatTimes: fallbackBar2Times)
             } else if firstSec.duration >= secPerBar - 0.1 {
                 speakSectionCue(for: firstSec, beatTimes: bar1Times)
@@ -1441,11 +1452,8 @@ public final class GuideAudioGenerator: @unchecked Sendable {
                 speakSectionCue(for: targetSec, beatTimes: preRollCueTimes)
             }
         } else if countInEnabled {
-            // No sections defined yet: count in 1..2 on bar 1 and 2..4 on bar 2 so the user hears the guide track immediately.
-            speak(phrase: "1", atTime: bar1Times.first ?? 0.0, category: .sections)
-            if let halfBeat = halfwayBeatTime(in: bar1Times) {
-                speak(phrase: "2", atTime: halfBeat, category: .sections)
-            }
+            // No sections defined yet: count in bar 1 and bar 2 so the user hears the guide track immediately.
+            speakLeadInBar(for: bar1Times, before: nil)
             if fallbackBar2Times.count >= 2 {
                 for bIdx in 1..<fallbackBar2Times.count {
                     speak(phrase: "\(bIdx + 1)", atTime: fallbackBar2Times[bIdx], category: .sections)

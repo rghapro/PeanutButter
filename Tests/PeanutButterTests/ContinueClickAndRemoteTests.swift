@@ -1310,4 +1310,112 @@ struct ContinueClickAndRemoteTests {
         let decodedMeta = try JSONDecoder().decode(TrackFileMetadata.self, from: metaData)
         #expect(!decodedMeta.isIncluded)
     }
+
+    @Test
+    @MainActor
+    func continuePadKeySourceDefaultsAndHandoverForStayInSongAndCueNextSong() throws {
+        // 1. Model default & Codable fallback are transition-aware
+        let stayDefault = Song(title: "O Come", artist: "Band", bpm: 120, musicalKey: "D", sections: [], transitionType: .stayInSong)
+        let cueDefault = Song(title: "O Come", artist: "Band", bpm: 120, musicalKey: "D", sections: [], transitionType: .cueNextSong)
+        #expect(stayDefault.continuePadKeySource == .currentSong)
+        #expect(cueDefault.continuePadKeySource == .nextSong)
+
+        let legacyStayJSON = """
+        {"id":"\(UUID().uuidString)","title":"Legacy Stay","artist":"Band","bpm":120,"timeSignatureNumerator":4,"timeSignatureDenominator":4,"musicalKey":"D","sections":[],"stemURLs":[],"transitionType":"Stay In Song","continuePad":true}
+        """
+        let decodedLegacyStay = try JSONDecoder().decode(Song.self, from: Data(legacyStayJSON.utf8))
+        #expect(decodedLegacyStay.continuePadKeySource == .currentSong)
+
+        let legacyCueJSON = """
+        {"id":"\(UUID().uuidString)","title":"Legacy Cue","artist":"Band","bpm":120,"timeSignatureNumerator":4,"timeSignatureDenominator":4,"musicalKey":"D","sections":[],"stemURLs":[],"transitionType":"Cue Next Song","continuePad":true}
+        """
+        let decodedLegacyCue = try JSONDecoder().decode(Song.self, from: Data(legacyCueJSON.utf8))
+        #expect(decodedLegacyCue.continuePadKeySource == .nextSong)
+
+        // 2. Switching transition updates default; enabling Continue Pad resets stale default
+        let engine = MultitrackAudioEngine()
+        defer { engine.clearAllTracks() }
+
+        let song1 = Song(
+            title: "Song 1",
+            artist: "Band",
+            bpm: 120,
+            musicalKey: "D",
+            sections: [SongSection(name: "Intro", startTime: 0.0, duration: 4.0)],
+            transitionType: .cueNextSong,
+            continuePad: false,
+            continuePadKeySource: .nextSong
+        )
+        let song2 = Song(
+            title: "Song 2",
+            artist: "Band",
+            bpm: 90,
+            musicalKey: "G",
+            sections: [SongSection(name: "Intro", startTime: 0.0, duration: 4.0)],
+            transitionType: .cueFirstSong
+        )
+        engine.currentSetlist = Setlist(name: "Pad Test", songs: [song1, song2])
+        engine.currentSongIndex = 0
+        engine.currentSong = song1
+
+        engine.updateSongTransition(at: 0, type: .stayInSong)
+        #expect(engine.currentSetlist.songs[0].continuePadKeySource == .currentSong)
+        #expect(engine.currentSong.continuePadKeySource == .currentSong)
+
+        // Simulate older saved song with .stayInSong + continuePad == false + stale .nextSong
+        engine.currentSetlist.songs[0].continuePadKeySource = .nextSong
+        engine.currentSong.continuePadKeySource = .nextSong
+        engine.updateSongContinuePad(at: 0, continuePad: true)
+        #expect(engine.currentSetlist.songs[0].continuePadKeySource == .currentSong)
+        #expect(engine.currentSong.continuePadKeySource == .currentSong)
+
+        // Switching to Cue Next Song updates default to .nextSong
+        engine.updateSongTransition(at: 0, type: .cueNextSong)
+        #expect(engine.currentSetlist.songs[0].continuePadKeySource == .nextSong)
+        #expect(engine.currentSong.continuePadKeySource == .nextSong)
+
+        // 3. handleSongEndTransition: Stay In Song + Continue Pad (default .currentSong keeps D)
+        engine.currentSetlist.songs[0].transitionType = .stayInSong
+        engine.currentSetlist.songs[0].continuePad = true
+        engine.currentSetlist.songs[0].continuePadKeySource = .currentSong
+        engine.currentSong = engine.currentSetlist.songs[0]
+        engine.currentSongIndex = 0
+        engine.isPadActive = true
+        engine.currentPadKey = "D"
+        engine.handleSongEndTransition()
+        #expect(engine.currentSongIndex == 0)
+        #expect(engine.currentPadKey == "D")
+
+        // 4. handleSongEndTransition: Stay In Song + Continue Pad (override .nextSong transitions to G)
+        engine.updateSongContinuePadKeySource(at: 0, source: .nextSong)
+        engine.isPadActive = true
+        engine.currentPadKey = "D"
+        engine.handleSongEndTransition()
+        #expect(engine.currentSongIndex == 0)
+        #expect(engine.currentPadKey == "G")
+
+        // 5. handleSongEndTransition: Cue Next Song + Continue Pad (default .nextSong moves to G)
+        engine.currentSetlist.songs[0].transitionType = .cueNextSong
+        engine.currentSetlist.songs[0].continuePad = true
+        engine.currentSetlist.songs[0].continuePadKeySource = .nextSong
+        engine.currentSong = engine.currentSetlist.songs[0]
+        engine.currentSongIndex = 0
+        engine.isPadActive = true
+        engine.currentPadKey = "D"
+        engine.handleSongEndTransition()
+        #expect(engine.currentSongIndex == 1)
+        #expect(engine.currentPadKey == "G")
+
+        // 6. handleSongEndTransition: Cue Next Song + Continue Pad (override .currentSong holds D)
+        engine.currentSetlist.songs[0].transitionType = .cueNextSong
+        engine.currentSetlist.songs[0].continuePad = true
+        engine.currentSetlist.songs[0].continuePadKeySource = .currentSong
+        engine.currentSong = engine.currentSetlist.songs[0]
+        engine.currentSongIndex = 0
+        engine.isPadActive = true
+        engine.currentPadKey = "D"
+        engine.handleSongEndTransition()
+        #expect(engine.currentSongIndex == 1)
+        #expect(engine.currentPadKey == "D")
+    }
 }

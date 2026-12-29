@@ -287,7 +287,7 @@ public struct SongTransitionPopoverView: View {
     }
 
     private var padKeySourcePanel: some View {
-        let selectedSource = currentSong?.continuePadKeySource ?? .nextSong
+        let selectedSource = currentSong?.continuePadKeySource ?? currentTransition.defaultContinuePadKeySource
         let key1 = displayKeyLabel(for: currentSong)
         let key2 = displayKeyLabel(for: nextSong)
         return VStack(alignment: .leading, spacing: 5) {

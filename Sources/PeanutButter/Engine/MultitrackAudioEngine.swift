@@ -214,6 +214,31 @@ public final class MultitrackAudioEngine: ObservableObject {
     
     // MIDI Cues Edit Mode (Adding / Editing MIDI Cues at Playhead)
     @Published public var isEditMIDICuesMode: Bool = false
+
+    private static let autoSaveMIDICuesDefaultsKey = "PB_AutoSaveMIDICuesToLibrary"
+    @Published public var autoSaveMIDICuesToLibrary: Bool = (UserDefaults.standard.object(forKey: "PB_AutoSaveMIDICuesToLibrary") as? Bool) ?? true {
+        didSet {
+            UserDefaults.standard.set(autoSaveMIDICuesToLibrary, forKey: Self.autoSaveMIDICuesDefaultsKey)
+        }
+    }
+    internal var dirtyMIDICuesSongIds: Set<UUID> = []
+    internal var midiCuesAutoSavePackageOverride: URL? = nil
+    internal var runMIDICuesAutoSaveSynchronously: Bool = false
+    @Published public var midiCuesAutoSaveToast: String? = nil
+    @Published public var midiCuesAutoSaveToastToken: UInt64 = 0
+    private var midiCuesAutoSaveToastDismissTask: Task<Void, Never>? = nil
+
+    internal func showMIDICuesAutoSaveToast(_ message: String) {
+        midiCuesAutoSaveToastDismissTask?.cancel()
+        midiCuesAutoSaveToastToken &+= 1
+        let token = midiCuesAutoSaveToastToken
+        midiCuesAutoSaveToast = message
+        midiCuesAutoSaveToastDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_600_000_000)
+            guard let self, !Task.isCancelled, self.midiCuesAutoSaveToastToken == token else { return }
+            self.midiCuesAutoSaveToast = nil
+        }
+    }
     
     // Directional Cues Edit Mode & 16th-Note Nudge State
     @Published public var isEditDirectionalCuesMode: Bool = false
@@ -593,6 +618,7 @@ public final class MultitrackAudioEngine: ObservableObject {
     public func closeEditMode() {
         if isEditDrawerOpen || isEditingTempoCurve || isEditSectionsMode || isEditSongMapMode || isEditMIDICuesMode || isEditDirectionalCuesMode || isEditAutomationMode || isEditMIDIMappingMode || isEditKeyboardMappingMode || isEditSMPTEMode || trimmingSection != nil {
             let wasEditAutomationMode = isEditAutomationMode
+            let wasEditMIDICuesMode = isEditMIDICuesMode
             isEditDrawerOpen = false
             isEditDrawerCollapsed = false
             isEditingTempoCurve = false
@@ -620,6 +646,9 @@ public final class MultitrackAudioEngine: ObservableObject {
             trimmingSection = nil
             flushDeferredGuideClickRegenerationIfNeeded()
             updateArrangementWaveform()
+            if wasEditMIDICuesMode {
+                autoSaveDirtyMIDICuesToLibraryIfNeeded()
+            }
         }
     }
     
@@ -649,6 +678,7 @@ public final class MultitrackAudioEngine: ObservableObject {
     }
     
     func syncEditModesWithDrawerSelection() {
+        let wasEditMIDICuesMode = isEditMIDICuesMode
         // Reset all edit modes first so no lingering mode stays active
         isEditSectionsMode = false
         isEditSongMapMode = false
@@ -671,7 +701,13 @@ public final class MultitrackAudioEngine: ObservableObject {
         guard isEditDrawerOpen else {
             isEditingTempoCurve = false
             updateArrangementWaveform()
+            if wasEditMIDICuesMode {
+                autoSaveDirtyMIDICuesToLibraryIfNeeded()
+            }
             return
+        }
+        if wasEditMIDICuesMode && selectedEditDrawerItem != .midiCues {
+            autoSaveDirtyMIDICuesToLibraryIfNeeded()
         }
         if selectedEditDrawerItem != .songSections {
             isEditingTempoCurve = false
@@ -720,6 +756,8 @@ public final class MultitrackAudioEngine: ObservableObject {
     @Published public var waveformZoomScale: CGFloat = 1.0
     
     // Song & Setlist State (Starts in Blank Session State)
+    var isSuppressingTempoGridRebuild: Bool = false
+
     @Published public var currentSong: Song = Song(
         title: "",
         artist: "",
@@ -736,7 +774,7 @@ public final class MultitrackAudioEngine: ObservableObject {
                currentSong.timeSignatureNumerator != oldValue.timeSignatureNumerator ||
                currentSong.timeSignatureDenominator != oldValue.timeSignatureDenominator ||
                currentSong.timeSignatureChanges != oldValue.timeSignatureChanges ||
-               currentSong.tempoEvents != oldValue.tempoEvents ||
+               (!isSuppressingTempoGridRebuild && currentSong.tempoEvents != oldValue.tempoEvents) ||
                currentSong.sections != oldValue.sections ||
                (precomputedDownbeatMarkers.isEmpty && !currentSong.beatGrid.isEmpty) {
                 rebuildPrecomputedBeatGrid()
@@ -1138,6 +1176,7 @@ public final class MultitrackAudioEngine: ObservableObject {
     var pendingAutoLinkTargetSongIndex: Int? = nil
     var pendingAutoLinkSwitchPadKeyOnStart: Bool = false
     var isArmingAutoLinkDelay: Bool = false
+    internal var isHoldingContinuePadKey: Bool = false
     var pendingTransitionStartOffset: TimeInterval = 0.0
     var scheduledStartOffset: TimeInterval = 0.0
     public internal(set) var playbackOffsetSeconds: TimeInterval = 0.0
@@ -2331,8 +2370,6 @@ public final class MultitrackAudioEngine: ObservableObject {
         }
         
         let quarterPhase = beatFloat.truncatingRemainder(dividingBy: 1.0)
-        let eighthPhase = (beatFloat * 2.0).truncatingRemainder(dividingBy: 1.0)
-        let sixteenthPhase = (beatFloat * 4.0).truncatingRemainder(dividingBy: 1.0)
         let isBeatOne: Bool = {
             if let marker = activeMarker {
                 return marker.beat == 1 && (nowSec - marker.time) < downbeatFlashWindow
@@ -2340,14 +2377,6 @@ public final class MultitrackAudioEngine: ObservableObject {
             return Int(floor(beatFloat)) % beatsPerBar == 0
         }()
         let isOnEndingDownbeat = endCutoffTime != nil && nowSec >= (endCutoffTime! - 0.01)
-        
-        func flashLevel(phase: Double, subPeriodSec: Double, volume: Float, enabled: Bool) -> Float {
-            guard enabled && volume > 0.001 else { return 0.0 }
-            let elapsed = phase * subPeriodSec
-            let flashWindow = min(0.085, subPeriodSec * 0.38)
-            guard elapsed < flashWindow else { return 0.0 }
-            return min(1.0, max(0.0, volume))
-        }
         
         let isSoloActive = !clickSoloedSubdivisions.isEmpty
         let accentEff = effectiveClickSubdivisionLevel(.accent)
@@ -2358,11 +2387,30 @@ public final class MultitrackAudioEngine: ObservableObject {
         let quarterOn = quarterEff.enabled && (!isSoloActive || clickSoloedSubdivisions.contains(.quarter))
         let eighthOn = eighthEff.enabled && (!isSoloActive || clickSoloedSubdivisions.contains(.eighth))
         let sixteenthOn = sixteenthEff.enabled && (!isSoloActive || clickSoloedSubdivisions.contains(.sixteenth))
-        
-        let accentLvl = isBeatOne ? flashLevel(phase: quarterPhase, subPeriodSec: beatSec, volume: accentEff.volume, enabled: accentOn) : 0.0
-        let quarterLvl = flashLevel(phase: quarterPhase, subPeriodSec: beatSec, volume: quarterEff.volume, enabled: quarterOn)
-        let eighthLvl = isOnEndingDownbeat ? 0.0 : flashLevel(phase: eighthPhase, subPeriodSec: beatSec * 0.5, volume: eighthEff.volume, enabled: eighthOn)
-        let sixteenthLvl = isOnEndingDownbeat ? 0.0 : flashLevel(phase: sixteenthPhase, subPeriodSec: beatSec * 0.25, volume: sixteenthEff.volume, enabled: sixteenthOn)
+
+        let beatIndexInBar = activeMarker.map { max(0, $0.beat - 1) } ?? (Int(floor(beatFloat)) % beatsPerBar)
+        let meterNum = activeMarker?.timeSignatureNumerator ?? currentSong.timeSignatureNumerator
+        let meterDen = activeMarker?.timeSignatureDenominator ?? currentSong.timeSignatureDenominator
+        let levels = Self.clickSubdivisionMeterLevels(
+            beatIndexInBar: isBeatOne ? 0 : max(1, beatIndexInBar),
+            beatPhase: quarterPhase,
+            beatSec: beatSec,
+            timeSignatureNumerator: meterNum,
+            timeSignatureDenominator: meterDen,
+            isOnEndingDownbeat: isOnEndingDownbeat,
+            accentEnabled: accentOn,
+            accentVolume: accentEff.volume,
+            quarterEnabled: quarterOn,
+            quarterVolume: quarterEff.volume,
+            eighthEnabled: eighthOn,
+            eighthVolume: eighthEff.volume,
+            sixteenthEnabled: sixteenthOn,
+            sixteenthVolume: sixteenthEff.volume
+        )
+        let accentLvl = levels.accent
+        let quarterLvl = levels.quarter
+        let eighthLvl = levels.eighth
+        let sixteenthLvl = levels.sixteenth
         
         clickAccentMeter.setInstant(left: accentLvl, right: accentLvl)
         clickQuarterMeter.setInstant(left: quarterLvl, right: quarterLvl)
@@ -2376,6 +2424,58 @@ public final class MultitrackAudioEngine: ObservableObject {
             track.peakLevelLeft = mainLvl
             track.peakLevelRight = mainLvl
             track.meter.setInstant(left: mainLvl, right: mainLvl)
+        }
+    }
+
+    internal static func clickSubdivisionMeterLevels(
+        beatIndexInBar: Int,
+        beatPhase: Double,
+        beatSec: Double,
+        timeSignatureNumerator: Int,
+        timeSignatureDenominator: Int,
+        isOnEndingDownbeat: Bool,
+        accentEnabled: Bool,
+        accentVolume: Float,
+        quarterEnabled: Bool,
+        quarterVolume: Float,
+        eighthEnabled: Bool,
+        eighthVolume: Float,
+        sixteenthEnabled: Bool,
+        sixteenthVolume: Float
+    ) -> (accent: Float, quarter: Float, eighth: Float, sixteenth: Float) {
+        func flash(_ elapsed: Double, period: Double, volume: Float, enabled: Bool) -> Float {
+            guard enabled && volume > 0.001 else { return 0.0 }
+            let flashWindow = min(0.085, period * 0.38)
+            guard elapsed >= 0.0 && elapsed < flashWindow else { return 0.0 }
+            return min(1.0, max(0.0, volume))
+        }
+
+        let isBeatOne = (beatIndexInBar == 0)
+        let is68 = (timeSignatureNumerator == 6 && timeSignatureDenominator == 8)
+        let beatElapsed = beatPhase * beatSec
+        let accentLvl = isBeatOne ? flash(beatElapsed, period: beatSec, volume: accentVolume, enabled: accentEnabled) : 0.0
+
+        if is68 {
+            let isQuarterBeat = (beatIndexInBar == 0 || beatIndexInBar == 3)
+            let quarterLvl = isQuarterBeat ? flash(beatElapsed, period: beatSec, volume: quarterVolume, enabled: quarterEnabled) : 0.0
+            let eighthLvl = (!isOnEndingDownbeat && !isQuarterBeat) ? flash(beatElapsed, period: beatSec, volume: eighthVolume, enabled: eighthEnabled) : 0.0
+            let andElapsed = (beatPhase - 0.5) * beatSec
+            let sixteenthLvl = (!isOnEndingDownbeat && beatPhase >= 0.5) ? flash(andElapsed, period: beatSec * 0.5, volume: sixteenthVolume, enabled: sixteenthEnabled) : 0.0
+            return (accentLvl, quarterLvl, eighthLvl, sixteenthLvl)
+        } else {
+            let quarterLvl = flash(beatElapsed, period: beatSec, volume: quarterVolume, enabled: quarterEnabled)
+            let andElapsed = (beatPhase - 0.5) * beatSec
+            let eighthLvl = (!isOnEndingDownbeat && beatPhase >= 0.5) ? flash(andElapsed, period: beatSec * 0.5, volume: eighthVolume, enabled: eighthEnabled) : 0.0
+            let sixElapsed: Double
+            if beatPhase >= 0.75 {
+                sixElapsed = (beatPhase - 0.75) * beatSec
+            } else if beatPhase >= 0.25 && beatPhase < 0.5 {
+                sixElapsed = (beatPhase - 0.25) * beatSec
+            } else {
+                sixElapsed = -1.0
+            }
+            let sixteenthLvl = (!isOnEndingDownbeat && sixElapsed >= 0.0) ? flash(sixElapsed, period: beatSec * 0.25, volume: sixteenthVolume, enabled: sixteenthEnabled) : 0.0
+            return (accentLvl, quarterLvl, eighthLvl, sixteenthLvl)
         }
     }
 
@@ -2423,17 +2523,6 @@ public final class MultitrackAudioEngine: ObservableObject {
         let beatFloat = barProgress * Double(beatsPerBar)
         let beatIndex = Int(floor(beatFloat)) % beatsPerBar
         let quarterPhase = beatFloat.truncatingRemainder(dividingBy: 1.0)
-        let eighthPhase = (beatFloat * 2.0).truncatingRemainder(dividingBy: 1.0)
-        let sixteenthPhase = (beatFloat * 4.0).truncatingRemainder(dividingBy: 1.0)
-        let isBeatOne = (beatIndex == 0)
-
-        func flashLevel(phase: Double, subPeriodSec: Double, volume: Float, enabled: Bool) -> Float {
-            guard enabled && volume > 0.001 else { return 0.0 }
-            let elapsed = phase * subPeriodSec
-            let flashWindow = min(0.085, subPeriodSec * 0.38)
-            guard elapsed < flashWindow else { return 0.0 }
-            return min(1.0, max(0.0, volume))
-        }
 
         let isSoloActive = !clickSoloedSubdivisions.isEmpty
         let accentEff = effectiveClickSubdivisionLevel(.accent)
@@ -2445,10 +2534,26 @@ public final class MultitrackAudioEngine: ObservableObject {
         let eighthOn = eighthEff.enabled && (!isSoloActive || clickSoloedSubdivisions.contains(.eighth))
         let sixteenthOn = sixteenthEff.enabled && (!isSoloActive || clickSoloedSubdivisions.contains(.sixteenth))
 
-        let accentLvl = isBeatOne ? flashLevel(phase: quarterPhase, subPeriodSec: beatSec, volume: accentEff.volume, enabled: accentOn) : 0.0
-        let quarterLvl = flashLevel(phase: quarterPhase, subPeriodSec: beatSec, volume: quarterEff.volume, enabled: quarterOn)
-        let eighthLvl = flashLevel(phase: eighthPhase, subPeriodSec: beatSec * 0.5, volume: eighthEff.volume, enabled: eighthOn)
-        let sixteenthLvl = flashLevel(phase: sixteenthPhase, subPeriodSec: beatSec * 0.25, volume: sixteenthEff.volume, enabled: sixteenthOn)
+        let levels = Self.clickSubdivisionMeterLevels(
+            beatIndexInBar: beatIndex,
+            beatPhase: quarterPhase,
+            beatSec: beatSec,
+            timeSignatureNumerator: activePostSongClickNumerator,
+            timeSignatureDenominator: activePostSongClickDenominator,
+            isOnEndingDownbeat: false,
+            accentEnabled: accentOn,
+            accentVolume: accentEff.volume,
+            quarterEnabled: quarterOn,
+            quarterVolume: quarterEff.volume,
+            eighthEnabled: eighthOn,
+            eighthVolume: eighthEff.volume,
+            sixteenthEnabled: sixteenthOn,
+            sixteenthVolume: sixteenthEff.volume
+        )
+        let accentLvl = levels.accent
+        let quarterLvl = levels.quarter
+        let eighthLvl = levels.eighth
+        let sixteenthLvl = levels.sixteenth
 
         clickAccentMeter.setInstant(left: accentLvl, right: accentLvl)
         clickQuarterMeter.setInstant(left: quarterLvl, right: quarterLvl)

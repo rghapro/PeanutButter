@@ -73,13 +73,18 @@ struct TempoCurveScrollingOverlay: View {
     let tool: TempoCurveTool
     let snapToBeat: Bool
     @Binding var editingTempoEvent: TempoChangeEvent?
+    @Binding var frozenScale: TempoCurveScaleHelper?
 
     @State private var drawnStrokePoints: [(displayTime: TimeInterval, bpm: Double, x: CGFloat, y: CGFloat)] = []
     @State private var hoveredTooltip: (text: String, x: CGFloat, y: CGFloat)? = nil
     @State private var dragStartAudioTimeById: [UUID: TimeInterval] = [:]
     @State private var dragStartEndTimeById: [UUID: TimeInterval] = [:]
     @State private var dragStartPointNormById: [UUID: Double] = [:]
+    @State private var dragStartTensionById: [UUID: Double] = [:]
+    @State private var dragStartXById: [UUID: CGFloat] = [:]
+    @State private var dragUnlockedHorizontalIds: Set<UUID> = []
 
+    private static let curveTileWidth: CGFloat = 2048.0
     private let accentAmber = Color(red: 0.98, green: 0.68, blue: 0.18)
 
     private func displayTime(forSourceTime sourceTime: TimeInterval) -> TimeInterval {
@@ -114,68 +119,87 @@ struct TempoCurveScrollingOverlay: View {
 
     var body: some View {
         let strokeBPMs = drawnStrokePoints.map(\.bpm)
-        let scale = TempoCurveScaleHelper(song: engine.currentSong, extraBPMs: strokeBPMs)
+        let scale = frozenScale ?? TempoCurveScaleHelper(song: engine.currentSong, extraBPMs: strokeBPMs)
         let spans = engine.currentSong.resolvedTempoSpans()
         let ticks = scale.gridBPMTicks()
+        let totalWidth = max(1.0, waveformWidth)
+        let tileCount = max(1, Int(ceil(totalWidth / Self.curveTileWidth)))
 
         ZStack(alignment: .topLeading) {
-            // 1. Horizontal BPM reference gridlines + amber curve + area fill
-            Canvas { context, size in
-                let dashStyle = StrokeStyle(lineWidth: 0.75, dash: [4, 4])
-                for tick in ticks {
-                    let y = scale.yForBPM(tick, height: size.height)
-                    var gridLine = Path()
-                    gridLine.move(to: CGPoint(x: 0, y: y))
-                    gridLine.addLine(to: CGPoint(x: size.width, y: y))
-                    context.stroke(gridLine, with: .color(Color.white.opacity(0.11)), style: dashStyle)
-                }
+            // 1. Tiled horizontal BPM reference gridlines + amber curve + area fill
+            // (Kept <= 2048pt wide per Canvas so Retina 2x tiles stay safely below Metal's 16,384px limit.)
+            ForEach(0..<tileCount, id: \.self) { tileIdx in
+                let tileStartX = CGFloat(tileIdx) * Self.curveTileWidth
+                let actualW = min(Self.curveTileWidth, totalWidth - tileStartX)
+                if actualW > 0 {
+                    Canvas { context, size in
+                        context.clip(to: Path(CGRect(origin: .zero, size: size)))
 
-                guard size.width > 1 else { return }
-                let stepPx: CGFloat = 4.0
-                var curvePath = Path()
-                var fillPath = Path()
+                        let dashStyle = StrokeStyle(
+                            lineWidth: 0.75,
+                            dash: [4, 4],
+                            dashPhase: tileStartX.truncatingRemainder(dividingBy: 8.0)
+                        )
+                        for tick in ticks {
+                            let y = scale.yForBPM(tick, height: size.height)
+                            var gridLine = Path()
+                            gridLine.move(to: CGPoint(x: 0, y: y))
+                            gridLine.addLine(to: CGPoint(x: size.width, y: y))
+                            context.stroke(gridLine, with: .color(Color.white.opacity(0.11)), style: dashStyle)
+                        }
 
-                var x: CGFloat = 0.0
-                var isFirst = true
-                var lastY = scale.yForBPM(engine.currentSong.bpm, height: size.height)
+                        guard size.width > 0.5 else { return }
+                        let stepPx: CGFloat = 4.0
+                        var curvePath = Path()
+                        var fillPath = Path()
 
-                while x <= size.width + stepPx {
-                    let clampedX = min(size.width, x)
-                    let dispT = TimeInterval(clampedX / max(1.0, pixelsPerSecond))
-                    let srcT = max(0.0, engine.audioTime(forArrangementTime: dispT))
-                    let bpmAtX = curveDisplayBPM(atSourceTime: srcT, spans: spans)
-                    let yAtX = scale.yForBPM(bpmAtX, height: size.height)
+                        var localX: CGFloat = -stepPx
+                        var isFirst = true
+                        var lastLocalX: CGFloat = -stepPx
 
-                    if isFirst {
-                        curvePath.move(to: CGPoint(x: clampedX, y: yAtX))
-                        fillPath.move(to: CGPoint(x: clampedX, y: size.height))
-                        fillPath.addLine(to: CGPoint(x: clampedX, y: yAtX))
-                        isFirst = false
-                    } else {
-                        curvePath.addLine(to: CGPoint(x: clampedX, y: yAtX))
-                        fillPath.addLine(to: CGPoint(x: clampedX, y: yAtX))
+                        while localX <= size.width + stepPx {
+                            let globalX = max(0.0, min(totalWidth, tileStartX + localX))
+                            let dispT = TimeInterval(globalX / max(1.0, pixelsPerSecond))
+                            let srcT = max(0.0, engine.audioTime(forArrangementTime: dispT))
+                            let bpmAtX = curveDisplayBPM(atSourceTime: srcT, spans: spans)
+                            let yAtX = scale.yForBPM(bpmAtX, height: size.height)
+
+                            if isFirst {
+                                curvePath.move(to: CGPoint(x: localX, y: yAtX))
+                                fillPath.move(to: CGPoint(x: localX, y: size.height))
+                                fillPath.addLine(to: CGPoint(x: localX, y: yAtX))
+                                isFirst = false
+                            } else {
+                                curvePath.addLine(to: CGPoint(x: localX, y: yAtX))
+                                fillPath.addLine(to: CGPoint(x: localX, y: yAtX))
+                            }
+                            lastLocalX = localX
+                            if localX >= size.width + stepPx { break }
+                            localX += stepPx
+                        }
+
+                        fillPath.addLine(to: CGPoint(x: lastLocalX, y: size.height))
+                        fillPath.closeSubpath()
+
+                        context.fill(
+                            fillPath,
+                            with: .linearGradient(
+                                Gradient(colors: [accentAmber.opacity(0.20), accentAmber.opacity(0.03)]),
+                                startPoint: CGPoint(x: 0, y: 0),
+                                endPoint: CGPoint(x: 0, y: size.height)
+                            )
+                        )
+                        context.stroke(
+                            curvePath,
+                            with: .color(accentAmber),
+                            style: StrokeStyle(lineWidth: 2.5, lineCap: .butt, lineJoin: .round)
+                        )
                     }
-                    lastY = yAtX
-                    if clampedX >= size.width { break }
-                    x += stepPx
+                    .frame(width: actualW, height: waveformHeight)
+                    .offset(x: tileStartX)
+                    .allowsHitTesting(false)
                 }
-
-                fillPath.addLine(to: CGPoint(x: size.width, y: size.height))
-                fillPath.closeSubpath()
-
-                context.fill(
-                    fillPath,
-                    with: .linearGradient(
-                        Gradient(colors: [accentAmber.opacity(0.20), accentAmber.opacity(0.03)]),
-                        startPoint: CGPoint(x: 0, y: 0),
-                        endPoint: CGPoint(x: 0, y: size.height)
-                    )
-                )
-                context.stroke(curvePath, with: .color(accentAmber), style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
-                _ = lastY
             }
-            .frame(width: max(1, waveformWidth), height: waveformHeight)
-            .allowsHitTesting(false)
 
             // 2. Background interaction surface (Draw freehand stroke vs Pointer click-to-add)
             if tool == .draw {
@@ -220,18 +244,36 @@ struct TempoCurveScrollingOverlay: View {
                             .onEnded { value in
                                 let dist = hypot(value.translation.width, value.translation.height)
                                 guard dist < 4.0 else { return }
-                                let targetSrc = sourceTime(forX: value.location.x)
-                                let targetBPM = scale.bpmForY(value.location.y, height: waveformHeight, snapHalfBPM: true)
+                                let targetSrc = max(0.05, sourceTime(forX: value.location.x))
+                                let lineBPM = curveDisplayBPM(atSourceTime: targetSrc, spans: spans)
+                                let lineY = scale.yForBPM(lineBPM, height: waveformHeight)
+                                let targetBPM: Double
+                                if abs(value.location.y - lineY) <= 12.0 {
+                                    targetBPM = (lineBPM * 2.0).rounded() / 2.0
+                                } else {
+                                    targetBPM = scale.bpmForY(
+                                        value.location.y,
+                                        height: waveformHeight,
+                                        snapHalfBPM: !NSEvent.modifierFlags.contains(.option)
+                                    )
+                                }
                                 let dispTime = displayTime(forSourceTime: targetSrc)
-                                engine.addInstantTempoChange(atDisplayTime: dispTime, bpm: targetBPM, snap: false)
+                                engine.addTempoBreakpoint(atDisplayTime: dispTime, bpm: targetBPM, snap: false)
                             }
                     )
             }
 
-            // 3. Interactive Event & Custom Curve Handles (Pointer Mode)
+            // 3. 0:00 Baseline Anchor Dot + Interactive Event & Custom Curve Handles (Pointer Mode)
             if tool == .pointer {
-                ForEach(spans, id: \.event.id) { span in
-                    eventHandles(span: span, scale: scale)
+                Circle()
+                    .fill(Color(red: 0.14, green: 0.15, blue: 0.17))
+                    .frame(width: 9, height: 9)
+                    .overlay(Circle().stroke(accentAmber, lineWidth: 2))
+                    .position(x: 0, y: scale.yForBPM(engine.currentSong.bpm, height: waveformHeight))
+                    .allowsHitTesting(false)
+
+                ForEach(Array(spans.enumerated()), id: \.element.event.id) { idx, span in
+                    eventHandles(span: span, allSpans: spans, spanIndex: idx, scale: scale)
                 }
             }
 
@@ -253,14 +295,106 @@ struct TempoCurveScrollingOverlay: View {
     }
 
     @ViewBuilder
-    private func eventHandles(span: ResolvedTempoSpan, scale: TempoCurveScaleHelper) -> some View {
+    private func eventHandles(
+        span: ResolvedTempoSpan,
+        allSpans: [ResolvedTempoSpan],
+        spanIndex: Int,
+        scale: TempoCurveScaleHelper
+    ) -> some View {
         let ev = span.event
         let startX = xForSourceTime(span.startTime)
         let startY = scale.yForBPM(span.startBPM, height: waveformHeight)
         let endX = xForSourceTime(span.endTime)
         let endY = scale.yForBPM(span.endBPM, height: waveformHeight)
 
-        if !ev.isRamp {
+        if ev.isRamp && ev.rampFromPrevious {
+            let prevEnd = spanIndex > 0 ? allSpans[spanIndex - 1].endTime : 0.0
+            let nextStart = (spanIndex + 1 < allSpans.count) ? allSpans[spanIndex + 1].endTime : nil
+            let minSrc = max(0.05, prevEnd + 0.05)
+
+            if endX - startX >= 28 && abs(span.endBPM - span.startBPM) >= 0.25 {
+                midpointTensionHandle(span: span, scale: scale)
+            }
+
+            // Breakpoint Node (dragging moves both incoming ramp and outgoing segment)
+            Circle()
+                .fill(accentAmber)
+                .frame(width: 12, height: 12)
+                .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
+                .shadow(color: .black.opacity(0.65), radius: 2)
+                .frame(width: 24, height: 24)
+                .contentShape(Rectangle())
+                .position(x: endX, y: endY)
+                .gesture(
+                    DragGesture(minimumDistance: 1)
+                        .onChanged { value in
+                            if frozenScale == nil {
+                                frozenScale = scale
+                            }
+                            if dragStartAudioTimeById[ev.id] == nil {
+                                dragStartAudioTimeById[ev.id] = ev.audioTime
+                                dragStartXById[ev.id] = endX
+                            }
+                            let anchorDragX = dragStartXById[ev.id] ?? endX
+                            if !dragUnlockedHorizontalIds.contains(ev.id) && abs(value.location.x - anchorDragX) >= 10.0 {
+                                dragUnlockedHorizontalIds.insert(ev.id)
+                            }
+                            let clampedSrc: TimeInterval
+                            if dragUnlockedHorizontalIds.contains(ev.id) {
+                                let rawSrc = sourceTime(forX: value.location.x)
+                                let upperBound = nextStart.map { max(minSrc, $0 - 0.05) }
+                                clampedSrc = upperBound.map { min($0, max(minSrc, rawSrc)) } ?? max(minSrc, rawSrc)
+                            } else {
+                                clampedSrc = dragStartAudioTimeById[ev.id] ?? ev.audioTime
+                            }
+                            let activeScale = frozenScale ?? scale
+                            let newBPM = activeScale.bpmForY(value.location.y, height: waveformHeight, snapHalfBPM: !NSEvent.modifierFlags.contains(.option))
+                            var updated = ev
+                            updated.audioTime = clampedSrc
+                            updated.targetBPM = newBPM
+                            hoveredTooltip = ("\(Song.formatBPM(newBPM, decimals: 1)) BPM", xForSourceTime(clampedSrc), max(16.0, value.location.y - 22.0))
+                            engine.updateTempoChangeEvent(updated, commit: false)
+                        }
+                        .onEnded { value in
+                            let clampedSrc: TimeInterval
+                            if dragUnlockedHorizontalIds.contains(ev.id) {
+                                let rawSrc = sourceTime(forX: value.location.x)
+                                let upperBound = nextStart.map { max(minSrc, $0 - 0.05) }
+                                clampedSrc = upperBound.map { min($0, max(minSrc, rawSrc)) } ?? max(minSrc, rawSrc)
+                            } else {
+                                clampedSrc = dragStartAudioTimeById[ev.id] ?? ev.audioTime
+                            }
+                            let activeScale = frozenScale ?? scale
+                            let newBPM = activeScale.bpmForY(value.location.y, height: waveformHeight, snapHalfBPM: !NSEvent.modifierFlags.contains(.option))
+                            var updated = ev
+                            updated.audioTime = clampedSrc
+                            updated.targetBPM = newBPM
+                            dragStartAudioTimeById.removeValue(forKey: ev.id)
+                            dragStartXById.removeValue(forKey: ev.id)
+                            dragUnlockedHorizontalIds.remove(ev.id)
+                            frozenScale = nil
+                            hoveredTooltip = nil
+                            engine.updateTempoChangeEvent(updated, commit: true)
+                        }
+                )
+                .onTapGesture(count: 2) {
+                    editingTempoEvent = ev
+                }
+                .contextMenu {
+                    Button("Edit Tempo Point...") { editingTempoEvent = ev }
+                    Button("Switch to Instant Step") {
+                        var updated = ev
+                        updated.isRamp = false
+                        updated.rampFromPrevious = false
+                        updated.curveTension = 0.0
+                        engine.updateTempoChangeEvent(updated, commit: true)
+                    }
+                    Divider()
+                    Button("Delete", role: .destructive) {
+                        engine.removeTempoChangeEvent(id: ev.id)
+                    }
+                }
+        } else if !ev.isRamp {
             // Instant Tempo Step Diamond Node
             ZStack {
                 Rectangle()
@@ -281,11 +415,22 @@ struct TempoCurveScrollingOverlay: View {
             .gesture(
                 DragGesture(minimumDistance: 1)
                     .onChanged { value in
+                        if frozenScale == nil {
+                            frozenScale = scale
+                        }
                         if dragStartAudioTimeById[ev.id] == nil {
                             dragStartAudioTimeById[ev.id] = ev.audioTime
+                            dragStartXById[ev.id] = startX
                         }
-                        let newSrc = sourceTime(forX: value.location.x)
-                        let newBPM = scale.bpmForY(value.location.y, height: waveformHeight, snapHalfBPM: !NSEvent.modifierFlags.contains(.option))
+                        let anchorDragX = dragStartXById[ev.id] ?? startX
+                        if !dragUnlockedHorizontalIds.contains(ev.id) && abs(value.location.x - anchorDragX) >= 10.0 {
+                            dragUnlockedHorizontalIds.insert(ev.id)
+                        }
+                        let newSrc = dragUnlockedHorizontalIds.contains(ev.id)
+                            ? sourceTime(forX: value.location.x)
+                            : (dragStartAudioTimeById[ev.id] ?? ev.audioTime)
+                        let activeScale = frozenScale ?? scale
+                        let newBPM = activeScale.bpmForY(value.location.y, height: waveformHeight, snapHalfBPM: !NSEvent.modifierFlags.contains(.option))
                         var updated = ev
                         updated.audioTime = newSrc
                         updated.targetBPM = newBPM
@@ -293,12 +438,18 @@ struct TempoCurveScrollingOverlay: View {
                         engine.updateTempoChangeEvent(updated, commit: false)
                     }
                     .onEnded { value in
-                        let newSrc = sourceTime(forX: value.location.x)
-                        let newBPM = scale.bpmForY(value.location.y, height: waveformHeight, snapHalfBPM: !NSEvent.modifierFlags.contains(.option))
+                        let newSrc = dragUnlockedHorizontalIds.contains(ev.id)
+                            ? sourceTime(forX: value.location.x)
+                            : (dragStartAudioTimeById[ev.id] ?? ev.audioTime)
+                        let activeScale = frozenScale ?? scale
+                        let newBPM = activeScale.bpmForY(value.location.y, height: waveformHeight, snapHalfBPM: !NSEvent.modifierFlags.contains(.option))
                         var updated = ev
                         updated.audioTime = newSrc
                         updated.targetBPM = newBPM
                         dragStartAudioTimeById.removeValue(forKey: ev.id)
+                        dragStartXById.removeValue(forKey: ev.id)
+                        dragUnlockedHorizontalIds.remove(ev.id)
+                        frozenScale = nil
                         hoveredTooltip = nil
                         engine.updateTempoChangeEvent(updated, commit: true)
                     }
@@ -308,10 +459,22 @@ struct TempoCurveScrollingOverlay: View {
             }
             .contextMenu {
                 Button("Edit Tempo Change...") { editingTempoEvent = ev }
+                Button("Switch to Smooth Ramp") {
+                    var updated = ev
+                    updated.isRamp = true
+                    updated.rampFromPrevious = true
+                    updated.spanMode = .audioAnchor
+                    updated.endAudioTime = nil
+                    updated.lockBeatCountToAudioEnd = false
+                    updated.curve = .linear
+                    updated.curveTension = 0.0
+                    engine.updateTempoChangeEvent(updated, commit: true)
+                }
                 Button("Convert to 2-Bar Ramp") {
                     var updated = ev
                     let ts = engine.currentSong.timeSignature(atSourceTime: ev.audioTime)
                     updated.isRamp = true
+                    updated.rampFromPrevious = false
                     updated.spanMode = .barsBeats
                     updated.rampBeats = Double(max(1, ts.numerator) * 2)
                     updated.curve = .easeIn
@@ -363,12 +526,16 @@ struct TempoCurveScrollingOverlay: View {
                 .gesture(
                     DragGesture(minimumDistance: 1)
                         .onChanged { value in
+                            if frozenScale == nil {
+                                frozenScale = scale
+                            }
                             if dragStartEndTimeById[ev.id] == nil {
                                 dragStartEndTimeById[ev.id] = span.endTime
                             }
                             let rawSrcEnd = sourceTime(forX: value.location.x)
                             let clampedEnd = max(ev.audioTime + 0.15, rawSrcEnd)
-                            let newEndBPM = scale.bpmForY(value.location.y, height: waveformHeight, snapHalfBPM: !NSEvent.modifierFlags.contains(.option))
+                            let activeScale = frozenScale ?? scale
+                            let newEndBPM = activeScale.bpmForY(value.location.y, height: waveformHeight, snapHalfBPM: !NSEvent.modifierFlags.contains(.option))
                             var updated = ev
                             updated.spanMode = .audioAnchor
                             updated.endAudioTime = clampedEnd
@@ -380,13 +547,15 @@ struct TempoCurveScrollingOverlay: View {
                         .onEnded { value in
                             let rawSrcEnd = sourceTime(forX: value.location.x)
                             let clampedEnd = max(ev.audioTime + 0.15, rawSrcEnd)
-                            let newEndBPM = scale.bpmForY(value.location.y, height: waveformHeight, snapHalfBPM: !NSEvent.modifierFlags.contains(.option))
+                            let activeScale = frozenScale ?? scale
+                            let newEndBPM = activeScale.bpmForY(value.location.y, height: waveformHeight, snapHalfBPM: !NSEvent.modifierFlags.contains(.option))
                             var updated = ev
                             updated.spanMode = .audioAnchor
                             updated.endAudioTime = clampedEnd
                             updated.lockBeatCountToAudioEnd = false
                             updated.targetBPM = newEndBPM
                             dragStartEndTimeById.removeValue(forKey: ev.id)
+                            frozenScale = nil
                             hoveredTooltip = nil
                             engine.updateTempoChangeEvent(updated, commit: true)
                         }
@@ -428,13 +597,17 @@ struct TempoCurveScrollingOverlay: View {
                         .gesture(
                             DragGesture(minimumDistance: 1)
                                 .onChanged { value in
+                                    if frozenScale == nil {
+                                        frozenScale = scale
+                                    }
                                     if dragStartPointNormById[pt.id] == nil {
                                         dragStartPointNormById[pt.id] = pt.normalizedTime
                                     }
                                     let draggedSrc = sourceTime(forX: value.location.x, snapOverride: false)
                                     let normT = (draggedSrc - span.startTime) / max(0.05, span.endTime - span.startTime)
                                     let clampedNorm = max(0.005, min(0.995, normT))
-                                    let newBPM = scale.bpmForY(value.location.y, height: waveformHeight, snapHalfBPM: !NSEvent.modifierFlags.contains(.option))
+                                    let activeScale = frozenScale ?? scale
+                                    let newBPM = activeScale.bpmForY(value.location.y, height: waveformHeight, snapHalfBPM: !NSEvent.modifierFlags.contains(.option))
                                     var updated = ev
                                     if let ptIdx = updated.customPoints.firstIndex(where: { $0.id == pt.id }) {
                                         updated.customPoints[ptIdx].normalizedTime = clampedNorm
@@ -447,13 +620,15 @@ struct TempoCurveScrollingOverlay: View {
                                     let draggedSrc = sourceTime(forX: value.location.x, snapOverride: false)
                                     let normT = (draggedSrc - span.startTime) / max(0.05, span.endTime - span.startTime)
                                     let clampedNorm = max(0.005, min(0.995, normT))
-                                    let newBPM = scale.bpmForY(value.location.y, height: waveformHeight, snapHalfBPM: !NSEvent.modifierFlags.contains(.option))
+                                    let activeScale = frozenScale ?? scale
+                                    let newBPM = activeScale.bpmForY(value.location.y, height: waveformHeight, snapHalfBPM: !NSEvent.modifierFlags.contains(.option))
                                     var updated = ev
                                     if let ptIdx = updated.customPoints.firstIndex(where: { $0.id == pt.id }) {
                                         updated.customPoints[ptIdx].normalizedTime = clampedNorm
                                         updated.customPoints[ptIdx].bpm = newBPM
                                     }
                                     dragStartPointNormById.removeValue(forKey: pt.id)
+                                    frozenScale = nil
                                     hoveredTooltip = nil
                                     engine.updateTempoChangeEvent(updated, commit: true)
                                 }
@@ -467,40 +642,51 @@ struct TempoCurveScrollingOverlay: View {
                         }
                 }
             } else if endX - startX >= 28 {
-                let midSrcT = (span.startTime + span.endTime) * 0.5
-                let midBPM = Song.evaluateRampBPM(event: ev, startBPM: span.startBPM, endBPM: span.endBPM, u: 0.5)
-                let midX = xForSourceTime(midSrcT)
-                let midY = scale.yForBPM(midBPM, height: waveformHeight)
-                let directionSign: Double = (span.endBPM >= span.startBPM) ? -1.0 : 1.0
-
-                Circle()
-                    .fill(Color.black.opacity(0.85))
-                    .frame(width: 9, height: 9)
-                    .overlay(Circle().stroke(Color.white.opacity(0.9), lineWidth: 1.5))
-                    .frame(width: 22, height: 22)
-                    .contentShape(Rectangle())
-                    .position(x: midX, y: midY)
-                    .help("Drag vertically to bend curve")
-                    .gesture(
-                        DragGesture(minimumDistance: 1)
-                            .onChanged { value in
-                                let deltaY = Double(value.translation.height)
-                                let normShift = (deltaY / max(30.0, Double(waveformHeight) * 0.45)) * directionSign
-                                let tension = max(-1.0, min(1.0, normShift * 2.0))
-                                var updated = ev
-                                updated.curveTension = tension
-                                hoveredTooltip = (String(format: "Curve %.0f%%", tension * 100), midX, max(16.0, midY - 22.0))
-                                engine.updateTempoChangeEvent(updated, commit: false)
-                            }
-                            .onEnded { _ in
-                                hoveredTooltip = nil
-                                if let latest = engine.currentSong.tempoEvents.first(where: { $0.id == ev.id }) {
-                                    engine.updateTempoChangeEvent(latest, commit: true)
-                                }
-                            }
-                    )
+                midpointTensionHandle(span: span, scale: scale)
             }
         }
+    }
+
+    @ViewBuilder
+    private func midpointTensionHandle(span: ResolvedTempoSpan, scale: TempoCurveScaleHelper) -> some View {
+        let ev = span.event
+        let midSrcT = (span.startTime + span.endTime) * 0.5
+        let midBPM = Song.evaluateRampBPM(event: ev, startBPM: span.startBPM, endBPM: span.endBPM, u: 0.5)
+        let midX = xForSourceTime(midSrcT)
+        let midY = scale.yForBPM(midBPM, height: waveformHeight)
+        let directionSign: Double = (span.endBPM >= span.startBPM) ? -1.0 : 1.0
+
+        Circle()
+            .fill(Color.black.opacity(0.85))
+            .frame(width: 9, height: 9)
+            .overlay(Circle().stroke(Color.white.opacity(0.9), lineWidth: 1.5))
+            .frame(width: 22, height: 22)
+            .contentShape(Rectangle())
+            .position(x: midX, y: midY)
+            .help("Drag vertically to bend curve")
+            .gesture(
+                DragGesture(minimumDistance: 1)
+                    .onChanged { value in
+                        let baseTension = dragStartTensionById[ev.id] ?? ev.curveTension
+                        if dragStartTensionById[ev.id] == nil {
+                            dragStartTensionById[ev.id] = ev.curveTension
+                        }
+                        let deltaY = Double(value.translation.height)
+                        let normShift = (deltaY / max(30.0, Double(waveformHeight) * 0.45)) * directionSign
+                        let tension = max(-1.0, min(1.0, baseTension + normShift * 2.0))
+                        var updated = ev
+                        updated.curveTension = tension
+                        hoveredTooltip = (String(format: "Curve %.0f%%", tension * 100), midX, max(16.0, midY - 22.0))
+                        engine.updateTempoChangeEvent(updated, commit: false)
+                    }
+                    .onEnded { _ in
+                        dragStartTensionById.removeValue(forKey: ev.id)
+                        hoveredTooltip = nil
+                        if let latest = engine.currentSong.tempoEvents.first(where: { $0.id == ev.id }) {
+                            engine.updateTempoChangeEvent(latest, commit: true)
+                        }
+                    }
+            )
     }
 }
 
@@ -510,11 +696,12 @@ struct TempoCurveOverlayHUD: View {
     let waveformHeight: CGFloat
     @Binding var tool: TempoCurveTool
     @Binding var snapToBeat: Bool
+    let frozenScale: TempoCurveScaleHelper?
 
     private let accentAmber = Color(red: 0.98, green: 0.68, blue: 0.18)
 
     var body: some View {
-        let scale = TempoCurveScaleHelper(song: engine.currentSong)
+        let scale = frozenScale ?? TempoCurveScaleHelper(song: engine.currentSong)
         let ticks = scale.gridBPMTicks()
 
         ZStack(alignment: .topLeading) {
@@ -743,54 +930,56 @@ struct TempoChangeEditorPopover: View {
             if isRamp {
                 Divider().background(Color(white: 0.22))
 
-                // Span Mode
-                HStack(spacing: 4) {
-                    modeChip("Bars / Beats", selected: spanMode == .barsBeats && curve != .custom) {
-                        spanMode = .barsBeats
-                        if curve == .custom { curve = .easeIn }
-                    }
-                    modeChip("Audio End", selected: spanMode == .audioAnchor || curve == .custom) {
-                        spanMode = .audioAnchor
-                    }
-                }
-
-                if spanMode == .barsBeats && curve != .custom {
-                    HStack {
-                        Text("Beats in Ramp")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(Color(white: 0.75))
-                        Spacer()
-                        Stepper(String(format: "%.1f beats", rampBeats), value: $rampBeats, in: 1...64, step: 1)
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
-                    }
-                } else {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text(String(format: "End: %.2fs", endAudioTime))
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .foregroundColor(Color(white: 0.85))
-                            Spacer()
-                            Button("Set End at Playhead") {
-                                let src = onSetEndAtPlayhead()
-                                endAudioTime = max(event.audioTime + 0.15, src)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
+                if !event.rampFromPrevious {
+                    // Span Mode
+                    HStack(spacing: 4) {
+                        modeChip("Bars / Beats", selected: spanMode == .barsBeats && curve != .custom) {
+                            spanMode = .barsBeats
+                            if curve == .custom { curve = .easeIn }
                         }
+                        modeChip("Audio End", selected: spanMode == .audioAnchor || curve == .custom) {
+                            spanMode = .audioAnchor
+                        }
+                    }
 
-                        if curve != .custom {
-                            Toggle("Lock Beats to Audio End", isOn: $lockBeatCountToAudioEnd)
-                                .toggleStyle(SwitchToggleStyle(tint: accentAmber))
-                                .font(.system(size: 10.5, weight: .medium))
+                    if spanMode == .barsBeats && curve != .custom {
+                        HStack {
+                            Text("Beats in Ramp")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(Color(white: 0.75))
+                            Spacer()
+                            Stepper(String(format: "%.1f beats", rampBeats), value: $rampBeats, in: 1...64, step: 1)
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        }
+                    } else {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text(String(format: "End: %.2fs", endAudioTime))
+                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(Color(white: 0.85))
+                                Spacer()
+                                Button("Set End at Playhead") {
+                                    let src = onSetEndAtPlayhead()
+                                    endAudioTime = max(event.audioTime + 0.15, src)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
 
-                            if lockBeatCountToAudioEnd {
-                                HStack {
-                                    Text("Beats")
-                                        .font(.system(size: 11, weight: .semibold))
-                                        .foregroundColor(Color(white: 0.75))
-                                    Spacer()
-                                    Stepper(String(format: "%.0f beats", rampBeats), value: $rampBeats, in: 1...64, step: 1)
-                                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            if curve != .custom {
+                                Toggle("Lock Beats to Audio End", isOn: $lockBeatCountToAudioEnd)
+                                    .toggleStyle(SwitchToggleStyle(tint: accentAmber))
+                                    .font(.system(size: 10.5, weight: .medium))
+
+                                if lockBeatCountToAudioEnd {
+                                    HStack {
+                                        Text("Beats")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundColor(Color(white: 0.75))
+                                        Spacer()
+                                        Stepper(String(format: "%.0f beats", rampBeats), value: $rampBeats, in: 1...64, step: 1)
+                                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                    }
                                 }
                             }
                         }
@@ -810,7 +999,9 @@ struct TempoChangeEditorPopover: View {
                         }
                         HStack(spacing: 4) {
                             curveChip(.sCurve)
-                            curveChip(.custom)
+                            if !event.rampFromPrevious {
+                                curveChip(.custom)
+                            }
                         }
                     }
                 }
@@ -896,11 +1087,23 @@ struct TempoChangeEditorPopover: View {
         var updated = event
         updated.isRamp = isRamp
         updated.targetBPM = max(20.0, min(300.0, Double(bpmText) ?? targetBPM))
-        updated.spanMode = (isRamp && curve == .custom) ? .audioAnchor : spanMode
-        updated.rampBeats = isRamp ? max(0.5, rampBeats) : nil
-        updated.endAudioTime = (isRamp && updated.spanMode == .audioAnchor) ? max(event.audioTime + 0.15, endAudioTime) : nil
-        updated.lockBeatCountToAudioEnd = isRamp && updated.spanMode == .audioAnchor && curve != .custom && lockBeatCountToAudioEnd
-        updated.curve = isRamp ? curve : .linear
+        if isRamp && event.rampFromPrevious {
+            updated.rampFromPrevious = true
+            updated.spanMode = .audioAnchor
+            updated.rampBeats = nil
+            updated.endAudioTime = nil
+            updated.lockBeatCountToAudioEnd = false
+            updated.curve = (curve == .custom) ? .linear : curve
+        } else {
+            if !isRamp {
+                updated.rampFromPrevious = false
+            }
+            updated.spanMode = (isRamp && curve == .custom) ? .audioAnchor : spanMode
+            updated.rampBeats = isRamp ? max(0.5, rampBeats) : nil
+            updated.endAudioTime = (isRamp && updated.spanMode == .audioAnchor) ? max(event.audioTime + 0.15, endAudioTime) : nil
+            updated.lockBeatCountToAudioEnd = isRamp && updated.spanMode == .audioAnchor && curve != .custom && lockBeatCountToAudioEnd
+            updated.curve = isRamp ? curve : .linear
+        }
         onUpdate(updated)
     }
 }

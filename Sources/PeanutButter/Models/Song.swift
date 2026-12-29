@@ -406,6 +406,15 @@ public enum SongTransitionType: String, CaseIterable, Identifiable, Sendable, Co
         case .cueFirstSong: return "arrow.uturn.backward"
         }
     }
+
+    public var defaultContinuePadKeySource: TransitionTargetSource {
+        switch self {
+        case .stayInSong:
+            return .currentSong
+        case .cueNextSong, .cueFirstSong, .autoLink, .overlap, .crossfade:
+            return .nextSong
+        }
+    }
 }
 
 /// A song definition containing metadata, tempo, key, sections, and stems
@@ -479,6 +488,7 @@ public struct TempoChangeEvent: Identifiable, Hashable, Sendable, Codable {
     public var curve: TempoCurveType
     public var curveTension: Double
     public var customPoints: [TempoCurvePoint]
+    public var rampFromPrevious: Bool
 
     public init(
         id: UUID = UUID(),
@@ -491,7 +501,8 @@ public struct TempoChangeEvent: Identifiable, Hashable, Sendable, Codable {
         lockBeatCountToAudioEnd: Bool = true,
         curve: TempoCurveType = .linear,
         curveTension: Double = 0.0,
-        customPoints: [TempoCurvePoint] = []
+        customPoints: [TempoCurvePoint] = [],
+        rampFromPrevious: Bool = false
     ) {
         let safeAudioTime = max(0.0, audioTime)
         self.id = id
@@ -505,6 +516,45 @@ public struct TempoChangeEvent: Identifiable, Hashable, Sendable, Codable {
         self.curve = curve
         self.curveTension = max(-1.0, min(1.0, curveTension))
         self.customPoints = customPoints.sorted { $0.normalizedTime < $1.normalizedTime }
+        self.rampFromPrevious = rampFromPrevious
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, audioTime, targetBPM, isRamp, endAudioTime, spanMode, rampBeats, lockBeatCountToAudioEnd, curve, curveTension, customPoints, rampFromPrevious
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        let audioTime = try container.decode(TimeInterval.self, forKey: .audioTime)
+        let targetBPM = try container.decode(Double.self, forKey: .targetBPM)
+        let isRamp = try container.decodeIfPresent(Bool.self, forKey: .isRamp) ?? false
+        let endAudioTime = try container.decodeIfPresent(TimeInterval.self, forKey: .endAudioTime)
+        let spanMode = try container.decodeIfPresent(TempoRampSpanMode.self, forKey: .spanMode) ?? .barsBeats
+        let rampBeats = try container.decodeIfPresent(Double.self, forKey: .rampBeats)
+        let lockBeatCountToAudioEnd = try container.decodeIfPresent(Bool.self, forKey: .lockBeatCountToAudioEnd) ?? true
+        let curve = try container.decodeIfPresent(TempoCurveType.self, forKey: .curve) ?? .linear
+        let curveTension = try container.decodeIfPresent(Double.self, forKey: .curveTension) ?? 0.0
+        let customPoints = try container.decodeIfPresent([TempoCurvePoint].self, forKey: .customPoints) ?? []
+        let rampFromPrevious = try container.decodeIfPresent(Bool.self, forKey: .rampFromPrevious) ?? false
+        self.init(
+            id: id,
+            audioTime: audioTime,
+            targetBPM: targetBPM,
+            isRamp: isRamp,
+            endAudioTime: endAudioTime,
+            spanMode: spanMode,
+            rampBeats: rampBeats,
+            lockBeatCountToAudioEnd: lockBeatCountToAudioEnd,
+            curve: curve,
+            curveTension: curveTension,
+            customPoints: customPoints,
+            rampFromPrevious: rampFromPrevious
+        )
+    }
+
+    public func isFlatAnchor(from startBPM: Double) -> Bool {
+        curve != .custom && abs(targetBPM - startBPM) < 0.05
     }
 
     public func pillLabel(from startBPM: Double) -> String {
@@ -1192,15 +1242,19 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         var spans: [ResolvedTempoSpan] = []
         spans.reserveCapacity(sorted.count)
         var activeBPM = max(20.0, min(300.0, bpm))
+        var prevEndTime: TimeInterval = 0.0
 
         for idx in sorted.indices {
             let ev = sorted[idx]
-            let startT = max(0.0, ev.audioTime)
             let startB = activeBPM
+            var startT = max(0.0, ev.audioTime)
             var endT = startT
             var endB = max(20.0, min(300.0, ev.targetBPM))
 
-            if ev.isRamp {
+            if ev.isRamp && ev.rampFromPrevious {
+                endT = max(0.0, ev.audioTime)
+                startT = max(0.0, min(endT, prevEndTime))
+            } else if ev.isRamp {
                 let ts = timeSignature(atSourceTime: startT)
                 let den = max(1, ts.denominator)
                 if ev.spanMode == .barsBeats {
@@ -1244,6 +1298,7 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
                 endBPM: endB
             ))
             activeBPM = endB
+            prevEndTime = endT
         }
 
         return spans
@@ -1296,6 +1351,9 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
 
         let overlapsSpan = spans.contains { span in
             if span.event.isRamp {
+                if span.event.isFlatAnchor(from: span.startBPM) {
+                    return false
+                }
                 return candidateEnd > span.startTime - 0.001 && t < span.endTime + 0.001
             } else {
                 return span.startTime > t + 0.0005 && span.startTime < candidateEnd - 0.0005
@@ -1961,7 +2019,7 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         continueClick: Bool = false,
         autoLinkDelaySeconds: TimeInterval = 0.0,
         autoLinkDelayMeasures: Int = 2,
-        continuePadKeySource: TransitionTargetSource = .nextSong,
+        continuePadKeySource: TransitionTargetSource? = nil,
         autoLinkClickTempoSource: TransitionTargetSource = .currentSong,
         cueNextSongSection: Bool = false,
         announceSongEnabled: Bool = false,
@@ -2038,7 +2096,7 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         self.continueClick = continueClick
         self.autoLinkDelaySeconds = max(0.0, autoLinkDelaySeconds)
         self.autoLinkDelayMeasures = max(1, autoLinkDelayMeasures)
-        self.continuePadKeySource = continuePadKeySource
+        self.continuePadKeySource = continuePadKeySource ?? transitionType.defaultContinuePadKeySource
         self.autoLinkClickTempoSource = autoLinkClickTempoSource
         self.cueNextSongSection = cueNextSongSection
         self.announceSongEnabled = announceSongEnabled
@@ -2133,7 +2191,7 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         self.continueClick = try container.decodeIfPresent(Bool.self, forKey: .continueClick) ?? false
         self.autoLinkDelaySeconds = max(0.0, try container.decodeIfPresent(TimeInterval.self, forKey: .autoLinkDelaySeconds) ?? 0.0)
         self.autoLinkDelayMeasures = max(1, try container.decodeIfPresent(Int.self, forKey: .autoLinkDelayMeasures) ?? 2)
-        self.continuePadKeySource = try container.decodeIfPresent(TransitionTargetSource.self, forKey: .continuePadKeySource) ?? .nextSong
+        self.continuePadKeySource = try container.decodeIfPresent(TransitionTargetSource.self, forKey: .continuePadKeySource) ?? self.transitionType.defaultContinuePadKeySource
         self.autoLinkClickTempoSource = try container.decodeIfPresent(TransitionTargetSource.self, forKey: .autoLinkClickTempoSource) ?? .currentSong
         self.cueNextSongSection = try container.decodeIfPresent(Bool.self, forKey: .cueNextSongSection) ?? false
         self.announceSongEnabled = try container.decodeIfPresent(Bool.self, forKey: .announceSongEnabled) ?? false

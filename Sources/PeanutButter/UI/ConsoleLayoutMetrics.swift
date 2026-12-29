@@ -90,7 +90,6 @@ public struct ConsoleLayoutMetrics: Equatable, Sendable {
     public var panBarHeight: CGFloat { scaled(12) }
     public var railButtonWidth: CGFloat { scaled(54) }
     public var railButtonHeight: CGFloat { scaled(42) }
-    public var collapsedEditDrawerBottomPadding: CGFloat { scaled(46) }
 }
 
 private struct ConsoleLayoutMetricsKey: EnvironmentKey {

@@ -3331,7 +3331,7 @@ extension RemoteControlServer {
               row.className = "tp-pill-row";
               const key1 = cleanKeyLabel(song.musicalKey);
               const key2 = nextSong ? cleanKeyLabel(nextSong.musicalKey) : "";
-              const src = song.continuePadKeySource || "Next Song";
+              const src = song.continuePadKeySource || (song.transitionType === "Stay In Song" ? "Current Song" : "Next Song");
               const p1 = document.createElement("button");
               p1.type = "button";
               p1.className = "tp-pill" + (src === "Current Song" ? " selected-green" : "");

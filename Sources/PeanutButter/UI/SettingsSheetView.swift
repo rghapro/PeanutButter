@@ -1270,6 +1270,25 @@ public struct SettingsSheetView: View {
                         .font(.system(size: 11))
                         .foregroundColor(Color(white: 0.65))
                 }
+
+                Divider().background(Color(white: 0.22))
+
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Auto-Save MIDI Cues to Library")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(.white)
+                        Text("Automatically updates your Cloud or Local song library when closing MIDI Cues edit mode. Clearing all cues stays setlist-only.")
+                            .font(.system(size: 11))
+                            .foregroundColor(Color(white: 0.58))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer()
+                    Toggle("", isOn: $engine.autoSaveMIDICuesToLibrary)
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .labelsHidden()
+                }
             }
 
             if library.isCloudConnected, let cloudURL = library.cloudRootURL {

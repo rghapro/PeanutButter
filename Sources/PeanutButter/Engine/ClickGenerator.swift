@@ -142,7 +142,6 @@ public final class ClickGenerator: @unchecked Sendable {
         let sixteenthSample = soundType.isSampled ? AudioSampleBank.shared.getClickSample(sound: soundType, subdivision: .sixteenth, format: format) : nil
         
         let is68 = (timeSignatureNumerator == 6 && timeSignatureDenominator == 8)
-        let is34 = (timeSignatureNumerator == 3 && timeSignatureDenominator == 4)
         let beatScale = 4.0 / Double(max(1, timeSignatureDenominator))
 
         // If a dynamic beat grid is available, render pulses exactly at grid positions
@@ -161,7 +160,6 @@ public final class ClickGenerator: @unchecked Sendable {
                 let markerNum = marker.timeSignatureNumerator ?? timeSignatureNumerator
                 let markerDen = marker.timeSignatureDenominator ?? timeSignatureDenominator
                 let markerIs68 = (markerNum == 6 && markerDen == 8)
-                let markerIs34 = (markerNum == 3 && markerDen == 4)
                 
                 if markerIs68 {
                     // 6/8 Playback-style divisions:
@@ -194,52 +192,6 @@ public final class ClickGenerator: @unchecked Sendable {
                             totalFrames: totalFrames
                         )
                     } else if (marker.beat != 1 && marker.beat != 4) && effEighthVol > 0.001 {
-                        playClick(
-                            to: buffer,
-                            atTime: marker.time,
-                            sampleBuffer: eighthSample,
-                            soundType: soundType,
-                            frequency: eighthFreq,
-                            decay: quarterDecay + 20.0,
-                            amplitude: 0.70 * effEighthVol * studioGain,
-                            sampleRate: sampleRate,
-                            channelCount: channelCount,
-                            totalFrames: totalFrames
-                        )
-                    }
-                } else if markerIs34 {
-                    // 3/4 Playback-style divisions:
-                    // Beat 1 = Accent + 1/4 (when both enabled), Beats 2 & 3 = 1/8
-                    if isAccent && effAccentVol > 0.001 {
-                        playClick(
-                            to: buffer,
-                            atTime: marker.time,
-                            sampleBuffer: accentSample,
-                            soundType: soundType,
-                            frequency: accentFreq,
-                            decay: accentDecay,
-                            amplitude: 0.95 * effAccentVol * studioGain,
-                            sampleRate: sampleRate,
-                            channelCount: channelCount,
-                            totalFrames: totalFrames
-                        )
-                    }
-                    if marker.beat == 1 {
-                        if effQuarterVol > 0.001 {
-                            playClick(
-                                to: buffer,
-                                atTime: marker.time,
-                                sampleBuffer: quarterSample,
-                                soundType: soundType,
-                                frequency: quarterFreq,
-                                decay: quarterDecay,
-                                amplitude: 0.85 * effQuarterVol * studioGain,
-                                sampleRate: sampleRate,
-                                channelCount: channelCount,
-                                totalFrames: totalFrames
-                            )
-                        }
-                    } else if effEighthVol > 0.001 {
                         playClick(
                             to: buffer,
                             atTime: marker.time,
@@ -298,8 +250,8 @@ public final class ClickGenerator: @unchecked Sendable {
                 let beatDur = nextTime - marker.time
                 guard beatDur > 0.1 else { continue }
                 
-                if markerIs68 || markerIs34 {
-                    // 1/16 in 6/8 & 3/4 counts the midpoint "&" between beats without duplicating the 1/8 beat pulse
+                if markerIs68 {
+                    // 1/16 in 6/8 counts the midpoint "&" between beats without duplicating the 1/8 beat pulse
                     if effSixteenthVol > 0.001 {
                         let andTime = marker.time + (beatDur * 0.5)
                         if andTime < duration {
@@ -444,52 +396,6 @@ public final class ClickGenerator: @unchecked Sendable {
                         totalFrames: totalFrames
                     )
                 }
-            } else if is34 {
-                // 3/4 Playback-style divisions:
-                // Beat 1 = Accent + 1/4 (when both enabled), Beats 2 & 3 = 1/8
-                if isAccent && effAccentVol > 0.001 {
-                    playClick(
-                        to: buffer,
-                        atTime: currentTime,
-                        sampleBuffer: accentSample,
-                        soundType: soundType,
-                        frequency: accentFreq,
-                        decay: accentDecay,
-                        amplitude: 0.95 * effAccentVol * studioGain,
-                        sampleRate: sampleRate,
-                        channelCount: channelCount,
-                        totalFrames: totalFrames
-                    )
-                }
-                if beatInBar == 1 {
-                    if effQuarterVol > 0.001 {
-                        playClick(
-                            to: buffer,
-                            atTime: currentTime,
-                            sampleBuffer: quarterSample,
-                            soundType: soundType,
-                            frequency: quarterFreq,
-                            decay: quarterDecay,
-                            amplitude: 0.85 * effQuarterVol * studioGain,
-                            sampleRate: sampleRate,
-                            channelCount: channelCount,
-                            totalFrames: totalFrames
-                        )
-                    }
-                } else if effEighthVol > 0.001 {
-                    playClick(
-                        to: buffer,
-                        atTime: currentTime,
-                        sampleBuffer: eighthSample,
-                        soundType: soundType,
-                        frequency: eighthFreq,
-                        decay: quarterDecay + 20.0,
-                        amplitude: 0.70 * effEighthVol * studioGain,
-                        sampleRate: sampleRate,
-                        channelCount: channelCount,
-                        totalFrames: totalFrames
-                    )
-                }
             } else {
                 // Downbeat Accent (in addition to Quarter Note Beat when both enabled)
                 if isAccent && effAccentVol > 0.001 {
@@ -528,8 +434,8 @@ public final class ClickGenerator: @unchecked Sendable {
                 break
             }
             
-            if is68 || is34 {
-                // 1/16 in 6/8 & 3/4 counts the midpoint "&" between beats
+            if is68 {
+                // 1/16 in 6/8 counts the midpoint "&" between beats
                 if effSixteenthVol > 0.001 {
                     let andTime = currentTime + (secPerBeat * 0.5)
                     if andTime < duration {

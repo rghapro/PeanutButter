@@ -319,7 +319,7 @@ public struct MainView: View {
                                 }
                                 .buttonStyle(.plain)
                                 .padding(.trailing, 10)
-                                .padding(.bottom, metrics.collapsedEditDrawerBottomPadding)
+                                .padding(.bottom, 8)
                                 .transition(.asymmetric(
                                     insertion: .move(edge: .trailing).combined(with: .opacity),
                                     removal: .move(edge: .trailing).combined(with: .opacity)
@@ -516,8 +516,40 @@ public struct MainView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
                 .zIndex(60)
             }
+
+            if let toastMsg = engine.midiCuesAutoSaveToast, !toastMsg.isEmpty {
+                let isCloudToast = toastMsg.lowercased().contains("cloud")
+                VStack {
+                    Spacer()
+                    HStack(spacing: 7) {
+                        Image(systemName: isCloudToast ? "icloud.and.arrow.up.fill" : "checkmark.circle.fill")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(isCloudToast ? Color(red: 0.35, green: 0.78, blue: 1.0) : Color(red: 0.35, green: 0.88, blue: 0.55))
+                        Text(toastMsg)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(
+                        Capsule()
+                            .fill(Color(red: 0.11, green: 0.12, blue: 0.14).opacity(0.95))
+                            .overlay(
+                                Capsule()
+                                    .stroke(isCloudToast ? Color(red: 0.35, green: 0.78, blue: 1.0).opacity(0.45) : Color.white.opacity(0.16), lineWidth: 1)
+                            )
+                            .shadow(color: Color.black.opacity(0.45), radius: 8, x: 0, y: 3)
+                    )
+                    .padding(.bottom, engine.isEditDrawerOpen ? 56 : 18)
+                }
+                .allowsHitTesting(false)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .zIndex(61)
+            }
         }
         .animation(.easeInOut(duration: 0.2), value: statusMessage)
+        .animation(.easeInOut(duration: 0.2), value: engine.midiCuesAutoSaveToast)
         .animation(.easeInOut(duration: 0.25), value: engine.audioDeviceBannerMessage)
         .animation(.easeInOut(duration: 0.25), value: updateManager.shouldShowTopBanner)
         .onAppear {

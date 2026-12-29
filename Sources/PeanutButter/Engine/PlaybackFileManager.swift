@@ -364,7 +364,7 @@ public struct SongPackageMetadata: Codable, Sendable {
         continueClick: Bool = false,
         autoLinkDelaySeconds: TimeInterval = 0.0,
         autoLinkDelayMeasures: Int = 2,
-        continuePadKeySource: TransitionTargetSource = .nextSong,
+        continuePadKeySource: TransitionTargetSource? = nil,
         autoLinkClickTempoSource: TransitionTargetSource = .currentSong,
         cueNextSongSection: Bool = false,
         announceSongEnabled: Bool = false,
@@ -444,7 +444,7 @@ public struct SongPackageMetadata: Codable, Sendable {
         self.continueClick = continueClick
         self.autoLinkDelaySeconds = max(0.0, autoLinkDelaySeconds)
         self.autoLinkDelayMeasures = max(1, autoLinkDelayMeasures)
-        self.continuePadKeySource = continuePadKeySource
+        self.continuePadKeySource = continuePadKeySource ?? transitionType.defaultContinuePadKeySource
         self.autoLinkClickTempoSource = autoLinkClickTempoSource
         self.cueNextSongSection = cueNextSongSection
         self.announceSongEnabled = announceSongEnabled
@@ -541,7 +541,7 @@ public struct SongPackageMetadata: Codable, Sendable {
         self.continueClick = try container.decodeIfPresent(Bool.self, forKey: .continueClick) ?? false
         self.autoLinkDelaySeconds = max(0.0, try container.decodeIfPresent(TimeInterval.self, forKey: .autoLinkDelaySeconds) ?? 0.0)
         self.autoLinkDelayMeasures = max(1, try container.decodeIfPresent(Int.self, forKey: .autoLinkDelayMeasures) ?? 2)
-        self.continuePadKeySource = try container.decodeIfPresent(TransitionTargetSource.self, forKey: .continuePadKeySource) ?? .nextSong
+        self.continuePadKeySource = try container.decodeIfPresent(TransitionTargetSource.self, forKey: .continuePadKeySource) ?? self.transitionType.defaultContinuePadKeySource
         self.autoLinkClickTempoSource = try container.decodeIfPresent(TransitionTargetSource.self, forKey: .autoLinkClickTempoSource) ?? .currentSong
         self.cueNextSongSection = try container.decodeIfPresent(Bool.self, forKey: .cueNextSongSection) ?? false
         self.announceSongEnabled = try container.decodeIfPresent(Bool.self, forKey: .announceSongEnabled) ?? false

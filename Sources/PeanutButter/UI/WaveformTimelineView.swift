@@ -152,6 +152,7 @@ public struct WaveformTimelineView: View {
     @State private var editingTempoEvent: TempoChangeEvent? = nil
     @State private var tempoCurveTool: TempoCurveTool = .pointer
     @State private var tempoCurveSnapToBeat: Bool = true
+    @State private var frozenTempoCurveScale: TempoCurveScaleHelper? = nil
     
     // SMPTE Add / Edit Popover State
     @State private var isAddingSMPTECueAtPlayhead: Bool = false
@@ -533,7 +534,8 @@ public struct WaveformTimelineView: View {
                             engine: engine,
                             waveformHeight: waveformHeight,
                             tool: $tempoCurveTool,
-                            snapToBeat: $tempoCurveSnapToBeat
+                            snapToBeat: $tempoCurveSnapToBeat,
+                            frozenScale: frozenTempoCurveScale
                         )
                         .frame(width: geo.size.width, height: waveformHeight, alignment: .topLeading)
                         .zIndex(150)
@@ -1115,11 +1117,14 @@ public struct WaveformTimelineView: View {
                 waveformHeight: waveformHeight,
                 tool: tempoCurveTool,
                 snapToBeat: tempoCurveSnapToBeat,
-                editingTempoEvent: $editingTempoEvent
+                editingTempoEvent: $editingTempoEvent,
+                frozenScale: $frozenTempoCurveScale
             )
             .zIndex(85)
         } else if !engine.currentSong.tempoEvents.isEmpty {
-            let spans = engine.currentSong.resolvedTempoSpans()
+            let spans = engine.currentSong.resolvedTempoSpans().filter {
+                !$0.event.isFlatAnchor(from: $0.startBPM)
+            }
             ForEach(spans, id: \.event.id) { span in
                 let startDisp = dispForSrc(span.startTime)
                 let endDisp = dispForSrc(span.endTime)
@@ -1157,19 +1162,27 @@ public struct WaveformTimelineView: View {
                                     .onChanged { value in
                                         let rawDisp = max(0.0, TimeInterval(value.location.x / max(1.0, pixelsPerSecond)))
                                         let snapped = NSEvent.modifierFlags.contains(.option) ? rawDisp : snapTimeToBeatGrid(rawDisp)
-                                        let endSrc = max(span.event.audioTime + 0.15, engine.audioTime(forArrangementTime: snapped))
                                         var updated = span.event
-                                        updated.spanMode = .audioAnchor
-                                        updated.endAudioTime = endSrc
+                                        if span.event.rampFromPrevious {
+                                            updated.audioTime = max(span.startTime + 0.15, engine.audioTime(forArrangementTime: snapped))
+                                            updated.endAudioTime = nil
+                                        } else {
+                                            updated.spanMode = .audioAnchor
+                                            updated.endAudioTime = max(span.event.audioTime + 0.15, engine.audioTime(forArrangementTime: snapped))
+                                        }
                                         engine.updateTempoChangeEvent(updated, commit: false)
                                     }
                                     .onEnded { value in
                                         let rawDisp = max(0.0, TimeInterval(value.location.x / max(1.0, pixelsPerSecond)))
                                         let snapped = NSEvent.modifierFlags.contains(.option) ? rawDisp : snapTimeToBeatGrid(rawDisp)
-                                        let endSrc = max(span.event.audioTime + 0.15, engine.audioTime(forArrangementTime: snapped))
                                         var updated = span.event
-                                        updated.spanMode = .audioAnchor
-                                        updated.endAudioTime = endSrc
+                                        if span.event.rampFromPrevious {
+                                            updated.audioTime = max(span.startTime + 0.15, engine.audioTime(forArrangementTime: snapped))
+                                            updated.endAudioTime = nil
+                                        } else {
+                                            updated.spanMode = .audioAnchor
+                                            updated.endAudioTime = max(span.event.audioTime + 0.15, engine.audioTime(forArrangementTime: snapped))
+                                        }
                                         engine.updateTempoChangeEvent(updated, commit: true)
                                     }
                             )

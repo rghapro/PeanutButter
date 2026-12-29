@@ -53,15 +53,10 @@ struct ConsoleLayoutMetricsTests {
         #expect(ratio >= 0.50 && ratio <= 0.65)
     }
 
-    @Test func explicitModesOverrideWindowSizeAndCollapsedDrawerClearsMasterLabel() {
+    @Test func explicitModesOverrideWindowSize() {
         let size = CGSize(width: 2056, height: 1250)
         #expect(ConsoleLayoutMetrics(windowSize: size, mode: .compact).uiScale == 0.92)
         #expect(ConsoleLayoutMetrics(windowSize: size, mode: .standard).uiScale == 1.0)
         #expect(ConsoleLayoutMetrics(windowSize: size, mode: .large).uiScale == 1.25)
-
-        for mode in ConsoleUIScaleMode.allCases {
-            let m = ConsoleLayoutMetrics(windowSize: size, mode: mode)
-            #expect(m.collapsedEditDrawerBottomPadding > m.stripFooterHeight)
-        }
     }
 }

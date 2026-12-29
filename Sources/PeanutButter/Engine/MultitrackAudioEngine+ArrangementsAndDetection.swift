@@ -877,7 +877,7 @@ extension MultitrackAudioEngine {
                 }
             }
         }
-        syncCurrentSongMIDICuesToSetlist()
+        syncCurrentSongMIDICuesToSetlist(markDirtyForLibraryAutoSave: false)
         syncCurrentSongDirectionalCuesToSetlist()
         syncCurrentSongAutomationToSetlist()
     }
@@ -1202,6 +1202,32 @@ extension MultitrackAudioEngine {
         syncTempoEventsToSetlist(commit: true)
     }
 
+    @discardableResult
+    public func addTempoBreakpoint(atDisplayTime displayTime: TimeInterval, bpm: Double, snap: Bool = true) -> TempoChangeEvent {
+        let targetDisp = snap ? snapTimeToBeatGrid(displayTime) : max(0.0, displayTime)
+        let sourceTime = max(0.05, audioTime(forArrangementTime: targetDisp))
+        let clampedBPM = max(20.0, min(300.0, bpm))
+
+        currentSong.tempoEvents.removeAll { abs($0.audioTime - sourceTime) < 0.05 }
+        let event = TempoChangeEvent(
+            audioTime: sourceTime,
+            targetBPM: clampedBPM,
+            isRamp: true,
+            endAudioTime: nil,
+            spanMode: .audioAnchor,
+            rampBeats: nil,
+            lockBeatCountToAudioEnd: false,
+            curve: .linear,
+            curveTension: 0.0,
+            customPoints: [],
+            rampFromPrevious: true
+        )
+        currentSong.tempoEvents.append(event)
+        currentSong.tempoEvents.sort { $0.audioTime < $1.audioTime }
+        syncTempoEventsToSetlist(commit: true)
+        return event
+    }
+
     public func addTempoRamp(
         atDisplayTime displayTime: TimeInterval,
         targetBPM: Double,
@@ -1259,8 +1285,10 @@ extension MultitrackAudioEngine {
             normalized.endAudioTime = max(normalized.audioTime + 0.05, endT)
         }
         normalized.customPoints = normalized.customPoints.sorted { $0.normalizedTime < $1.normalizedTime }
+        isSuppressingTempoGridRebuild = true
         currentSong.tempoEvents[idx] = normalized
         currentSong.tempoEvents.sort { $0.audioTime < $1.audioTime }
+        isSuppressingTempoGridRebuild = false
         syncTempoEventsToSetlist(commit: commit)
     }
 
@@ -1382,14 +1410,20 @@ extension MultitrackAudioEngine {
     }
 
     func syncTempoEventsToSetlist(commit: Bool = true) {
-        currentSong.reconcileSectionMeasuresWithBeatGrid()
+        if commit {
+            currentSong.reconcileSectionMeasuresWithBeatGrid()
+        }
         if currentSongIndex >= 0 && currentSongIndex < currentSetlist.songs.count {
             currentSetlist.songs[currentSongIndex].tempoEvents = currentSong.tempoEvents
-            currentSetlist.songs[currentSongIndex].sections = currentSong.sections
-            currentSetlist.songs[currentSongIndex].defaultSections = currentSong.defaultSections
-            currentSetlist.songs[currentSongIndex].savedArrangements = currentSong.savedArrangements
+            if commit {
+                currentSetlist.songs[currentSongIndex].sections = currentSong.sections
+                currentSetlist.songs[currentSongIndex].defaultSections = currentSong.defaultSections
+                currentSetlist.songs[currentSongIndex].savedArrangements = currentSong.savedArrangements
+            }
         }
-        rebuildPrecomputedBeatGrid()
+        if commit {
+            rebuildPrecomputedBeatGrid()
+        }
         updateTransportPosition(to: playbackOffsetSeconds)
         if commit {
             regenerateClickTrack()
@@ -1432,7 +1466,9 @@ extension MultitrackAudioEngine {
         targetSections: [SongSection],
         bpm: Double = 120.0,
         timeSignatureNumerator: Int = 4,
-        timeSignatureDenominator: Int = 4
+        timeSignatureDenominator: Int = 4,
+        allowNameOnlyFallback: Bool = true,
+        preserveCutSectionLeadIns: Bool = true
     ) -> ([MIDICue], [DirectionalCue], [AutomationPoint]) {
         var projectedMidi: [MIDICue] = []
         var projectedDir: [DirectionalCue] = []
@@ -1444,12 +1480,13 @@ extension MultitrackAudioEngine {
         var matchedSourceIndices: [Int?] = Array(repeating: nil, count: targetSections.count)
         
         for (tIdx, targetSec) in targetSections.enumerated() {
-            guard let matchedSourceIdx = sourceSections.firstIndex(where: { $0.id == targetSec.id }) ??
-                    sourceSections.firstIndex(where: {
-                        $0.name.lowercased() == targetSec.name.lowercased() &&
-                        abs($0.baseAudioStartTime - targetSec.baseAudioStartTime) < 0.1
-                    }) ??
-                    sourceSections.firstIndex(where: { $0.name.lowercased() == targetSec.name.lowercased() }) else {
+            let matchedIdx: Int? = sourceSections.firstIndex(where: { $0.id == targetSec.id }) ??
+                sourceSections.firstIndex(where: {
+                    $0.name.lowercased() == targetSec.name.lowercased() &&
+                    abs($0.baseAudioStartTime - targetSec.baseAudioStartTime) < 0.1
+                }) ??
+                (allowNameOnlyFallback ? sourceSections.firstIndex(where: { $0.name.lowercased() == targetSec.name.lowercased() }) : nil)
+            guard let matchedSourceIdx = matchedIdx else {
                 continue
             }
             matchedSourceIndices[tIdx] = matchedSourceIdx
@@ -1544,38 +1581,40 @@ extension MultitrackAudioEngine {
         }
 
         // Preserve 1-bar lead-in MIDI cues when a kept section's preceding section was cut or replaced
-        for tIdx in 1..<targetSections.count {
-            guard let matchedSourceIdx = matchedSourceIndices[tIdx], matchedSourceIdx > 0 else { continue }
-            let targetSec = targetSections[tIdx]
-            let matchedSource = sourceSections[matchedSourceIdx]
-            let prevSource = sourceSections[matchedSourceIdx - 1]
-            let prevTarget = targetSections[tIdx - 1]
-            guard abs(prevSource.baseAudioStartTime - prevTarget.baseAudioStartTime) >= 0.1 else { continue }
+        if preserveCutSectionLeadIns {
+            for tIdx in 1..<targetSections.count {
+                guard let matchedSourceIdx = matchedSourceIndices[tIdx], matchedSourceIdx > 0 else { continue }
+                let targetSec = targetSections[tIdx]
+                let matchedSource = sourceSections[matchedSourceIdx]
+                let prevSource = sourceSections[matchedSourceIdx - 1]
+                let prevTarget = targetSections[tIdx - 1]
+                guard abs(prevSource.baseAudioStartTime - prevTarget.baseAudioStartTime) >= 0.1 else { continue }
 
-            for cue in sourceMidi {
-                if cue.time >= matchedSource.startTime - secPerBar - 0.01 &&
-                   cue.time < matchedSource.startTime - 0.01 {
-                    let lead = matchedSource.startTime - cue.time
-                    let targetTime = targetSec.startTime - lead
-                    guard targetTime >= prevTarget.startTime - 0.01 else { continue }
-                    let alreadyPresent = projectedMidi.contains { existing in
-                        abs(existing.time - targetTime) < 0.05 &&
-                        existing.bus == cue.bus &&
-                        existing.primaryValue == cue.primaryValue &&
-                        existing.secondaryValue == cue.secondaryValue
-                    }
-                    if !alreadyPresent {
-                        projectedMidi.append(MIDICue(
-                            id: UUID(),
-                            time: targetTime,
-                            sectionId: prevTarget.id,
-                            bus: cue.bus,
-                            messageType: cue.messageType,
-                            primaryValue: cue.primaryValue,
-                            secondaryValue: cue.secondaryValue,
-                            disableLoop: cue.disableLoop,
-                            cueDescription: cue.cueDescription
-                        ))
+                for cue in sourceMidi {
+                    if cue.time >= matchedSource.startTime - secPerBar - 0.01 &&
+                       cue.time < matchedSource.startTime - 0.01 {
+                        let lead = matchedSource.startTime - cue.time
+                        let targetTime = targetSec.startTime - lead
+                        guard targetTime >= prevTarget.startTime - 0.01 else { continue }
+                        let alreadyPresent = projectedMidi.contains { existing in
+                            abs(existing.time - targetTime) < 0.05 &&
+                            existing.bus == cue.bus &&
+                            existing.primaryValue == cue.primaryValue &&
+                            existing.secondaryValue == cue.secondaryValue
+                        }
+                        if !alreadyPresent {
+                            projectedMidi.append(MIDICue(
+                                id: UUID(),
+                                time: targetTime,
+                                sectionId: prevTarget.id,
+                                bus: cue.bus,
+                                messageType: cue.messageType,
+                                primaryValue: cue.primaryValue,
+                                secondaryValue: cue.secondaryValue,
+                                disableLoop: cue.disableLoop,
+                                cueDescription: cue.cueDescription
+                            ))
+                        }
                     }
                 }
             }
@@ -1585,6 +1624,155 @@ extension MultitrackAudioEngine {
         projectedDir.sort { $0.time < $1.time }
         projectedAuto.sort { $0.time < $1.time }
         return (projectedMidi, projectedDir, projectedAuto)
+    }
+
+    internal func sectionsMatchLayout(_ lhs: [SongSection], _ rhs: [SongSection]) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        return zip(lhs, rhs).allSatisfy { a, b in
+            a.name.lowercased() == b.name.lowercased() &&
+            abs(a.baseAudioStartTime - b.baseAudioStartTime) < 0.1 &&
+            abs(a.duration - b.duration) < 0.05 &&
+            a.isTrimmed == b.isTrimmed
+        }
+    }
+
+    internal func projectedDefaultMIDICuesForLibraryMaster(
+        from sourceSections: [SongSection],
+        sourceMidiCues: [MIDICue],
+        onto defaultSections: [SongSection],
+        preservingExistingDefaultCues existingDefaultCues: [MIDICue],
+        bpm: Double,
+        timeSignatureNumerator: Int,
+        timeSignatureDenominator: Int
+    ) -> [MIDICue] {
+        if defaultSections.isEmpty || sectionsMatchLayout(sourceSections, defaultSections) {
+            return sourceMidiCues.map { cue in
+                let matchedIdx: Int? = {
+                    if let secId = cue.sectionId,
+                       let srcIdx = sourceSections.firstIndex(where: { $0.id == secId }),
+                       srcIdx < defaultSections.count {
+                        return srcIdx
+                    }
+                    return defaultSections.firstIndex(where: {
+                        cue.time >= $0.startTime - 0.015 && cue.time < $0.endTime - 0.015
+                    }) ?? defaultSections.lastIndex(where: { cue.time >= $0.startTime - 0.015 })
+                }()
+                let mappedSecId = matchedIdx.map { defaultSections[$0].id } ?? cue.sectionId
+                return MIDICue(
+                    id: cue.id,
+                    time: cue.time,
+                    sectionId: mappedSecId,
+                    bus: cue.bus,
+                    messageType: cue.messageType,
+                    primaryValue: cue.primaryValue,
+                    secondaryValue: cue.secondaryValue,
+                    disableLoop: cue.disableLoop,
+                    cueDescription: cue.cueDescription
+                )
+            }
+            .sorted { $0.time < $1.time }
+        }
+
+        var projected = projectCuesOntoSections(
+            sourceSections: sourceSections,
+            sourceMidi: sourceMidiCues,
+            sourceDirectional: [],
+            sourceAutomation: [],
+            targetSections: defaultSections,
+            bpm: bpm,
+            timeSignatureNumerator: timeSignatureNumerator,
+            timeSignatureDenominator: timeSignatureDenominator,
+            allowNameOnlyFallback: false,
+            preserveCutSectionLeadIns: false
+        ).0
+
+        let validDefaultIds = Set(defaultSections.map(\.id))
+        for defaultSec in defaultSections {
+            let hasSourceMatch = sourceSections.contains {
+                $0.id == defaultSec.id ||
+                ($0.name.lowercased() == defaultSec.name.lowercased() &&
+                 abs($0.baseAudioStartTime - defaultSec.baseAudioStartTime) < 0.1)
+            }
+            guard !hasSourceMatch else { continue }
+            for cue in existingDefaultCues {
+                let hasValidTag = cue.sectionId.map { validDefaultIds.contains($0) } ?? false
+                let belongsToRemoved = cue.sectionId == defaultSec.id ||
+                    (!hasValidTag && cue.time >= defaultSec.startTime - 0.005 && cue.time < defaultSec.endTime - 0.005)
+                guard belongsToRemoved else { continue }
+                projected.append(MIDICue(
+                    id: UUID(),
+                    time: cue.time,
+                    sectionId: defaultSec.id,
+                    bus: cue.bus,
+                    messageType: cue.messageType,
+                    primaryValue: cue.primaryValue,
+                    secondaryValue: cue.secondaryValue,
+                    disableLoop: cue.disableLoop,
+                    cueDescription: cue.cueDescription
+                ))
+            }
+        }
+
+        projected.sort { $0.time < $1.time }
+        return projected
+    }
+
+    internal func resolvedLibraryDefaultMIDICues(from meta: SongPackageMetadata) -> [MIDICue] {
+        let libDefaultSections = !meta.defaultSections.isEmpty ? meta.defaultSections : meta.sections
+        if let def = meta.defaultMidiCues, !def.isEmpty {
+            return def
+        }
+        if meta.midiCues.isEmpty {
+            return []
+        }
+
+        let bpm = meta.originalBPM > 0 ? meta.originalBPM : meta.bpm
+
+        if meta.defaultMidiCues == nil {
+            if let activeId = meta.activeArrangementId,
+               let arr = meta.savedArrangements.first(where: { $0.id == activeId }),
+               !sectionsMatchLayout(arr.sections, libDefaultSections) {
+                return projectCuesOntoSections(
+                    sourceSections: arr.sections,
+                    sourceMidi: meta.midiCues,
+                    sourceDirectional: [],
+                    sourceAutomation: [],
+                    targetSections: libDefaultSections,
+                    bpm: bpm,
+                    timeSignatureNumerator: meta.timeSignatureNumerator,
+                    timeSignatureDenominator: meta.timeSignatureDenominator,
+                    allowNameOnlyFallback: false,
+                    preserveCutSectionLeadIns: false
+                ).0
+            }
+            return meta.midiCues
+        }
+
+        // Recovery for previously corrupted packages where defaultMidiCues == [] and midiCues holds a custom arrangement's cues
+        let sortedMetaMidi = meta.midiCues.sorted { $0.time < $1.time }
+        for arr in meta.savedArrangements where !sectionsMatchLayout(arr.sections, libDefaultSections) {
+            guard arr.midiCues.count == sortedMetaMidi.count else { continue }
+            let sortedArrMidi = arr.midiCues.sorted { $0.time < $1.time }
+            let cuesMatch = zip(sortedArrMidi, sortedMetaMidi).allSatisfy { a, b in
+                abs(a.time - b.time) < 0.05 &&
+                a.bus == b.bus &&
+                a.primaryValue == b.primaryValue &&
+                a.secondaryValue == b.secondaryValue
+            }
+            if cuesMatch {
+                return projectedDefaultMIDICuesForLibraryMaster(
+                    from: arr.sections,
+                    sourceMidiCues: arr.midiCues,
+                    onto: libDefaultSections,
+                    preservingExistingDefaultCues: [],
+                    bpm: bpm,
+                    timeSignatureNumerator: meta.timeSignatureNumerator,
+                    timeSignatureDenominator: meta.timeSignatureDenominator
+                )
+            }
+        }
+
+        return meta.midiCues
     }
     
     // MARK: - Full-State Arrangement Snapshot Helpers
@@ -2291,41 +2479,6 @@ extension MultitrackAudioEngine {
                                 song.savedArrangements[existingIdx].padTransitionState = pt
                                 changed = true
                             }
-                            if !libArr.midiCues.isEmpty {
-                                let targetSections = song.savedArrangements[existingIdx].sections
-                                var addedMidi = false
-                                for cue in libArr.midiCues {
-                                    let alreadyPresent = song.savedArrangements[existingIdx].midiCues.contains { ex in
-                                        abs(ex.time - cue.time) < 0.05 &&
-                                        ex.bus == cue.bus &&
-                                        ex.primaryValue == cue.primaryValue &&
-                                        ex.secondaryValue == cue.secondaryValue
-                                    }
-                                    guard !alreadyPresent else { continue }
-                                    let secId = targetSections.first(where: {
-                                        cue.time >= $0.startTime - 0.015 && cue.time < $0.endTime - 0.015
-                                    })?.id ?? targetSections.last(where: { cue.time >= $0.startTime - 0.015 })?.id
-                                    song.savedArrangements[existingIdx].midiCues.append(MIDICue(
-                                        id: UUID(),
-                                        time: cue.time,
-                                        sectionId: secId,
-                                        bus: cue.bus,
-                                        messageType: cue.messageType,
-                                        primaryValue: cue.primaryValue,
-                                        secondaryValue: cue.secondaryValue,
-                                        disableLoop: cue.disableLoop,
-                                        cueDescription: cue.cueDescription
-                                    ))
-                                    addedMidi = true
-                                }
-                                if addedMidi {
-                                    song.savedArrangements[existingIdx].midiCues.sort { $0.time < $1.time }
-                                    if libArr.usesCustomMIDICues {
-                                        song.savedArrangements[existingIdx].hasCustomMIDICues = true
-                                    }
-                                    changed = true
-                                }
-                            }
                             if !(libArr.trackMixStates ?? []).isEmpty &&
                                libArr.sections.count == song.savedArrangements[existingIdx].sections.count {
                                 for sIdx in song.savedArrangements[existingIdx].sections.indices {
@@ -2560,7 +2713,7 @@ extension MultitrackAudioEngine {
         return nil
     }
 
-    private func midiCuesDifferFromProjectedDefault(for song: Song, targetSections: [SongSection]) -> Bool {
+    internal func midiCuesDifferFromProjectedDefault(for song: Song, targetSections: [SongSection]) -> Bool {
         let sourceSections = !song.defaultSections.isEmpty ? song.defaultSections : song.sections
         let sourceMidi = !song.defaultMidiCues.isEmpty ? song.defaultMidiCues : song.midiCues
         let projected = projectCuesOntoSections(

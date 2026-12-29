@@ -1700,6 +1700,93 @@ struct RemoteAndGuideEnhancementsTests {
 
     @Test
     @MainActor
+    func dawBreakpointTempoRampsAndLegacyCodableCompatibility() throws {
+        // 1. Single breakpoint ramps smoothly from 0:00 at base BPM
+        let pt1 = TempoChangeEvent(
+            audioTime: 10.0,
+            targetBPM: 60.0,
+            isRamp: true,
+            spanMode: .audioAnchor,
+            lockBeatCountToAudioEnd: false,
+            rampFromPrevious: true
+        )
+        let singleSong = Song(
+            title: "Ramp From Start",
+            artist: "Band",
+            bpm: 76.0,
+            musicalKey: "Eb",
+            tempoEvents: [pt1]
+        )
+        let singleSpan = try #require(singleSong.resolvedTempoSpans().first)
+        #expect(abs(singleSpan.startTime - 0.0) < 0.001)
+        #expect(abs(singleSpan.endTime - 10.0) < 0.001)
+        #expect(abs(singleSpan.startBPM - 76.0) < 0.001)
+        #expect(abs(singleSpan.endBPM - 60.0) < 0.001)
+        #expect(abs(singleSong.evaluateBPM(atSourceTime: 0.0) - 76.0) < 0.05)
+        #expect(abs(singleSong.evaluateBPM(atSourceTime: 5.0) - 68.0) < 0.05)
+        #expect(abs(singleSong.evaluateBPM(atSourceTime: 10.0) - 60.0) < 0.05)
+        #expect(abs(singleSong.evaluateBPM(atSourceTime: 15.0) - 60.0) < 0.05)
+
+        // 2. Two breakpoints: flat anchor + smooth connecting ramp; dragging Point 2 moves line live
+        let engine = MultitrackAudioEngine()
+        engine.cancelAllSessionBackgroundTasks()
+        defer { engine.clearAllTracks() }
+
+        let baseSong = Song(title: "Two Point Ramp", artist: "Band", bpm: 76.0, musicalKey: "Eb")
+        engine.currentSetlist = Setlist(name: "BP Set", songs: [baseSong])
+        engine.currentSongIndex = 0
+        engine.loadSong(baseSong)
+
+        let anchor = engine.addTempoBreakpoint(atDisplayTime: 10.0, bpm: 76.0, snap: false)
+        var target = engine.addTempoBreakpoint(atDisplayTime: 16.0, bpm: 60.0, snap: false)
+        let spans2 = engine.currentSong.resolvedTempoSpans()
+        #expect(spans2.count == 2)
+        #expect(spans2[0].event.isFlatAnchor(from: spans2[0].startBPM) == true)
+        #expect(abs(spans2[1].startTime - 10.0) < 0.001)
+        #expect(abs(spans2[1].endTime - 16.0) < 0.001)
+        #expect(abs(engine.currentSong.evaluateBPM(atSourceTime: 13.0) - 68.0) < 0.05)
+
+        let gridVersionBeforeDrag = engine.beatGridVersion
+        target.targetBPM = 92.0
+        engine.updateTempoChangeEvent(target, commit: false)
+        #expect(abs(engine.currentSong.evaluateBPM(atSourceTime: 13.0) - 84.0) < 0.05)
+        #expect(engine.beatGridVersion == gridVersionBeforeDrag)
+
+        target.targetBPM = 84.0
+        engine.updateTempoChangeEvent(target, commit: true)
+        #expect(abs(engine.currentSong.evaluateBPM(atSourceTime: 13.0) - 80.0) < 0.05)
+        #expect(engine.beatGridVersion > gridVersionBeforeDrag)
+
+        // 3. Inserting a 3rd point splits the ramp; deleting it reconnects smoothly
+        let mid = engine.addTempoBreakpoint(atDisplayTime: 13.0, bpm: 64.0, snap: false)
+        let spans3 = engine.currentSong.resolvedTempoSpans()
+        #expect(spans3.count == 3)
+        #expect(abs(spans3[1].startTime - 10.0) < 0.001)
+        #expect(abs(spans3[1].endTime - 13.0) < 0.001)
+        #expect(abs(spans3[2].startTime - 13.0) < 0.001)
+        #expect(abs(spans3[2].endTime - 16.0) < 0.001)
+        #expect(abs(engine.currentSong.evaluateBPM(atSourceTime: 11.5) - 70.0) < 0.05)
+        #expect(abs(engine.currentSong.evaluateBPM(atSourceTime: 14.5) - 74.0) < 0.05)
+
+        engine.removeTempoChangeEvent(id: mid.id)
+        #expect(engine.currentSong.resolvedTempoSpans().count == 2)
+        #expect(abs(engine.currentSong.evaluateBPM(atSourceTime: 13.0) - 80.0) < 0.05)
+        #expect(anchor.rampFromPrevious == true)
+
+        // 4. Codable round-trip preserves rampFromPrevious, legacy JSON defaults to false
+        let encoded = try JSONEncoder().encode(pt1)
+        let decoded = try JSONDecoder().decode(TempoChangeEvent.self, from: encoded)
+        #expect(decoded.rampFromPrevious == true)
+
+        let legacyJSON = """
+        {"id":"11111111-1111-1111-1111-111111111111","audioTime":4.0,"targetBPM":90.0,"isRamp":false,"spanMode":"Bars / Beats","lockBeatCountToAudioEnd":true,"curve":"Linear","curveTension":0.0,"customPoints":[]}
+        """.data(using: .utf8)!
+        let legacyDecoded = try JSONDecoder().decode(TempoChangeEvent.self, from: legacyJSON)
+        #expect(legacyDecoded.rampFromPrevious == false)
+    }
+
+    @Test
+    @MainActor
     func threeFourClickDivisionsAndDoneClosesTempoCurve() async throws {
         // 1. Clicking top-right DONE (toggleEditDrawer -> closeEditMode) closes the Draw Tempo Curve overlay
         let engine = MultitrackAudioEngine()
@@ -1734,7 +1821,7 @@ struct RemoteAndGuideEnhancementsTests {
         }
 
         // 3. Fixed BPM Grid in 3/4 (120 BPM -> beats at 0.0, 0.5, 1.0 | 1.5, 2.0, 2.5):
-        // Beat 1 = 1/4 (+ Accent), Beats 2 & 3 = 1/8
+        // Standard simple meter: Beats 1, 2, 3 = 1/4 (+ Accent on 1), "&" = 1/8, "e"/"a" = 1/16
         let qOnly34 = try #require(gen.generateClickBuffer(
             bpm: 120.0,
             timeSignatureNumerator: 3,
@@ -1749,11 +1836,11 @@ struct RemoteAndGuideEnhancementsTests {
             format: fmt
         ))
         #expect(peakAmp(in: qOnly34, around: 0.0) > 0.05)
-        #expect(peakAmp(in: qOnly34, around: 0.5) < 0.001)
-        #expect(peakAmp(in: qOnly34, around: 1.0) < 0.001)
+        #expect(peakAmp(in: qOnly34, around: 0.5) > 0.05)
+        #expect(peakAmp(in: qOnly34, around: 1.0) > 0.05)
         #expect(peakAmp(in: qOnly34, around: 1.5) > 0.05)
-        #expect(peakAmp(in: qOnly34, around: 2.0) < 0.001)
-        #expect(peakAmp(in: qOnly34, around: 2.5) < 0.001)
+        #expect(peakAmp(in: qOnly34, around: 2.0) > 0.05)
+        #expect(peakAmp(in: qOnly34, around: 2.5) > 0.05)
 
         let eOnly34 = try #require(gen.generateClickBuffer(
             bpm: 120.0,
@@ -1769,14 +1856,16 @@ struct RemoteAndGuideEnhancementsTests {
             format: fmt
         ))
         #expect(peakAmp(in: eOnly34, around: 0.0) < 0.001)
-        #expect(peakAmp(in: eOnly34, around: 0.25) < 0.001)
-        #expect(peakAmp(in: eOnly34, around: 0.5) > 0.05)
-        #expect(peakAmp(in: eOnly34, around: 0.75) < 0.001)
-        #expect(peakAmp(in: eOnly34, around: 1.0) > 0.05)
-        #expect(peakAmp(in: eOnly34, around: 1.25) < 0.001)
+        #expect(peakAmp(in: eOnly34, around: 0.25) > 0.05)
+        #expect(peakAmp(in: eOnly34, around: 0.5) < 0.001)
+        #expect(peakAmp(in: eOnly34, around: 0.75) > 0.05)
+        #expect(peakAmp(in: eOnly34, around: 1.0) < 0.001)
+        #expect(peakAmp(in: eOnly34, around: 1.25) > 0.05)
         #expect(peakAmp(in: eOnly34, around: 1.5) < 0.001)
-        #expect(peakAmp(in: eOnly34, around: 2.0) > 0.05)
-        #expect(peakAmp(in: eOnly34, around: 2.5) > 0.05)
+        #expect(peakAmp(in: eOnly34, around: 2.0) < 0.001)
+        #expect(peakAmp(in: eOnly34, around: 2.25) > 0.05)
+        #expect(peakAmp(in: eOnly34, around: 2.5) < 0.001)
+        #expect(peakAmp(in: eOnly34, around: 2.75) > 0.05)
 
         let sOnly34 = try #require(gen.generateClickBuffer(
             bpm: 120.0,
@@ -1793,11 +1882,17 @@ struct RemoteAndGuideEnhancementsTests {
             format: fmt
         ))
         #expect(peakAmp(in: sOnly34, around: 0.0) < 0.001)
-        #expect(peakAmp(in: sOnly34, around: 0.25) > 0.05)
+        #expect(peakAmp(in: sOnly34, around: 0.125) > 0.05)
+        #expect(peakAmp(in: sOnly34, around: 0.25) < 0.001)
+        #expect(peakAmp(in: sOnly34, around: 0.375) > 0.05)
         #expect(peakAmp(in: sOnly34, around: 0.5) < 0.001)
-        #expect(peakAmp(in: sOnly34, around: 0.75) > 0.05)
+        #expect(peakAmp(in: sOnly34, around: 0.625) > 0.05)
+        #expect(peakAmp(in: sOnly34, around: 0.75) < 0.001)
+        #expect(peakAmp(in: sOnly34, around: 0.875) > 0.05)
         #expect(peakAmp(in: sOnly34, around: 1.0) < 0.001)
-        #expect(peakAmp(in: sOnly34, around: 1.25) > 0.05)
+        #expect(peakAmp(in: sOnly34, around: 1.125) > 0.05)
+        #expect(peakAmp(in: sOnly34, around: 1.25) < 0.001)
+        #expect(peakAmp(in: sOnly34, around: 1.375) > 0.05)
 
         // 4. Dynamic beatGrid with mid-song 4/4 -> 3/4 switch at 2.0s (Bar 2)
         let modMeterSong = Song(
@@ -1831,10 +1926,10 @@ struct RemoteAndGuideEnhancementsTests {
         ))
         // Bar 1 (4/4): beat 2 at 0.5s uses 1/4 click
         #expect(peakAmp(in: dynQ, around: 0.5) > 0.05)
-        // Bar 2 (3/4): beat 1 at 2.0s uses 1/4 click, beats 2 & 3 at 2.5s & 3.0s do not
+        // Bar 2 (3/4): beats 1, 2, & 3 at 2.0s, 2.5s, 3.0s all use 1/4 click
         #expect(peakAmp(in: dynQ, around: 2.0) > 0.05)
-        #expect(peakAmp(in: dynQ, around: 2.5) < 0.001)
-        #expect(peakAmp(in: dynQ, around: 3.0) < 0.001)
+        #expect(peakAmp(in: dynQ, around: 2.5) > 0.05)
+        #expect(peakAmp(in: dynQ, around: 3.0) > 0.05)
 
         let dynE = try #require(gen.generateClickBuffer(
             bpm: 120.0,
@@ -1850,12 +1945,12 @@ struct RemoteAndGuideEnhancementsTests {
             format: fmt
         ))
         #expect(peakAmp(in: dynE, around: 2.0) < 0.001)
-        #expect(peakAmp(in: dynE, around: 2.25) < 0.001)
-        #expect(peakAmp(in: dynE, around: 2.5) > 0.05)
-        #expect(peakAmp(in: dynE, around: 2.75) < 0.001)
-        #expect(peakAmp(in: dynE, around: 3.0) > 0.05)
+        #expect(peakAmp(in: dynE, around: 2.25) > 0.05)
+        #expect(peakAmp(in: dynE, around: 2.5) < 0.001)
+        #expect(peakAmp(in: dynE, around: 2.75) > 0.05)
+        #expect(peakAmp(in: dynE, around: 3.0) < 0.001)
 
-        // 5. One-bar loop buffer (Continue Click) in 3/4 follows Beat 1 = 1/4, Beats 2 & 3 = 1/8
+        // 5. One-bar loop buffer (Continue Click) in 3/4 follows Beats 1, 2, 3 = 1/4, "&" = 1/8
         let loopQ = try #require(gen.generateOneBarLoopBuffer(
             bpm: 120.0,
             timeSignatureNumerator: 3,
@@ -1868,8 +1963,8 @@ struct RemoteAndGuideEnhancementsTests {
             format: fmt
         ))
         #expect(peakAmp(in: loopQ, around: 0.0) > 0.05)
-        #expect(peakAmp(in: loopQ, around: 0.5) < 0.001)
-        #expect(peakAmp(in: loopQ, around: 1.0) < 0.001)
+        #expect(peakAmp(in: loopQ, around: 0.5) > 0.05)
+        #expect(peakAmp(in: loopQ, around: 1.0) > 0.05)
 
         let loopE = try #require(gen.generateOneBarLoopBuffer(
             bpm: 120.0,
@@ -1883,8 +1978,140 @@ struct RemoteAndGuideEnhancementsTests {
             format: fmt
         ))
         #expect(peakAmp(in: loopE, around: 0.0) < 0.001)
-        #expect(peakAmp(in: loopE, around: 0.5) > 0.05)
-        #expect(peakAmp(in: loopE, around: 1.0) > 0.05)
+        #expect(peakAmp(in: loopE, around: 0.25) > 0.05)
+        #expect(peakAmp(in: loopE, around: 0.5) < 0.001)
+        #expect(peakAmp(in: loopE, around: 0.75) > 0.05)
+        #expect(peakAmp(in: loopE, around: 1.0) < 0.001)
+        #expect(peakAmp(in: loopE, around: 1.25) > 0.05)
+
+        // 6. Click subdivision VU meters accurately match 6/8 and 3/4 (used by Continue Click and live playback)
+        let m68b1 = MultitrackAudioEngine.clickSubdivisionMeterLevels(
+            beatIndexInBar: 0, beatPhase: 0.01, beatSec: 0.35,
+            timeSignatureNumerator: 6, timeSignatureDenominator: 8, isOnEndingDownbeat: false,
+            accentEnabled: true, accentVolume: 0.9, quarterEnabled: true, quarterVolume: 0.8,
+            eighthEnabled: true, eighthVolume: 0.6, sixteenthEnabled: true, sixteenthVolume: 0.5
+        )
+        #expect(m68b1.accent > 0.8)
+        #expect(m68b1.quarter > 0.7)
+        #expect(m68b1.eighth == 0.0)
+        #expect(m68b1.sixteenth == 0.0)
+
+        let m68b2 = MultitrackAudioEngine.clickSubdivisionMeterLevels(
+            beatIndexInBar: 1, beatPhase: 0.01, beatSec: 0.35,
+            timeSignatureNumerator: 6, timeSignatureDenominator: 8, isOnEndingDownbeat: false,
+            accentEnabled: true, accentVolume: 0.9, quarterEnabled: true, quarterVolume: 0.8,
+            eighthEnabled: true, eighthVolume: 0.6, sixteenthEnabled: true, sixteenthVolume: 0.5
+        )
+        #expect(m68b2.accent == 0.0)
+        #expect(m68b2.quarter == 0.0)
+        #expect(m68b2.eighth > 0.5)
+        #expect(m68b2.sixteenth == 0.0)
+
+        let m68b4 = MultitrackAudioEngine.clickSubdivisionMeterLevels(
+            beatIndexInBar: 3, beatPhase: 0.01, beatSec: 0.35,
+            timeSignatureNumerator: 6, timeSignatureDenominator: 8, isOnEndingDownbeat: false,
+            accentEnabled: true, accentVolume: 0.9, quarterEnabled: true, quarterVolume: 0.8,
+            eighthEnabled: true, eighthVolume: 0.6, sixteenthEnabled: true, sixteenthVolume: 0.5
+        )
+        #expect(m68b4.accent == 0.0)
+        #expect(m68b4.quarter > 0.7)
+        #expect(m68b4.eighth == 0.0)
+
+        let m68And = MultitrackAudioEngine.clickSubdivisionMeterLevels(
+            beatIndexInBar: 1, beatPhase: 0.51, beatSec: 0.35,
+            timeSignatureNumerator: 6, timeSignatureDenominator: 8, isOnEndingDownbeat: false,
+            accentEnabled: true, accentVolume: 0.9, quarterEnabled: true, quarterVolume: 0.8,
+            eighthEnabled: true, eighthVolume: 0.6, sixteenthEnabled: true, sixteenthVolume: 0.5
+        )
+        #expect(m68And.sixteenth > 0.4)
+
+        let m34b2 = MultitrackAudioEngine.clickSubdivisionMeterLevels(
+            beatIndexInBar: 1, beatPhase: 0.01, beatSec: 0.5,
+            timeSignatureNumerator: 3, timeSignatureDenominator: 4, isOnEndingDownbeat: false,
+            accentEnabled: true, accentVolume: 0.9, quarterEnabled: true, quarterVolume: 0.8,
+            eighthEnabled: true, eighthVolume: 0.6, sixteenthEnabled: true, sixteenthVolume: 0.5
+        )
+        #expect(m34b2.accent == 0.0)
+        #expect(m34b2.quarter > 0.7)
+        #expect(m34b2.eighth == 0.0)
+        #expect(m34b2.sixteenth == 0.0)
+
+        let m34And = MultitrackAudioEngine.clickSubdivisionMeterLevels(
+            beatIndexInBar: 1, beatPhase: 0.51, beatSec: 0.5,
+            timeSignatureNumerator: 3, timeSignatureDenominator: 4, isOnEndingDownbeat: false,
+            accentEnabled: true, accentVolume: 0.9, quarterEnabled: true, quarterVolume: 0.8,
+            eighthEnabled: true, eighthVolume: 0.6, sixteenthEnabled: true, sixteenthVolume: 0.5
+        )
+        #expect(m34And.quarter == 0.0)
+        #expect(m34And.eighth > 0.5)
+        #expect(m34And.sixteenth == 0.0)
+
+        let m34e = MultitrackAudioEngine.clickSubdivisionMeterLevels(
+            beatIndexInBar: 1, beatPhase: 0.26, beatSec: 0.5,
+            timeSignatureNumerator: 3, timeSignatureDenominator: 4, isOnEndingDownbeat: false,
+            accentEnabled: true, accentVolume: 0.9, quarterEnabled: true, quarterVolume: 0.8,
+            eighthEnabled: true, eighthVolume: 0.6, sixteenthEnabled: true, sixteenthVolume: 0.5
+        )
+        #expect(m34e.sixteenth > 0.4)
+
+        let m34a = MultitrackAudioEngine.clickSubdivisionMeterLevels(
+            beatIndexInBar: 1, beatPhase: 0.76, beatSec: 0.5,
+            timeSignatureNumerator: 3, timeSignatureDenominator: 4, isOnEndingDownbeat: false,
+            accentEnabled: true, accentVolume: 0.9, quarterEnabled: true, quarterVolume: 0.8,
+            eighthEnabled: true, eighthVolume: 0.6, sixteenthEnabled: true, sixteenthVolume: 0.5
+        )
+        #expect(m34a.sixteenth > 0.4)
+
+        // 7. Two-bar Guide count-in: 3/4 speaks "1, 2, 3" on Bar 1; 6/8 keeps "1 ... 2 ..." on beats 1 & 4
+        func guidePeakAmp(in buf: AVAudioPCMBuffer, around t: TimeInterval, windowSec: TimeInterval) -> Float {
+            guard let ch0 = buf.floatChannelData?[0], buf.frameLength > 0 else { return 0 }
+            let center = Int(round(t * sr))
+            let lo = max(0, center - Int(0.02 * sr))
+            let hi = min(Int(buf.frameLength) - 1, center + Int(windowSec * sr))
+            guard lo <= hi else { return 0 }
+            var m: Float = 0
+            for i in lo...hi {
+                let v = abs(ch0[i])
+                if v > m { m = v }
+            }
+            return m
+        }
+
+        let guideGen = GuideAudioGenerator.shared
+        let voice = GuideVoice.defaultVoice
+        let guide34 = try #require(guideGen.generateGuideBuffer(
+            sections: [
+                SongSection(name: "Count In", startTime: 0.0, duration: 4.0),
+                SongSection(name: "Intro", startTime: 4.0, duration: 2.0)
+            ],
+            bpm: 90.0,
+            timeSignatureNumerator: 3,
+            timeSignatureDenominator: 4,
+            duration: 6.0,
+            voice: voice,
+            format: fmt
+        ))
+        // 90 BPM in 3/4 -> beat = 0.6667s, Bar 1 beats at 0.0, 0.6667, 1.3333
+        #expect(guidePeakAmp(in: guide34, around: 0.0, windowSec: 0.15) > 0.02)
+        #expect(guidePeakAmp(in: guide34, around: 0.6667, windowSec: 0.15) > 0.02)
+        #expect(guidePeakAmp(in: guide34, around: 1.3333, windowSec: 0.15) > 0.02)
+
+        let guide68 = try #require(guideGen.generateGuideBuffer(
+            sections: [
+                SongSection(name: "Count In", startTime: 0.0, duration: 4.5),
+                SongSection(name: "Intro", startTime: 4.5, duration: 1.5)
+            ],
+            bpm: 80.0,
+            timeSignatureNumerator: 6,
+            timeSignatureDenominator: 8,
+            duration: 6.0,
+            voice: voice,
+            format: fmt
+        ))
+        // 80 BPM in 6/8 -> beat = 0.375s, Bar 1 beats: 1 at 0.0, 2 at 0.375, 3 at 0.75, 4 at 1.125
+        #expect(guidePeakAmp(in: guide68, around: 0.0, windowSec: 0.12) > 0.02)
+        #expect(guidePeakAmp(in: guide68, around: 1.125, windowSec: 0.12) > 0.02)
+        #expect(guidePeakAmp(in: guide68, around: 0.75, windowSec: 0.05) < 0.005)
     }
 
     @Test
