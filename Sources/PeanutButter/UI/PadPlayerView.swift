@@ -10,8 +10,7 @@ public struct PadPlayerView: View {
     
     @State private var isPadsPopoverPresented: Bool = false
     @State private var isUploadingPad: Bool = false
-    @State private var didCommandResetPadFader: Bool = false
-    @State private var isNormalDragPadFader: Bool = false
+    @State private var padFaderDragState = VerticalFaderDragState()
     
     // Key layout order matching MultiTracks Playback exactly (2 rows x 6 columns)
     private let topRowKeys = ["Db", "Eb", "Gb", "Ab", "Bb", "B"]
@@ -322,56 +321,45 @@ public struct PadPlayerView: View {
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
-                            if didCommandResetPadFader { return }
-                            if !isNormalDragPadFader && NSEvent.isCommandKeyDown {
-                                didCommandResetPadFader = true
+                            switch padFaderDragState.handleChanged(
+                                startLocation: value.startLocation,
+                                currentLocation: value.location,
+                                currentVolume: engine.padChannelVolume,
+                                slotWidth: slotWidth,
+                                slotHeight: slotHeight,
+                                capWidth: capWidth,
+                                capHeight: capHeight,
+                                travel: travel,
+                                isCommandDown: NSEvent.isCommandKeyDown
+                            ) {
+                            case .none:
+                                break
+                            case .resetToDefault:
                                 engine.padChannelVolume = 0.80
                                 engine.updateMatrix()
                                 engine.markSessionChanged()
                                 if engine.isEditAutomationMode {
                                     engine.recordAutomationPadVolume(engine.padChannelVolume)
                                 }
-                                return
-                            }
-                            isNormalDragPadFader = true
-                            let clampedY = max(capHeight / 2, min(slotHeight - capHeight / 2, value.location.y))
-                            let norm = 1.0 - Float((clampedY - capHeight / 2) / travel)
-                            engine.padChannelVolume = max(0.0, min(1.0, norm))
-                            engine.updateMatrix()
-                        }
-                        .onEnded { _ in
-                            isNormalDragPadFader = false
-                            if didCommandResetPadFader {
-                                didCommandResetPadFader = false
-                                return
-                            }
-                            engine.markSessionChanged()
-                            if engine.isEditAutomationMode {
-                                engine.recordAutomationPadVolume(engine.padChannelVolume)
+                            case .setLiveVolume(let norm):
+                                engine.padChannelVolume = norm
+                                engine.updateMatrix()
                             }
                         }
-                )
-                .simultaneousGesture(
-                    TapGesture(count: 1)
-                        .onEnded {
-                            if NSEvent.isCommandKeyDown {
-                                engine.padChannelVolume = 0.80
+                        .onEnded { value in
+                            if case .commitVolume(let finalNorm) = padFaderDragState.handleEnded(
+                                startLocation: value.startLocation,
+                                endLocation: value.location,
+                                capHeight: capHeight,
+                                slotHeight: slotHeight,
+                                travel: travel
+                            ) {
+                                engine.padChannelVolume = finalNorm
                                 engine.updateMatrix()
                                 engine.markSessionChanged()
                                 if engine.isEditAutomationMode {
                                     engine.recordAutomationPadVolume(engine.padChannelVolume)
                                 }
-                            }
-                        }
-                )
-                .simultaneousGesture(
-                    TapGesture(count: 2)
-                        .onEnded {
-                            engine.padChannelVolume = 0.80
-                            engine.updateMatrix()
-                            engine.markSessionChanged()
-                            if engine.isEditAutomationMode {
-                                engine.recordAutomationPadVolume(engine.padChannelVolume)
                             }
                         }
                 )
@@ -381,7 +369,11 @@ public struct PadPlayerView: View {
             // Bottom Label: "Pad ▸" (Click to Mute/Unmute — white when active, greyed out when muted)
             let anySoloed = engine.tracks.contains(where: { $0.isSoloed }) || engine.padChannelSoloed
             let isEffectivelyMuted = anySoloed ? !engine.padChannelSoloed : engine.padChannelMuted
-            let padTitleColor = isEffectivelyMuted ? Color(white: 0.38) : Color.white
+            let isPadAutoHighlighted = engine.isAutomationHighlightActive || engine.isPadAutomated
+            let autoGreen = Color(red: 0.25, green: 0.88, blue: 0.45)
+            let padTitleColor = isPadAutoHighlighted
+                ? (isEffectivelyMuted ? autoGreen.opacity(0.65) : autoGreen)
+                : (isEffectivelyMuted ? Color(white: 0.38) : Color.white)
             Button(action: {
                 engine.padChannelMuted.toggle()
                 engine.updateMatrix()
@@ -436,13 +428,18 @@ public struct AmbientPadsPopoverView: View {
     @ObservedObject var engine: MultitrackAudioEngine
     @ObservedObject var padLibrary: PadLibraryManager
     @ObservedObject var padPlayer: PadPlayerEngine
+    @ObservedObject var libraryBrowser = LibraryBrowserManager.shared
     let onDismiss: () -> Void
     
     @State private var hoveredPackId: String? = nil
     @State private var pendingDeletePack: PadSoundPack? = nil
+    @State private var pendingCloudDeletePack: PadSoundPack? = nil
     @State private var renamingPackId: String? = nil
     @State private var renamePackText: String = ""
     @State private var renameErrorMessage: String? = nil
+    @State private var cloudErrorMessage: String? = nil
+    @State private var statusBannerMessage: String? = nil
+    @State private var downloadingPackIds: Set<String> = []
     @FocusState private var focusedRenamePackId: String?
     
     public init(engine: MultitrackAudioEngine, padLibrary: PadLibraryManager, onDismiss: @escaping () -> Void) {
@@ -581,12 +578,9 @@ public struct AmbientPadsPopoverView: View {
                                 .background(Color.white.opacity(0.08))
                                 .cornerRadius(6)
                             } else {
-                                Button(action: {
-                                    engine.selectManualPadPack(id: pack.id)
-                                    if engine.isEditAutomationMode {
-                                        engine.recordAutomationPadPackId(pack.id)
-                                    }
-                                }) {
+                                HStack(spacing: 10) {
+                                    // Clicking artwork or title selects the pad; trailing Menu stays a sibling
+                                    // so SwiftUI does not swallow clicks on the "..." button.
                                     HStack(spacing: 10) {
                                         // Pack artwork / icon
                                         ZStack {
@@ -612,52 +606,88 @@ public struct AmbientPadsPopoverView: View {
                                             Text(pack.name)
                                                 .font(.system(size: 12, weight: .semibold))
                                                 .foregroundColor(.white)
-                                            Text(pack.subtitle)
-                                                .font(.system(size: 9.5))
-                                                .foregroundColor(Color(white: 0.50))
-                                        }
-
-                                        Spacer()
-
-                                        if !pack.isBundled && hoveredPackId == pack.id {
-                                            Button(action: {
-                                                beginRename(for: pack)
-                                            }) {
-                                                Image(systemName: "pencil")
-                                                    .font(.system(size: 11.5))
-                                                    .foregroundColor(Color(white: 0.72))
-                                                    .padding(4)
-                                                    .contentShape(Rectangle())
+                                                .lineLimit(1)
+                                                .truncationMode(.tail)
+                                            HStack(spacing: 4) {
+                                                if pack.isCloud {
+                                                    Image(systemName: "icloud.fill")
+                                                        .font(.system(size: 8.5))
+                                                        .foregroundColor(Color(red: 0.30, green: 0.85, blue: 0.98))
+                                                }
+                                                Text(pack.subtitle)
+                                                    .font(.system(size: 9.5))
+                                                    .foregroundColor(Color(white: 0.50))
+                                                    .lineLimit(1)
+                                                    .truncationMode(.tail)
                                             }
-                                            .buttonStyle(.plain)
-                                            .help("Rename Pad Pack...")
-
-                                            Button(action: {
-                                                pendingDeletePack = pack
-                                            }) {
-                                                Image(systemName: "trash")
-                                                    .font(.system(size: 11.5))
-                                                    .foregroundColor(Color(red: 0.96, green: 0.35, blue: 0.35))
-                                                    .padding(4)
-                                                    .contentShape(Rectangle())
-                                            }
-                                            .buttonStyle(.plain)
-                                            .help("Delete Pad Pack...")
                                         }
-
-                                        if isSelected {
-                                            Image(systemName: "checkmark")
-                                                .font(.system(size: 12, weight: .bold))
-                                                .foregroundColor(Color(red: 0.25, green: 0.65, blue: 0.95))
-                                                .padding(.trailing, 4)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        engine.selectManualPadPack(id: pack.id)
+                                        if engine.isEditAutomationMode {
+                                            engine.recordAutomationPadPackId(pack.id)
                                         }
                                     }
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 8)
-                                    .background(isSelected ? Color.white.opacity(0.06) : (hoveredPackId == pack.id ? Color.white.opacity(0.03) : Color.clear))
-                                    .cornerRadius(6)
+
+                                    if !pack.isBundled && hoveredPackId == pack.id {
+                                        Menu {
+                                            if libraryBrowser.isCloudConnected {
+                                                Button {
+                                                    savePackToCloud(pack)
+                                                } label: {
+                                                    Label(
+                                                        pack.isCloud ? "Update Cloud Copy" : "Save to Cloud",
+                                                        systemImage: "icloud.and.arrow.up"
+                                                    )
+                                                }
+                                                if pack.isCloud {
+                                                    Button(role: .destructive) {
+                                                        pendingCloudDeletePack = pack
+                                                    } label: {
+                                                        Label("Remove from Cloud...", systemImage: "icloud.slash")
+                                                    }
+                                                }
+                                                Divider()
+                                            }
+                                            Button {
+                                                beginRename(for: pack)
+                                            } label: {
+                                                Label("Rename...", systemImage: "pencil")
+                                            }
+                                            Button(role: .destructive) {
+                                                pendingDeletePack = pack
+                                            } label: {
+                                                Label("Delete...", systemImage: "trash")
+                                            }
+                                        } label: {
+                                            Image(systemName: "ellipsis")
+                                                .font(.system(size: 12, weight: .semibold))
+                                                .foregroundColor(Color(white: 0.82))
+                                                .frame(width: 24, height: 22)
+                                                .background(Color.white.opacity(0.08))
+                                                .cornerRadius(4)
+                                                .contentShape(Rectangle())
+                                        }
+                                        .menuStyle(.borderlessButton)
+                                        .menuIndicator(.hidden)
+                                        .fixedSize()
+                                        .help("More Actions")
+                                    }
+
+                                    if isSelected {
+                                        Image(systemName: "checkmark")
+                                            .font(.system(size: 12, weight: .bold))
+                                            .foregroundColor(Color(red: 0.25, green: 0.65, blue: 0.95))
+                                            .frame(width: 16)
+                                    }
                                 }
-                                .buttonStyle(.plain)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(isSelected ? Color.white.opacity(0.06) : (hoveredPackId == pack.id ? Color.white.opacity(0.03) : Color.clear))
+                                .cornerRadius(6)
+                                .contentShape(Rectangle())
                                 .onHover { hovering in
                                     if hovering {
                                         hoveredPackId = pack.id
@@ -667,18 +697,145 @@ public struct AmbientPadsPopoverView: View {
                                 }
                                 .contextMenu {
                                     if !pack.isBundled {
-                                        Button("Rename Pad Pack...") {
+                                        if libraryBrowser.isCloudConnected {
+                                            Button(pack.isCloud ? "Update Cloud Copy" : "Save to Cloud") {
+                                                savePackToCloud(pack)
+                                            }
+                                            if pack.isCloud {
+                                                Button("Remove from Cloud...", role: .destructive) {
+                                                    pendingCloudDeletePack = pack
+                                                }
+                                            }
+                                            Divider()
+                                        }
+                                        Button("Rename...") {
                                             beginRename(for: pack)
                                         }
-                                        Button("Delete Pad Pack...", role: .destructive) {
+                                        Button("Delete...", role: .destructive) {
                                             pendingDeletePack = pack
                                         }
                                     }
                                 }
                             }
                         }
+
+                        if libraryBrowser.isCloudConnected && !padLibrary.cloudOnlyPacks.isEmpty {
+                            Text("CLOUD LIBRARY")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundColor(Color(white: 0.45))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 8)
+                                .padding(.top, 10)
+                                .padding(.bottom, 4)
+
+                            ForEach(padLibrary.cloudOnlyPacks) { pack in
+                                let isDownloading = downloadingPackIds.contains(pack.id)
+                                HStack(spacing: 10) {
+                                    HStack(spacing: 10) {
+                                        ZStack {
+                                            RoundedRectangle(cornerRadius: 4)
+                                                .fill(
+                                                    LinearGradient(
+                                                        colors: [
+                                                            Color(red: 0.40, green: 0.30, blue: 0.60).opacity(0.65),
+                                                            Color(red: 0.20, green: 0.50, blue: 0.70).opacity(0.65)
+                                                        ],
+                                                        startPoint: .topLeading,
+                                                        endPoint: .bottomTrailing
+                                                    )
+                                                )
+                                                .frame(width: 34, height: 34)
+
+                                            Image(systemName: "waveform")
+                                                .font(.system(size: 14))
+                                                .foregroundColor(.white.opacity(0.70))
+                                        }
+
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(pack.name)
+                                                .font(.system(size: 12, weight: .semibold))
+                                                .foregroundColor(.white.opacity(0.88))
+                                                .lineLimit(1)
+                                                .truncationMode(.tail)
+                                            HStack(spacing: 4) {
+                                                Image(systemName: "icloud.fill")
+                                                    .font(.system(size: 8.5))
+                                                    .foregroundColor(Color(red: 0.30, green: 0.85, blue: 0.98))
+                                                Text(pack.subtitle)
+                                                    .font(.system(size: 9.5))
+                                                    .foregroundColor(Color(white: 0.50))
+                                                    .lineLimit(1)
+                                                    .truncationMode(.tail)
+                                            }
+                                        }
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+
+                                    if isDownloading {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                            .frame(width: 24, height: 22)
+                                    } else {
+                                        Button(action: {
+                                            downloadCloudPack(pack)
+                                        }) {
+                                            Image(systemName: "icloud.and.arrow.down")
+                                                .font(.system(size: 12.5, weight: .semibold))
+                                                .foregroundColor(Color(red: 0.30, green: 0.85, blue: 0.98))
+                                                .frame(width: 24, height: 22)
+                                                .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help("Download Pad Pack")
+                                    }
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(hoveredPackId == pack.id ? Color.white.opacity(0.03) : Color.clear)
+                                .cornerRadius(6)
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    if !isDownloading {
+                                        downloadCloudPack(pack)
+                                    }
+                                }
+                                .onHover { hovering in
+                                    if hovering {
+                                        hoveredPackId = pack.id
+                                    } else if hoveredPackId == pack.id {
+                                        hoveredPackId = nil
+                                    }
+                                }
+                                .contextMenu {
+                                    Button("Download") {
+                                        downloadCloudPack(pack)
+                                    }
+                                    Divider()
+                                    Button("Remove from Cloud...", role: .destructive) {
+                                        pendingCloudDeletePack = pack
+                                    }
+                                }
+                            }
+                        }
                     }
                     .padding(.horizontal, 6)
+                }
+
+                if let msg = statusBannerMessage {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(Color(red: 0.30, green: 0.85, blue: 0.98))
+                        Text(msg)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundColor(.white.opacity(0.9))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background(Color(red: 0.30, green: 0.85, blue: 0.98).opacity(0.12))
                 }
                 
                 Divider()
@@ -724,7 +881,7 @@ public struct AmbientPadsPopoverView: View {
                 Divider()
                     .background(Color(white: 0.18))
                 
-                // Add / Upload Pad Pack Button
+                // Add / Upload Pad Pack Button (always saves locally)
                 Button(action: {
                     padLibrary.promptUploadPadPack { success in
                         if success {
@@ -748,9 +905,37 @@ public struct AmbientPadsPopoverView: View {
                 .buttonStyle(.plain)
             }
         }
-        .frame(width: 290, height: 455)
+        .frame(width: 300, height: 470)
         .background(Color(red: 0.12, green: 0.13, blue: 0.15))
         .cornerRadius(10)
+        .alert("Cloud Library Error", isPresented: Binding(
+            get: { cloudErrorMessage != nil },
+            set: { if !$0 { cloudErrorMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) {
+                cloudErrorMessage = nil
+            }
+        } message: {
+            Text(cloudErrorMessage ?? "")
+        }
+        .alert("Remove from Cloud?", isPresented: Binding(
+            get: { pendingCloudDeletePack != nil },
+            set: { if !$0 { pendingCloudDeletePack = nil } }
+        )) {
+            Button("Remove from Cloud", role: .destructive) {
+                if let pack = pendingCloudDeletePack {
+                    pendingCloudDeletePack = nil
+                    removePackFromCloud(pack)
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingCloudDeletePack = nil
+            }
+        } message: {
+            if let pack = pendingCloudDeletePack {
+                Text("Remove \"\(pack.name)\" from Cloud Library? Other Macs will no longer see it in Cloud. Your local copy (if downloaded) will stay intact.")
+            }
+        }
         .alert("Delete Pad Pack?", isPresented: Binding(
             get: { pendingDeletePack != nil },
             set: { if !$0 { pendingDeletePack = nil } }
@@ -767,7 +952,11 @@ public struct AmbientPadsPopoverView: View {
             }
         } message: {
             if let pack = pendingDeletePack {
-                Text("Are you sure you want to delete \"\(pack.name)\"? This removes the custom pad files from disk.")
+                if pack.isCloud {
+                    Text("This removes the local copy of \"\(pack.name)\" from this Mac. The Cloud Library copy will remain available to download.")
+                } else {
+                    Text("Are you sure you want to delete \"\(pack.name)\"? This removes the custom pad files from disk.")
+                }
             }
         }
     }
@@ -797,6 +986,57 @@ public struct AmbientPadsPopoverView: View {
             cancelRename()
         case .failure(let error):
             renameErrorMessage = error.localizedDescription
+        }
+    }
+
+    private func showTemporaryStatus(_ message: String) {
+        statusBannerMessage = message
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
+            if statusBannerMessage == message {
+                statusBannerMessage = nil
+            }
+        }
+    }
+
+    private func savePackToCloud(_ pack: PadSoundPack) {
+        let isUpdate = pack.isCloud
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = padLibrary.savePackToCloud(id: pack.id)
+            DispatchQueue.main.async {
+                switch result {
+                case .success(let updated):
+                    showTemporaryStatus(isUpdate ? "Updated \"\(updated.name)\" in Cloud" : "Saved \"\(updated.name)\" to Cloud")
+                case .failure(let error):
+                    cloudErrorMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func downloadCloudPack(_ pack: PadSoundPack) {
+        downloadingPackIds.insert(pack.id)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = padLibrary.downloadCloudPack(id: pack.id)
+            DispatchQueue.main.async {
+                downloadingPackIds.remove(pack.id)
+                switch result {
+                case .success(let downloaded):
+                    engine.selectManualPadPack(id: downloaded.id)
+                    engine.padPlayer.reloadCurrentKey(packId: downloaded.id)
+                    showTemporaryStatus("Downloaded \"\(downloaded.name)\"")
+                case .failure(let error):
+                    cloudErrorMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func removePackFromCloud(_ pack: PadSoundPack) {
+        switch padLibrary.removePackFromCloud(id: pack.id) {
+        case .success:
+            showTemporaryStatus("Removed \"\(pack.name)\" from Cloud")
+        case .failure(let error):
+            cloudErrorMessage = error.localizedDescription
         }
     }
 }

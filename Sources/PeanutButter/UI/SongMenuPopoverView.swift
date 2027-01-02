@@ -122,10 +122,12 @@ public struct SongMenuPopoverView: View {
     }
     
     private var songDurationString: String {
-        let totalSecs = targetSong.sections.map { $0.endTime }.max() ?? 0.0
-        let m = Int(totalSecs) / 60
-        let s = Int(totalSecs) % 60
-        return String(format: "%d:%02d", m, s)
+        let manualTempoOverride: Double? = abs(pendingTempoBPM - targetSong.bpm) > 0.005 ? pendingTempoBPM : nil
+        let totalSecs = targetSong.effectiveDuration(
+            forArrangementId: pendingArrangementId,
+            targetBPM: manualTempoOverride
+        )
+        return Song.formatDurationMMSS(totalSecs)
     }
     
     private func navigate(to screen: MenuScreen, forward: Bool) {
@@ -1791,17 +1793,25 @@ public struct SongMenuPopoverView: View {
                     }
                     navigate(to: .main, forward: false)
                 }) {
-                    HStack {
+                    HStack(spacing: 8) {
                         Text("Default")
                             .font(.system(size: 13, weight: isDefaultSelected ? .bold : .regular))
                             .foregroundColor(isEditingArrangements ? Color(white: 0.55) : .white)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                         
                         Spacer()
-                        
-                        if isDefaultSelected && !isEditingArrangements {
+
+                        if !isEditingArrangements {
+                            Text(Song.formatDurationMMSS(targetSong.effectiveDuration(forArrangementId: nil, targetBPM: nil)))
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundColor(Color(white: 0.50))
+
                             Image(systemName: "checkmark")
                                 .font(.system(size: 11, weight: .bold))
-                                .foregroundColor(Color(red: 0.25, green: 0.65, blue: 1.0))
+                                .foregroundColor(isDefaultSelected ? Color(red: 0.25, green: 0.65, blue: 1.0) : .clear)
+                                .frame(width: 14)
                         }
                     }
                     .padding(.horizontal, 14)
@@ -1909,18 +1919,24 @@ public struct SongMenuPopoverView: View {
                             }
                             navigate(to: .main, forward: false)
                         }) {
-                            HStack {
+                            HStack(spacing: 8) {
                                 Text(arrangement.name)
                                     .font(.system(size: 13, weight: isSelected ? .bold : .regular))
                                     .foregroundColor(.white)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
                                 
                                 Spacer()
+
+                                Text(Song.formatDurationMMSS(targetSong.effectiveDuration(forArrangementId: arrangement.id, targetBPM: nil)))
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundColor(Color(white: 0.50))
                                 
-                                if isSelected {
-                                    Image(systemName: "checkmark")
-                                        .font(.system(size: 11, weight: .bold))
-                                        .foregroundColor(Color(red: 0.25, green: 0.65, blue: 1.0))
-                                }
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundColor(isSelected ? Color(red: 0.25, green: 0.65, blue: 1.0) : .clear)
+                                    .frame(width: 14)
                             }
                             .padding(.horizontal, 14)
                             .padding(.vertical, 11)
@@ -2515,9 +2531,20 @@ public struct SongMenuPopoverView: View {
                                     Text(pack.name)
                                         .font(.system(size: 13, weight: isSelected ? .bold : .regular))
                                         .foregroundColor(.white)
-                                    Text(pack.subtitle)
-                                        .font(.system(size: 10))
-                                        .foregroundColor(Color(white: 0.50))
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                    HStack(spacing: 4) {
+                                        if pack.isCloud {
+                                            Image(systemName: "icloud.fill")
+                                                .font(.system(size: 9))
+                                                .foregroundColor(Color(red: 0.30, green: 0.85, blue: 0.98))
+                                        }
+                                        Text(pack.subtitle)
+                                            .font(.system(size: 10))
+                                            .foregroundColor(Color(white: 0.50))
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                    }
                                 }
 
                                 Spacer()
@@ -2556,6 +2583,19 @@ public struct SongMenuPopoverView: View {
                         }
                         .contextMenu {
                             if !pack.isBundled {
+                                if libraryManager.isCloudConnected {
+                                    Button(pack.isCloud ? "Update Cloud Copy" : "Save to Cloud") {
+                                        DispatchQueue.global(qos: .userInitiated).async {
+                                            _ = padManager.savePackToCloud(id: pack.id)
+                                        }
+                                    }
+                                    if pack.isCloud {
+                                        Button("Remove from Cloud...", role: .destructive) {
+                                            _ = padManager.removePackFromCloud(id: pack.id)
+                                        }
+                                    }
+                                    Divider()
+                                }
                                 Button("Rename Pad Pack...") {
                                     beginPadPackRename(for: pack)
                                 }
@@ -2570,6 +2610,62 @@ public struct SongMenuPopoverView: View {
             }
             .background(cardBackground)
             .cornerRadius(10)
+
+            if libraryManager.isCloudConnected && !padManager.cloudOnlyPacks.isEmpty {
+                sectionHeader("CLOUD LIBRARY")
+
+                VStack(spacing: 0) {
+                    ForEach(Array(padManager.cloudOnlyPacks.enumerated()), id: \.element.id) { idx, pack in
+                        Button(action: {
+                            DispatchQueue.global(qos: .userInitiated).async {
+                                if case .success(let downloaded) = padManager.downloadCloudPack(id: pack.id) {
+                                    DispatchQueue.main.async {
+                                        if isPreAddMode {
+                                            stagedSong?.padPresetId = downloaded.id
+                                        } else {
+                                            engine.updateSongPadPreset(at: effectiveSongIndex, presetId: downloaded.id)
+                                        }
+                                    }
+                                }
+                            }
+                        }) {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(pack.name)
+                                        .font(.system(size: 13))
+                                        .foregroundColor(.white.opacity(0.9))
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "icloud.fill")
+                                            .font(.system(size: 9))
+                                            .foregroundColor(Color(red: 0.30, green: 0.85, blue: 0.98))
+                                        Text(pack.subtitle)
+                                            .font(.system(size: 10))
+                                            .foregroundColor(Color(white: 0.50))
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                    }
+                                }
+                                Spacer()
+                                Image(systemName: "icloud.and.arrow.down")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundColor(Color(red: 0.30, green: 0.85, blue: 0.98))
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        if idx < padManager.cloudOnlyPacks.count - 1 {
+                            rowDivider
+                        }
+                    }
+                }
+                .background(cardBackground)
+                .cornerRadius(10)
+            }
             
             // Import Pad Sound Pack
             Button(action: {

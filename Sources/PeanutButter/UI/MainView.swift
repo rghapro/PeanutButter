@@ -57,8 +57,7 @@ public struct MainView: View {
     @State private var mixerScrollOffset: CGFloat = 0
     @State private var mixerContentWidth: CGFloat = 0
     @State private var mixerContainerWidth: CGFloat = 0
-    @State private var didCommandResetPadStrip: Bool = false
-    @State private var isNormalDragPadStrip: Bool = false
+    @State private var padStripFaderDragState = VerticalFaderDragState()
     @State private var mixerScrollView: NSScrollView?
     
     // Global Event Monitor for Reliable Keyboard Shortcuts
@@ -3560,40 +3559,42 @@ public struct MainView: View {
                 .position(x: faderGeo.size.width / 2, y: slotHeight / 2)
                 .contentShape(Rectangle())
                 .gesture(
-                    DragGesture(minimumDistance: 0).onChanged { value in
-                        if didCommandResetPadStrip { return }
-                        if !isNormalDragPadStrip && NSEvent.isCommandKeyDown {
-                            didCommandResetPadStrip = true
-                            engine.padChannelVolume = 0.80
-                            engine.updateMatrix()
-                            engine.markSessionChanged()
-                            if engine.isEditAutomationMode {
-                                engine.recordAutomationPadVolume(engine.padChannelVolume)
-                            }
-                            return
-                        }
-                        isNormalDragPadStrip = true
-                        let clampedY = max(capHeight / 2, min(slotHeight - capHeight / 2, value.location.y))
-                        let norm = 1.0 - Float((clampedY - capHeight / 2) / travel)
-                        engine.padChannelVolume = max(0.0, min(1.0, norm))
-                        engine.updateMatrix()
-                    }.onEnded { _ in
-                        isNormalDragPadStrip = false
-                        if didCommandResetPadStrip {
-                            didCommandResetPadStrip = false
-                            return
-                        }
-                        engine.markSessionChanged()
-                        if engine.isEditAutomationMode {
-                            engine.recordAutomationPadVolume(engine.padChannelVolume)
-                        }
-                    }
-                )
-                .simultaneousGesture(
-                    TapGesture(count: 1)
-                        .onEnded {
-                            if NSEvent.isCommandKeyDown {
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            switch padStripFaderDragState.handleChanged(
+                                startLocation: value.startLocation,
+                                currentLocation: value.location,
+                                currentVolume: engine.padChannelVolume,
+                                slotWidth: slotWidth,
+                                slotHeight: slotHeight,
+                                capWidth: capWidth,
+                                capHeight: capHeight,
+                                travel: travel,
+                                isCommandDown: NSEvent.isCommandKeyDown
+                            ) {
+                            case .none:
+                                break
+                            case .resetToDefault:
                                 engine.padChannelVolume = 0.80
+                                engine.updateMatrix()
+                                engine.markSessionChanged()
+                                if engine.isEditAutomationMode {
+                                    engine.recordAutomationPadVolume(engine.padChannelVolume)
+                                }
+                            case .setLiveVolume(let norm):
+                                engine.padChannelVolume = norm
+                                engine.updateMatrix()
+                            }
+                        }
+                        .onEnded { value in
+                            if case .commitVolume(let finalNorm) = padStripFaderDragState.handleEnded(
+                                startLocation: value.startLocation,
+                                endLocation: value.location,
+                                capHeight: capHeight,
+                                slotHeight: slotHeight,
+                                travel: travel
+                            ) {
+                                engine.padChannelVolume = finalNorm
                                 engine.updateMatrix()
                                 engine.markSessionChanged()
                                 if engine.isEditAutomationMode {
@@ -3602,23 +3603,14 @@ public struct MainView: View {
                             }
                         }
                 )
-                .simultaneousGesture(
-                    TapGesture(count: 2)
-                        .onEnded {
-                            engine.padChannelVolume = 0.80
-                            engine.updateMatrix()
-                            engine.markSessionChanged()
-                            if engine.isEditAutomationMode {
-                                engine.recordAutomationPadVolume(engine.padChannelVolume)
-                            }
-                        }
-                )
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             
+            let isPadAutoHighlighted = engine.isAutomationHighlightActive || engine.isPadAutomated
+            let autoGreen = Color(red: 0.25, green: 0.88, blue: 0.45)
             Text("Pad Ch")
                 .font(.system(size: 10, weight: .bold))
-                .foregroundColor(Color(white: 0.85))
+                .foregroundColor(isPadAutoHighlighted ? (engine.padChannelMuted ? autoGreen.opacity(0.65) : autoGreen) : Color(white: 0.85))
                 .frame(height: 20)
         }
         .frame(width: 84)

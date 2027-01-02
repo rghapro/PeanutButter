@@ -172,8 +172,7 @@ public struct ChannelStripView: View {
     @State private var isShowingClickOptions: Bool = false
     @State private var isShowingGuideOptions: Bool = false
     @State private var isShowingBusPicker: Bool = false
-    @State private var didCommandResetFader: Bool = false
-    @State private var isNormalDragFader: Bool = false
+    @State private var faderDragState = VerticalFaderDragState()
     
     // Fader calibration: 0.0 = -inf, 0.80 = 0.0 dB (unity), 1.0 = +6.0 dB
     private var capHeight: CGFloat { layout.faderCapHeight }
@@ -219,7 +218,7 @@ public struct ChannelStripView: View {
         let isMapping = engine.isEditMIDIMappingMode || engine.isEditKeyboardMappingMode
         if !isMapping && (engine.isAutomationHighlightActive || engine.isTrackAutomated(track.id)) {
             let green = Color(red: 0.25, green: 0.88, blue: 0.45)
-            return isEffectivelyDimmed ? green.opacity(0.38) : green
+            return isEffectivelyDimmed ? green.opacity(0.65) : green
         }
         return isEffectivelyDimmed ? Color(white: 0.38) : Color.white
     }
@@ -369,48 +368,40 @@ public struct ChannelStripView: View {
                                     } else {
                                         midiManager.selectTarget(faderTarget)
                                     }
-                                } else {
-                                    if didCommandResetFader { return }
-                                    if !isNormalDragFader && NSEvent.isCommandKeyDown {
-                                        didCommandResetFader = true
-                                        track.setLiveVolume(engine.defaultChannelFaderLevel, forceDisplay: true)
-                                        engine.updateSingleTrackGain(track)
-                                        onParametersChanged()
-                                        return
-                                    }
-                                    isNormalDragFader = true
-                                    let clampedY = max(capHeight / 2, min(slotHeight - capHeight / 2, value.location.y))
-                                    let norm = 1.0 - Float((clampedY - capHeight / 2) / travel)
-                                    track.setLiveVolume(max(0.0, min(1.0, norm)), forceDisplay: true)
-                                    engine.updateSingleTrackGain(track)
-                                }
-                            }
-                            .onEnded { _ in
-                                isNormalDragFader = false
-                                if didCommandResetFader {
-                                    didCommandResetFader = false
                                     return
                                 }
-                                if !isMapping {
-                                    onParametersChanged()
-                                }
-                            }
-                    )
-                    .simultaneousGesture(
-                        TapGesture(count: 1)
-                            .onEnded {
-                                if !isMapping && NSEvent.isCommandKeyDown {
+                                switch faderDragState.handleChanged(
+                                    startLocation: value.startLocation,
+                                    currentLocation: value.location,
+                                    currentVolume: track.faderDisplay.normalizedPosition,
+                                    slotWidth: slotWidth,
+                                    slotHeight: slotHeight,
+                                    capWidth: capWidth,
+                                    capHeight: capHeight,
+                                    travel: travel,
+                                    isCommandDown: NSEvent.isCommandKeyDown
+                                ) {
+                                case .none:
+                                    break
+                                case .resetToDefault:
                                     track.setLiveVolume(engine.defaultChannelFaderLevel, forceDisplay: true)
                                     engine.updateSingleTrackGain(track)
                                     onParametersChanged()
+                                case .setLiveVolume(let norm):
+                                    track.setLiveVolume(norm, forceDisplay: true)
+                                    engine.updateSingleTrackGain(track)
                                 }
                             }
-                    )
-                    .simultaneousGesture(
-                        TapGesture(count: 2)
-                            .onEnded {
-                                if !isMapping {
-                                    track.setLiveVolume(engine.defaultChannelFaderLevel, forceDisplay: true)
+                            .onEnded { value in
+                                guard !isMapping else { return }
+                                if case .commitVolume(let finalNorm) = faderDragState.handleEnded(
+                                    startLocation: value.startLocation,
+                                    endLocation: value.location,
+                                    capHeight: capHeight,
+                                    slotHeight: slotHeight,
+                                    travel: travel
+                                ) {
+                                    track.setLiveVolume(finalNorm, forceDisplay: true)
                                     engine.updateSingleTrackGain(track)
                                     onParametersChanged()
                                 }

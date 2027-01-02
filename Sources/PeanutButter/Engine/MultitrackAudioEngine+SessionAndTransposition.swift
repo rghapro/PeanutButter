@@ -519,7 +519,7 @@ extension MultitrackAudioEngine {
                         transposingSongId = song.id
                         transposeProgress = transposeProgressBySong[song.id] ?? transposeProgress
                     } else {
-                        setKeyAndTempo(forSongIndex: currentSongIndex)
+                        setKeyAndTempo(forSongIndex: currentSongIndex, markChanged: false)
                     }
                 } else {
                     isTransposing = !transposeProgressBySong.isEmpty
@@ -671,13 +671,16 @@ extension MultitrackAudioEngine {
         preserveVocalFormants: Bool? = nil,
         tempoBPM: Double? = nil,
         forSongIndex targetIndex: Int? = nil,
-        forceRerender: Bool = false
+        forceRerender: Bool = false,
+        markChanged: Bool = true
     ) {
         let idx = targetIndex ?? currentSongIndex
         guard idx >= 0 && idx < currentSetlist.songs.count else { return }
         
         var song = currentSetlist.songs[idx]
         let targetSongId = song.id
+        let previousSemitones = song.transposeSemitones
+        let previousFormants = song.preserveVocalFormants
         let previousBPM = song.bpm
         let origBPM = song.originalBPM > 0 ? song.originalBPM : previousBPM
         if song.originalBPM <= 0 {
@@ -690,6 +693,7 @@ extension MultitrackAudioEngine {
             ? Song.clampedShiftedTempo(tempoBPM!, originalBPM: origBPM)
             : previousBPM
         let bpmChanged = abs(targetBPM - previousBPM) > 0.005
+        let parametersChanged = (clampedSemitones != previousSemitones) || bpmChanged || (newPreserveFormants != previousFormants)
         let tempoScale = targetBPM / max(20.0, origBPM)
         let isTempoShifted = abs(targetBPM - origBPM) > 0.005
         let bpmHundredths = PlaybackFileManager.cacheBPMHundredths(targetBPM)
@@ -729,7 +733,9 @@ extension MultitrackAudioEngine {
                 syncMixState()
             }
         }
-        markSessionChanged()
+        if markChanged && parametersChanged {
+            markSessionChanged()
+        }
         
         // Fast path 1: Original key AND original tempo AND no pitch-shifted key changes -> immediately revert to pristine stems
         if !song.needsAudioTransform {
@@ -1109,9 +1115,9 @@ extension MultitrackAudioEngine {
 
         if addedTrack {
             cached.sort { item1, item2 in
-                let cat1 = StemCategory.category(for: item1.track.name, role: item1.track.role)
-                let cat2 = StemCategory.category(for: item2.track.name, role: item2.track.role)
-                if cat1 != cat2 { return cat1 < cat2 }
+                let ord1 = StemCategory.playbackOrder(for: item1.track.name, role: item1.track.role)
+                let ord2 = StemCategory.playbackOrder(for: item2.track.name, role: item2.track.role)
+                if ord1 != ord2 { return ord1 < ord2 }
                 return item1.track.name.localizedStandardCompare(item2.track.name) == .orderedAscending
             }
         }
@@ -1492,7 +1498,9 @@ extension MultitrackAudioEngine {
         name: String = "New Setlist",
         date: Date = Date(),
         serviceType: String? = nil,
-        serviceTime: String? = nil
+        serviceTypeId: UUID? = nil,
+        serviceTime: String? = nil,
+        serviceTimes: [String]? = nil
     ) {
         _ = cancelAllSessionBackgroundTasks()
         stop()
@@ -1524,7 +1532,9 @@ extension MultitrackAudioEngine {
             name: name,
             date: date,
             serviceType: serviceType,
+            serviceTypeId: serviceTypeId,
             serviceTime: serviceTime,
+            serviceTimes: serviceTimes,
             scheduledDate: date,
             songs: []
         )
@@ -1660,10 +1670,10 @@ extension MultitrackAudioEngine {
         }
         
         sortedTracks.sort { (item1, item2) -> Bool in
-            let cat1 = StemCategory.category(for: item1.0.name, role: item1.0.role)
-            let cat2 = StemCategory.category(for: item2.0.name, role: item2.0.role)
-            if cat1 != cat2 {
-                return cat1 < cat2
+            let ord1 = StemCategory.playbackOrder(for: item1.0.name, role: item1.0.role)
+            let ord2 = StemCategory.playbackOrder(for: item2.0.name, role: item2.0.role)
+            if ord1 != ord2 {
+                return ord1 < ord2
             }
             return item1.0.name.localizedStandardCompare(item2.0.name) == .orderedAscending
         }
@@ -3640,9 +3650,9 @@ extension MultitrackAudioEngine {
         }
         
         hydratedItems.sort { (a, b) -> Bool in
-            let cat1 = StemCategory.category(for: a.0.name, role: a.0.role)
-            let cat2 = StemCategory.category(for: b.0.name, role: b.0.role)
-            if cat1 != cat2 { return cat1 < cat2 }
+            let ord1 = StemCategory.playbackOrder(for: a.0.name, role: a.0.role)
+            let ord2 = StemCategory.playbackOrder(for: b.0.name, role: b.0.role)
+            if ord1 != ord2 { return ord1 < ord2 }
             return a.0.name.localizedStandardCompare(b.0.name) == .orderedAscending
         }
         
@@ -3737,7 +3747,7 @@ extension MultitrackAudioEngine {
             
             if currentSong.needsAudioTransform &&
                cachedTransformedBuffers(for: currentSong) == nil {
-                setKeyAndTempo(forSongIndex: songIdx)
+                setKeyAndTempo(forSongIndex: songIdx, markChanged: false)
             }
             if !isApplyingUndoRedo && undoStack.isEmpty {
                 baselineUndoSnapshot = captureCurrentUndoSnapshot()

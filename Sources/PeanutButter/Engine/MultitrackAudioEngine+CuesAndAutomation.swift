@@ -14,6 +14,58 @@ public enum GuideFallbackPreviewPhase: Equatable, Sendable {
     case playing(phrase: String, isAIClone: Bool, voiceName: String)
 }
 
+public enum AutomationRecordedItemKind: Equatable, Hashable, Sendable {
+    case track(UUID)
+    case bus(String)
+    case padActive
+    case padMuted
+    case padVolume
+    case padPan
+    case padKey
+    case padPack
+    case padLinked
+    case midiMuted
+}
+
+public struct AutomationRecordedItem: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let kind: AutomationRecordedItemKind
+    public let title: String
+    public let tag: String?
+    public let detail: String
+
+    public init(id: String, kind: AutomationRecordedItemKind, title: String, tag: String? = nil, detail: String) {
+        self.id = id
+        self.kind = kind
+        self.title = title
+        self.tag = tag
+        self.detail = detail
+    }
+}
+
+private struct AutomationBaselineState {
+    var trackVolumes: [UUID: Float]
+    var trackPans: [UUID: Float]
+    var trackMutes: [UUID: Bool]
+    var busVolumes: [String: Float]
+    var busMutes: [String: Bool]
+    var padVolume: Float
+    var padPan: Float
+    var padMuted: Bool
+    var midiMuted: Bool
+
+    static func lookupBus<T>(_ dict: [String: T], name: String) -> T? {
+        if let exact = dict[name] { return exact }
+        let lower = name.lowercased()
+        return dict.first(where: { $0.key.lowercased() == lower })?.value
+    }
+
+    static func removeBusKeys<T>(_ dict: inout [String: T], name: String) {
+        let lower = name.lowercased()
+        dict = dict.filter { $0.key.lowercased() != lower }
+    }
+}
+
 @MainActor
 extension MultitrackAudioEngine {
     public func rebuildPrecomputedBeatGrid() {
@@ -114,8 +166,8 @@ extension MultitrackAudioEngine {
     public func isTrackAutomated(_ trackId: UUID) -> Bool {
         let activePoints = currentSong.automationPoints.filter { !isAutomationPointTrimmedOut($0) }
         guard !activePoints.isEmpty else { return false }
-        
-        // Sparse points (e.g., Playback imports) only store keys for the tracks actually automated in each cue.
+
+        // Sparse points (e.g., imported cues) only store keys for the tracks actually automated in each cue.
         for pt in activePoints {
             let isSparse = pt.trackFaders.count < tracks.count
             if isSparse {
@@ -124,7 +176,18 @@ extension MultitrackAudioEngine {
                 }
             }
         }
-        
+
+        // Compare every active cue against the song's base mix so even a single automation cue highlights the track.
+        let track = tracks.first(where: { $0.id == trackId })
+        let baseMute = baseTrackMutes[trackId] ?? track?.isMuted
+        let baseVol = baseTrackVolumes[trackId] ?? track?.volume
+        let basePan = baseTrackPans[trackId] ?? track?.pan
+        for pt in activePoints {
+            if let m = pt.trackMutes[trackId], let bm = baseMute, m != bm { return true }
+            if let f = pt.trackFaders[trackId], let bf = baseVol, abs(f - bf) > 0.005 { return true }
+            if let p = pt.trackPans[trackId], let bp = basePan, abs(p - bp) > 0.005 { return true }
+        }
+
         // Full-snapshot points (PeanutButter-created) snapshot all tracks; check if this track's values vary across cues.
         if activePoints.count >= 2 {
             let firstMute = activePoints.compactMap { $0.trackMutes[trackId] }.first
@@ -138,27 +201,68 @@ extension MultitrackAudioEngine {
         }
         return false
     }
-    
+
     /// True if any active (non-trimmed) automation cue in the current song targets this bus
     public func isBusAutomated(_ busName: String) -> Bool {
         let activePoints = currentSong.automationPoints.filter { !isAutomationPointTrimmedOut($0) }
         guard !activePoints.isEmpty else { return false }
-        
+
+        let busLower = busName.lowercased()
+        func lookup<T>(_ dict: [String: T]) -> T? {
+            if let exact = dict[busName] { return exact }
+            return dict.first(where: { $0.key.lowercased() == busLower })?.value
+        }
+
         for pt in activePoints {
             let isSparse = pt.busFaders.count < busses.count && pt.busMutes.count < busses.count
             if isSparse {
-                if pt.busMutes[busName] != nil || pt.busFaders[busName] != nil {
+                if lookup(pt.busMutes) != nil || lookup(pt.busFaders) != nil {
                     return true
                 }
             }
         }
-        
+
+        let busObj = busses.first(where: { $0.name.lowercased() == busLower })
+        let baseMute = lookup(baseBusMutes) ?? busObj?.isMuted
+        let baseVol = lookup(baseBusVolumes) ?? busObj?.volume
+        for pt in activePoints {
+            if let m = lookup(pt.busMutes), let bm = baseMute, m != bm { return true }
+            if let f = lookup(pt.busFaders), let bf = baseVol, abs(f - bf) > 0.005 { return true }
+        }
+
         if activePoints.count >= 2 {
-            let firstMute = activePoints.compactMap { $0.busMutes[busName] }.first
-            let firstFader = activePoints.compactMap { $0.busFaders[busName] }.first
+            let firstMute = activePoints.compactMap { lookup($0.busMutes) }.first
+            let firstFader = activePoints.compactMap { lookup($0.busFaders) }.first
             for pt in activePoints {
-                if let m = pt.busMutes[busName], let fm = firstMute, m != fm { return true }
-                if let f = pt.busFaders[busName], let ff = firstFader, abs(f - ff) > 0.005 { return true }
+                if let m = lookup(pt.busMutes), let fm = firstMute, m != fm { return true }
+                if let f = lookup(pt.busFaders), let ff = firstFader, abs(f - ff) > 0.005 { return true }
+            }
+        }
+        return false
+    }
+
+    /// True if any active (non-trimmed) automation cue in the current song targets the Pad channel or Pad state
+    public var isPadAutomated: Bool {
+        let activePoints = currentSong.automationPoints.filter { !isAutomationPointTrimmedOut($0) }
+        guard !activePoints.isEmpty else { return false }
+
+        for pt in activePoints {
+            if pt.padActive != nil || pt.padKey != nil || pt.padPackId != nil || pt.padLinked != nil {
+                return true
+            }
+            if let m = pt.padMuted, m != basePadMuted { return true }
+            if let v = pt.padVolume, abs(v - basePadVolume) > 0.005 { return true }
+            if let p = pt.padPan, abs(p - basePadPan) > 0.005 { return true }
+        }
+
+        if activePoints.count >= 2 {
+            let firstMute = activePoints.compactMap(\.padMuted).first
+            let firstVol = activePoints.compactMap(\.padVolume).first
+            let firstPan = activePoints.compactMap(\.padPan).first
+            for pt in activePoints {
+                if let m = pt.padMuted, let fm = firstMute, m != fm { return true }
+                if let v = pt.padVolume, let fv = firstVol, abs(v - fv) > 0.005 { return true }
+                if let p = pt.padPan, let fp = firstPan, abs(p - fp) > 0.005 { return true }
             }
         }
         return false
@@ -1291,23 +1395,7 @@ extension MultitrackAudioEngine {
         let sec = snapTimeToBeatGrid(time)
         let activeSectionId = currentSong.sections.first(where: { sec >= $0.startTime && sec < $0.endTime })?.id
         
-        // Snapshot current mixer state as starting target values
-        var trackFaders: [UUID: Float] = [:]
-        var trackPans: [UUID: Float] = [:]
-        var trackMutes: [UUID: Bool] = [:]
-        for track in tracks {
-            trackFaders[track.id] = track.volume
-            trackPans[track.id] = track.pan
-            trackMutes[track.id] = track.isMuted
-        }
-        
-        var busFaders: [String: Float] = [:]
-        var busMutes: [String: Bool] = [:]
-        for bus in busses {
-            busFaders[bus.name] = bus.volume
-            busMutes[bus.name] = bus.isMuted
-        }
-        
+        // Start sparse so only controls explicitly moved at this cue are recorded.
         let newPoint = AutomationPoint(
             id: UUID(),
             time: sec,
@@ -1315,20 +1403,20 @@ extension MultitrackAudioEngine {
             transitionBeats: transitionBeats,
             descriptionText: descriptionText,
             sectionId: activeSectionId,
-            trackFaders: trackFaders,
-            trackPans: trackPans,
-            trackMutes: trackMutes,
-            busFaders: busFaders,
-            busMutes: busMutes,
+            trackFaders: [:],
+            trackPans: [:],
+            trackMutes: [:],
+            busFaders: [:],
+            busMutes: [:],
             padActive: nil,
-            midiMuted: isMIDIMuted
+            midiMuted: nil
         )
         
         currentSong.automationPoints.append(newPoint)
         currentSong.automationPoints.sort { $0.time < $1.time }
         selectedAutomationPointId = newPoint.id
         isNudgingAutomation = false
-        syncCurrentSongAutomationToSetlist()
+        syncCurrentSongAutomationToSetlist(bypassUndoCoalesce: true)
         
         seek(to: sec)
         return newPoint
@@ -1448,18 +1536,48 @@ extension MultitrackAudioEngine {
         syncCurrentSongAutomationToSetlist()
     }
     
+    public func recordAutomationTrack(_ track: StemTrack) {
+        guard isEditAutomationMode, let selId = selectedAutomationPointId,
+              let idx = currentSong.automationPoints.firstIndex(where: { $0.id == selId }) else { return }
+        var point = currentSong.automationPoints[idx]
+        point.trackFaders[track.id] = track.volume
+        point.trackPans[track.id] = track.pan
+        point.trackMutes[track.id] = track.isMuted
+        currentSong.automationPoints[idx] = point
+        syncCurrentSongAutomationToSetlist()
+    }
+
+    public func recordAutomationBus(_ bus: AudioBus) {
+        guard isEditAutomationMode, let selId = selectedAutomationPointId,
+              let idx = currentSong.automationPoints.firstIndex(where: { $0.id == selId }) else { return }
+        var point = currentSong.automationPoints[idx]
+        AutomationBaselineState.removeBusKeys(&point.busFaders, name: bus.name)
+        AutomationBaselineState.removeBusKeys(&point.busMutes, name: bus.name)
+        point.busFaders[bus.name] = bus.volume
+        point.busMutes[bus.name] = bus.isMuted
+        currentSong.automationPoints[idx] = point
+        syncCurrentSongAutomationToSetlist()
+    }
+
+    public func recordAutomationMIDIMuted(_ muted: Bool) {
+        guard isEditAutomationMode, let selId = selectedAutomationPointId,
+              let idx = currentSong.automationPoints.firstIndex(where: { $0.id == selId }) else { return }
+        currentSong.automationPoints[idx].midiMuted = muted
+        syncCurrentSongAutomationToSetlist(bypassUndoCoalesce: true)
+    }
+
     public func recordAutomationPadActive(_ active: Bool) {
         guard isEditAutomationMode, let selId = selectedAutomationPointId,
               let idx = currentSong.automationPoints.firstIndex(where: { $0.id == selId }) else { return }
         currentSong.automationPoints[idx].padActive = active
-        syncCurrentSongAutomationToSetlist()
+        syncCurrentSongAutomationToSetlist(bypassUndoCoalesce: true)
     }
     
     public func recordAutomationPadMuted(_ muted: Bool) {
         guard isEditAutomationMode, let selId = selectedAutomationPointId,
               let idx = currentSong.automationPoints.firstIndex(where: { $0.id == selId }) else { return }
         currentSong.automationPoints[idx].padMuted = muted
-        syncCurrentSongAutomationToSetlist()
+        syncCurrentSongAutomationToSetlist(bypassUndoCoalesce: true)
     }
     
     public func recordAutomationPadVolume(_ volume: Float) {
@@ -1480,33 +1598,471 @@ extension MultitrackAudioEngine {
         guard isEditAutomationMode, let selId = selectedAutomationPointId,
               let idx = currentSong.automationPoints.firstIndex(where: { $0.id == selId }) else { return }
         currentSong.automationPoints[idx].padKey = AudioSampleBank.normalizeKeyForPad(key)
-        syncCurrentSongAutomationToSetlist()
+        syncCurrentSongAutomationToSetlist(bypassUndoCoalesce: true)
     }
     
     public func recordAutomationPadPackId(_ packId: String?) {
         guard isEditAutomationMode, let selId = selectedAutomationPointId,
               let idx = currentSong.automationPoints.firstIndex(where: { $0.id == selId }) else { return }
         currentSong.automationPoints[idx].padPackId = packId
-        syncCurrentSongAutomationToSetlist()
+        syncCurrentSongAutomationToSetlist(bypassUndoCoalesce: true)
     }
     
     public func recordAutomationPadLinked(_ linked: Bool) {
         guard isEditAutomationMode, let selId = selectedAutomationPointId,
               let idx = currentSong.automationPoints.firstIndex(where: { $0.id == selId }) else { return }
         currentSong.automationPoints[idx].padLinked = linked
-        syncCurrentSongAutomationToSetlist()
+        syncCurrentSongAutomationToSetlist(bypassUndoCoalesce: true)
+    }
+
+    private func automationBaselineBeforePoint(id: UUID) -> AutomationBaselineState {
+        var trackVolumes: [UUID: Float] = [:]
+        var trackPans: [UUID: Float] = [:]
+        var trackMutes: [UUID: Bool] = [:]
+        for track in tracks {
+            trackVolumes[track.id] = baseTrackVolumes[track.id] ?? track.volume
+            trackPans[track.id] = baseTrackPans[track.id] ?? track.pan
+            trackMutes[track.id] = baseTrackMutes[track.id] ?? track.isMuted
+        }
+        for (k, v) in baseTrackVolumes where trackVolumes[k] == nil { trackVolumes[k] = v }
+        for (k, v) in baseTrackPans where trackPans[k] == nil { trackPans[k] = v }
+        for (k, v) in baseTrackMutes where trackMutes[k] == nil { trackMutes[k] = v }
+
+        var busVolumes: [String: Float] = [:]
+        var busMutes: [String: Bool] = [:]
+        for bus in busses {
+            busVolumes[bus.name] = AutomationBaselineState.lookupBus(baseBusVolumes, name: bus.name) ?? bus.volume
+            busMutes[bus.name] = AutomationBaselineState.lookupBus(baseBusMutes, name: bus.name) ?? bus.isMuted
+        }
+        for (k, v) in baseBusVolumes where AutomationBaselineState.lookupBus(busVolumes, name: k) == nil {
+            busVolumes[k] = v
+        }
+        for (k, v) in baseBusMutes where AutomationBaselineState.lookupBus(busMutes, name: k) == nil {
+            busMutes[k] = v
+        }
+
+        var state = AutomationBaselineState(
+            trackVolumes: trackVolumes,
+            trackPans: trackPans,
+            trackMutes: trackMutes,
+            busVolumes: busVolumes,
+            busMutes: busMutes,
+            padVolume: basePadVolume,
+            padPan: basePadPan,
+            padMuted: basePadMuted,
+            midiMuted: baseMIDIMuted
+        )
+
+        let sorted = currentSong.automationPoints
+            .filter { !isAutomationPointTrimmedOut($0) }
+            .sorted { a, b in
+                let ta = displayTime(forAutomationPoint: a)
+                let tb = displayTime(forAutomationPoint: b)
+                if abs(ta - tb) > 0.0001 { return ta < tb }
+                return a.id.uuidString < b.id.uuidString
+            }
+
+        for pt in sorted {
+            if pt.id == id { break }
+            for (k, v) in pt.trackFaders { state.trackVolumes[k] = v }
+            for (k, v) in pt.trackPans { state.trackPans[k] = v }
+            for (k, v) in pt.trackMutes { state.trackMutes[k] = v }
+            for (k, v) in pt.busFaders {
+                AutomationBaselineState.removeBusKeys(&state.busVolumes, name: k)
+                state.busVolumes[k] = v
+            }
+            for (k, v) in pt.busMutes {
+                AutomationBaselineState.removeBusKeys(&state.busMutes, name: k)
+                state.busMutes[k] = v
+            }
+            if let v = pt.padVolume { state.padVolume = v }
+            if let v = pt.padPan { state.padPan = v }
+            if let v = pt.padMuted { state.padMuted = v }
+            if let v = pt.midiMuted { state.midiMuted = v }
+        }
+        return state
+    }
+
+    public static func formatAutomationVolumeDB(_ volume: Float) -> String {
+        let gain = busLinearGain(forFader: volume)
+        if gain <= 0.0001 { return "-∞ dB" }
+        let db = 20.0 * log10(gain)
+        if abs(db) < 0.05 { return "0.0 dB" }
+        return String(format: "%+.1f dB", db)
+    }
+
+    public static func formatAutomationPan(_ pan: Float) -> String {
+        if abs(pan) < 0.01 { return "Pan C" }
+        let pct = Int((min(1.0, abs(pan)) * 100.0).rounded())
+        return pan < 0 ? "Pan L\(pct)" : "Pan R\(pct)"
+    }
+
+    public func recordedAutomationItems(for pointId: UUID) -> [AutomationRecordedItem] {
+        guard let point = currentSong.automationPoints.first(where: { $0.id == pointId }) else {
+            return []
+        }
+        let baseline = automationBaselineBeforePoint(id: pointId)
+        let isFullTrackSnapshot = !tracks.isEmpty && point.trackFaders.count >= tracks.count
+        let isFullBusSnapshot = !busses.isEmpty && point.busFaders.count >= busses.count && point.busMutes.count >= busses.count
+
+        var items: [AutomationRecordedItem] = []
+
+        func appendTrackItem(id: UUID, name: String) {
+            let vol = point.trackFaders[id]
+            let pan = point.trackPans[id]
+            let mute = point.trackMutes[id]
+            guard vol != nil || pan != nil || mute != nil else { return }
+
+            let baseVol = baseline.trackVolumes[id]
+            let basePan = baseline.trackPans[id]
+            let baseMute = baseline.trackMutes[id]
+
+            let volChanged = vol.map { v in baseVol.map { abs(v - $0) > 0.005 } ?? true } ?? false
+            let panChanged = pan.map { p in basePan.map { abs(p - $0) > 0.01 } ?? true } ?? false
+            let muteChanged = mute.map { m in baseMute.map { m != $0 } ?? true } ?? false
+
+            if isFullTrackSnapshot && !volChanged && !panChanged && !muteChanged {
+                return
+            }
+
+            var parts: [String] = []
+            if let mute, muteChanged {
+                parts.append(mute ? "Muted" : "Unmuted")
+            }
+            if let vol, volChanged {
+                parts.append(Self.formatAutomationVolumeDB(vol))
+            }
+            if let pan, panChanged {
+                parts.append(Self.formatAutomationPan(pan))
+            }
+            if parts.isEmpty {
+                if let mute, mute {
+                    parts.append("Muted")
+                }
+                if let vol {
+                    parts.append(Self.formatAutomationVolumeDB(vol))
+                } else if let pan {
+                    parts.append(Self.formatAutomationPan(pan))
+                } else if let mute {
+                    parts.append(mute ? "Muted" : "Unmuted")
+                }
+            }
+            items.append(
+                AutomationRecordedItem(
+                    id: "track-\(id.uuidString)",
+                    kind: .track(id),
+                    title: name,
+                    tag: nil,
+                    detail: parts.joined(separator: ", ")
+                )
+            )
+        }
+
+        var handledTrackIds = Set<UUID>()
+        for track in tracks {
+            handledTrackIds.insert(track.id)
+            appendTrackItem(id: track.id, name: track.name)
+        }
+        let orphanTrackIds = Set(point.trackFaders.keys)
+            .union(point.trackPans.keys)
+            .union(point.trackMutes.keys)
+            .subtracting(handledTrackIds)
+            .sorted { $0.uuidString < $1.uuidString }
+        for orphanId in orphanTrackIds {
+            appendTrackItem(id: orphanId, name: "Track")
+        }
+
+        var handledBusKeysLower = Set<String>()
+        for bus in busses {
+            handledBusKeysLower.insert(bus.name.lowercased())
+            let vol = AutomationBaselineState.lookupBus(point.busFaders, name: bus.name)
+            let mute = AutomationBaselineState.lookupBus(point.busMutes, name: bus.name)
+            guard vol != nil || mute != nil else { continue }
+
+            let baseVol = AutomationBaselineState.lookupBus(baseline.busVolumes, name: bus.name)
+            let baseMute = AutomationBaselineState.lookupBus(baseline.busMutes, name: bus.name)
+
+            let volChanged = vol.map { v in baseVol.map { abs(v - $0) > 0.005 } ?? true } ?? false
+            let muteChanged = mute.map { m in baseMute.map { m != $0 } ?? true } ?? false
+
+            if isFullBusSnapshot && !volChanged && !muteChanged {
+                continue
+            }
+
+            var parts: [String] = []
+            if let mute, muteChanged {
+                parts.append(mute ? "Muted" : "Unmuted")
+            }
+            if let vol, volChanged {
+                parts.append(Self.formatAutomationVolumeDB(vol))
+            }
+            if parts.isEmpty {
+                if let mute, mute {
+                    parts.append("Muted")
+                }
+                if let vol {
+                    parts.append(Self.formatAutomationVolumeDB(vol))
+                } else if let mute {
+                    parts.append(mute ? "Muted" : "Unmuted")
+                }
+            }
+            items.append(
+                AutomationRecordedItem(
+                    id: "bus-\(bus.name.lowercased())",
+                    kind: .bus(bus.name),
+                    title: bus.name,
+                    tag: "Bus",
+                    detail: parts.joined(separator: ", ")
+                )
+            )
+        }
+
+        let orphanBusNames = Set(point.busFaders.keys)
+            .union(point.busMutes.keys)
+            .filter { !handledBusKeysLower.contains($0.lowercased()) }
+            .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        for busName in orphanBusNames {
+            var parts: [String] = []
+            if let mute = AutomationBaselineState.lookupBus(point.busMutes, name: busName) {
+                parts.append(mute ? "Muted" : "Unmuted")
+            }
+            if let vol = AutomationBaselineState.lookupBus(point.busFaders, name: busName) {
+                parts.append(Self.formatAutomationVolumeDB(vol))
+            }
+            items.append(
+                AutomationRecordedItem(
+                    id: "bus-\(busName.lowercased())",
+                    kind: .bus(busName),
+                    title: busName,
+                    tag: "Bus",
+                    detail: parts.joined(separator: ", ")
+                )
+            )
+        }
+
+        if let padActive = point.padActive {
+            items.append(
+                AutomationRecordedItem(
+                    id: "pad-active",
+                    kind: .padActive,
+                    title: "Pad",
+                    tag: "Pad",
+                    detail: padActive ? "Start" : "Stop"
+                )
+            )
+        }
+        if let padKey = point.padKey {
+            let norm = AudioSampleBank.normalizeKeyForPad(padKey)
+            items.append(
+                AutomationRecordedItem(
+                    id: "pad-key",
+                    kind: .padKey,
+                    title: "Pad",
+                    tag: "Pad",
+                    detail: "Key \(norm)"
+                )
+            )
+        }
+        if let padPackId = point.padPackId {
+            let packName = PadLibraryManager.shared.resolvePack(for: padPackId)?.name ?? padPackId
+            items.append(
+                AutomationRecordedItem(
+                    id: "pad-pack",
+                    kind: .padPack,
+                    title: "Pad",
+                    tag: "Pad",
+                    detail: "Pack: \(packName)"
+                )
+            )
+        }
+        if let padMuted = point.padMuted {
+            items.append(
+                AutomationRecordedItem(
+                    id: "pad-muted",
+                    kind: .padMuted,
+                    title: "Pad",
+                    tag: "Pad",
+                    detail: padMuted ? "Muted" : "Unmuted"
+                )
+            )
+        }
+        if let padVol = point.padVolume {
+            items.append(
+                AutomationRecordedItem(
+                    id: "pad-volume",
+                    kind: .padVolume,
+                    title: "Pad",
+                    tag: "Pad",
+                    detail: Self.formatAutomationVolumeDB(padVol)
+                )
+            )
+        }
+        if let padPan = point.padPan {
+            items.append(
+                AutomationRecordedItem(
+                    id: "pad-pan",
+                    kind: .padPan,
+                    title: "Pad",
+                    tag: "Pad",
+                    detail: Self.formatAutomationPan(padPan)
+                )
+            )
+        }
+        if let padLinked = point.padLinked {
+            items.append(
+                AutomationRecordedItem(
+                    id: "pad-linked",
+                    kind: .padLinked,
+                    title: "Pad",
+                    tag: "Pad",
+                    detail: padLinked ? "Linked to Song Key" : "Unlinked Key"
+                )
+            )
+        }
+        if let midiMuted = point.midiMuted, (!isFullTrackSnapshot || midiMuted != baseline.midiMuted) {
+            items.append(
+                AutomationRecordedItem(
+                    id: "midi-muted",
+                    kind: .midiMuted,
+                    title: "MIDI",
+                    tag: "MIDI",
+                    detail: midiMuted ? "Muted" : "Unmuted"
+                )
+            )
+        }
+
+        return items
+    }
+
+    public func removeAutomationItem(_ kind: AutomationRecordedItemKind, from pointId: UUID) {
+        guard let idx = currentSong.automationPoints.firstIndex(where: { $0.id == pointId }) else { return }
+        let baseline = automationBaselineBeforePoint(id: pointId)
+        var point = currentSong.automationPoints[idx]
+
+        let isFullTrackSnapshot = !tracks.isEmpty && point.trackFaders.count >= tracks.count
+        let isFullBusSnapshot = !busses.isEmpty && point.busFaders.count >= busses.count && point.busMutes.count >= busses.count
+
+        // Prune untouched baseline entries on legacy full-snapshot cues before removing an item so
+        // untouched tracks/busses never stay behind and trigger false green automation highlights.
+        if isFullTrackSnapshot {
+            for track in tracks {
+                let vol = point.trackFaders[track.id]
+                let pan = point.trackPans[track.id]
+                let mute = point.trackMutes[track.id]
+                let baseVol = baseline.trackVolumes[track.id]
+                let basePan = baseline.trackPans[track.id]
+                let baseMute = baseline.trackMutes[track.id]
+                let volChanged = vol.map { v in baseVol.map { abs(v - $0) > 0.005 } ?? true } ?? false
+                let panChanged = pan.map { p in basePan.map { abs(p - $0) > 0.01 } ?? true } ?? false
+                let muteChanged = mute.map { m in baseMute.map { m != $0 } ?? true } ?? false
+                if !volChanged && !panChanged && !muteChanged {
+                    point.trackFaders.removeValue(forKey: track.id)
+                    point.trackPans.removeValue(forKey: track.id)
+                    point.trackMutes.removeValue(forKey: track.id)
+                }
+            }
+            if let m = point.midiMuted, m == baseline.midiMuted {
+                point.midiMuted = nil
+            }
+        }
+        if isFullBusSnapshot {
+            for bus in busses {
+                let vol = AutomationBaselineState.lookupBus(point.busFaders, name: bus.name)
+                let mute = AutomationBaselineState.lookupBus(point.busMutes, name: bus.name)
+                let baseVol = AutomationBaselineState.lookupBus(baseline.busVolumes, name: bus.name)
+                let baseMute = AutomationBaselineState.lookupBus(baseline.busMutes, name: bus.name)
+                let volChanged = vol.map { v in baseVol.map { abs(v - $0) > 0.005 } ?? true } ?? false
+                let muteChanged = mute.map { m in baseMute.map { m != $0 } ?? true } ?? false
+                if !volChanged && !muteChanged {
+                    AutomationBaselineState.removeBusKeys(&point.busFaders, name: bus.name)
+                    AutomationBaselineState.removeBusKeys(&point.busMutes, name: bus.name)
+                }
+            }
+        }
+
+        switch kind {
+        case .track(let trackId):
+            point.trackFaders.removeValue(forKey: trackId)
+            point.trackPans.removeValue(forKey: trackId)
+            point.trackMutes.removeValue(forKey: trackId)
+            if let track = tracks.first(where: { $0.id == trackId }) {
+                if let bv = baseline.trackVolumes[trackId] { track.volume = bv }
+                if let bp = baseline.trackPans[trackId] { track.pan = bp }
+                if let bm = baseline.trackMutes[trackId] { track.isMuted = bm }
+            }
+        case .bus(let busName):
+            AutomationBaselineState.removeBusKeys(&point.busFaders, name: busName)
+            AutomationBaselineState.removeBusKeys(&point.busMutes, name: busName)
+            if let bus = busses.first(where: { $0.name.lowercased() == busName.lowercased() }) {
+                if let bv = AutomationBaselineState.lookupBus(baseline.busVolumes, name: bus.name) {
+                    bus.volume = bv
+                }
+                if let bm = AutomationBaselineState.lookupBus(baseline.busMutes, name: bus.name) {
+                    bus.isMuted = bm
+                }
+            }
+        case .padActive:
+            point.padActive = nil
+        case .padMuted:
+            point.padMuted = nil
+            padChannelMuted = baseline.padMuted
+        case .padVolume:
+            point.padVolume = nil
+            padChannelVolume = baseline.padVolume
+        case .padPan:
+            point.padPan = nil
+            padChannelPan = baseline.padPan
+        case .padKey:
+            point.padKey = nil
+        case .padPack:
+            point.padPackId = nil
+        case .padLinked:
+            point.padLinked = nil
+        case .midiMuted:
+            point.midiMuted = nil
+            isMIDIMuted = baseline.midiMuted
+        }
+
+        currentSong.automationPoints[idx] = point
+        updateMatrix()
+        syncCurrentSongAutomationToSetlist(bypassUndoCoalesce: true)
     }
     
     public func loadAutomationPointValues(id: UUID) {
         guard let point = currentSong.automationPoints.first(where: { $0.id == id }) else { return }
+        if !baseTrackVolumes.isEmpty || !baseBusVolumes.isEmpty {
+            let baseline = automationBaselineBeforePoint(id: id)
+            for track in tracks {
+                if let vol = baseline.trackVolumes[track.id] { track.volume = vol }
+                if let pan = baseline.trackPans[track.id] { track.pan = pan }
+                if let mute = baseline.trackMutes[track.id] { track.isMuted = mute }
+            }
+            for bus in busses {
+                if let vol = AutomationBaselineState.lookupBus(baseline.busVolumes, name: bus.name) {
+                    bus.volume = vol
+                }
+                if let mute = AutomationBaselineState.lookupBus(baseline.busMutes, name: bus.name) {
+                    bus.isMuted = mute
+                }
+            }
+            padChannelVolume = baseline.padVolume
+            padChannelPan = baseline.padPan
+            padChannelMuted = baseline.padMuted
+            isMIDIMuted = baseline.midiMuted
+        }
         for track in tracks {
             if let vol = point.trackFaders[track.id] { track.volume = vol }
             if let pan = point.trackPans[track.id] { track.pan = pan }
             if let mute = point.trackMutes[track.id] { track.isMuted = mute }
         }
         for bus in busses {
-            if let vol = point.busFaders[bus.name] { bus.volume = vol }
-            if let mute = point.busMutes[bus.name] { bus.isMuted = mute }
+            let busLower = bus.name.lowercased()
+            if let vol = point.busFaders[bus.name] ?? point.busFaders.first(where: { $0.key.lowercased() == busLower })?.value {
+                bus.volume = vol
+            }
+            if let mute = point.busMutes[bus.name] ?? point.busMutes.first(where: { $0.key.lowercased() == busLower })?.value {
+                bus.isMuted = mute
+            }
         }
         if let m = point.midiMuted { isMIDIMuted = m }
         if let padLinked = point.padLinked { isPadLinked = padLinked }
@@ -1927,7 +2483,7 @@ extension MultitrackAudioEngine {
         objectWillChange.send()
     }
     
-    func syncCurrentSongAutomationToSetlist() {
+    func syncCurrentSongAutomationToSetlist(bypassUndoCoalesce: Bool = false) {
         if currentSong.activeArrangementId == nil && currentSong.isCurrentSectionsMatchingDefault {
             currentSong.defaultAutomationPoints = currentSong.automationPoints
         }
@@ -1935,7 +2491,8 @@ extension MultitrackAudioEngine {
             currentSetlist.songs[currentSongIndex].automationPoints = currentSong.automationPoints
             currentSetlist.songs[currentSongIndex].defaultAutomationPoints = currentSong.defaultAutomationPoints
         }
-        markSessionChanged()
+        rebuildCachedActiveAutomation()
+        markSessionChanged(bypassUndoCoalesce: bypassUndoCoalesce)
         objectWillChange.send()
     }
     

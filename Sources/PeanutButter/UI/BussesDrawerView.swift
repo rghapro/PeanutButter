@@ -209,11 +209,13 @@ public struct BussesDrawerView: View {
     @ViewBuilder
     private func subMixBusCard(for bus: AudioBus) -> some View {
         let assignedCount = engine.tracks.filter { $0.assignedBusName == bus.name }.count
+        let isAutomated = engine.isBusAutomated(bus.name)
+        let autoGreen = Color(red: 0.25, green: 0.88, blue: 0.45)
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(bus.name)
                     .font(.system(size: 13, weight: .bold))
-                    .foregroundColor(.white)
+                    .foregroundColor(isAutomated ? (bus.isMuted ? autoGreen.opacity(0.65) : autoGreen) : .white)
                     .lineLimit(1)
                 
                 Text("\(assignedCount) \(assignedCount == 1 ? "stem" : "stems")")

@@ -7,6 +7,7 @@ import AppKit
 public struct AddSongMenuPopoverView: View {
     @ObservedObject var engine: MultitrackAudioEngine
     @ObservedObject private var padManager = PadLibraryManager.shared
+    @ObservedObject private var libraryManager = LibraryBrowserManager.shared
 
     let insertAtIndex: Int?
     let onImportFromFinder: () -> Void
@@ -302,11 +303,7 @@ public struct AddSongMenuPopoverView: View {
                             .font(.system(size: 13, weight: .regular))
                             .foregroundColor(.white)
 
-                        TextField("Click & Pad", text: $nameText)
-                            .textFieldStyle(.plain)
-                            .multilineTextAlignment(.trailing)
-                            .font(.system(size: 13))
-                            .foregroundColor(.white)
+                        RightAlignedTextField("Click & Pad", text: $nameText, fontSize: 13, textColor: .white)
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 11)
@@ -824,9 +821,20 @@ public struct AddSongMenuPopoverView: View {
                                             Text(pack.name)
                                                 .font(.system(size: 13, weight: isSelected ? .bold : .regular))
                                                 .foregroundColor(.white)
-                                            Text(pack.subtitle)
-                                                .font(.system(size: 10))
-                                                .foregroundColor(Color(white: 0.52))
+                                                .lineLimit(1)
+                                                .truncationMode(.tail)
+                                            HStack(spacing: 4) {
+                                                if pack.isCloud {
+                                                    Image(systemName: "icloud.fill")
+                                                        .font(.system(size: 9))
+                                                        .foregroundColor(Color(red: 0.30, green: 0.85, blue: 0.98))
+                                                }
+                                                Text(pack.subtitle)
+                                                    .font(.system(size: 10))
+                                                    .foregroundColor(Color(white: 0.52))
+                                                    .lineLimit(1)
+                                                    .truncationMode(.tail)
+                                            }
                                         }
 
                                         Spacer()
@@ -865,6 +873,19 @@ public struct AddSongMenuPopoverView: View {
                                 }
                                 .contextMenu {
                                     if !pack.isBundled {
+                                        if libraryManager.isCloudConnected {
+                                            Button(pack.isCloud ? "Update Cloud Copy" : "Save to Cloud") {
+                                                DispatchQueue.global(qos: .userInitiated).async {
+                                                    _ = padManager.savePackToCloud(id: pack.id)
+                                                }
+                                            }
+                                            if pack.isCloud {
+                                                Button("Remove from Cloud...", role: .destructive) {
+                                                    _ = padManager.removePackFromCloud(id: pack.id)
+                                                }
+                                            }
+                                            Divider()
+                                        }
                                         Button("Rename Pad Pack...") {
                                             beginAddPadPackRename(for: pack)
                                         }
@@ -879,6 +900,66 @@ public struct AddSongMenuPopoverView: View {
                     }
                     .background(cardBackground)
                     .cornerRadius(10)
+
+                    if libraryManager.isCloudConnected && !padManager.cloudOnlyPacks.isEmpty {
+                        Text("CLOUD LIBRARY")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(Color(white: 0.52))
+                            .padding(.leading, 6)
+
+                        VStack(spacing: 0) {
+                            ForEach(Array(padManager.cloudOnlyPacks.enumerated()), id: \.element.id) { idx, pack in
+                                Button(action: {
+                                    DispatchQueue.global(qos: .userInitiated).async {
+                                        if case .success(let downloaded) = padManager.downloadCloudPack(id: pack.id) {
+                                            DispatchQueue.main.async {
+                                                selectedPadPackId = downloaded.id
+                                                navigate(to: .clickAndPad, forward: false)
+                                            }
+                                        }
+                                    }
+                                }) {
+                                    HStack(spacing: 10) {
+                                        padThumbnailView(for: pack)
+
+                                        VStack(alignment: .leading, spacing: 1.5) {
+                                            Text(pack.name)
+                                                .font(.system(size: 13))
+                                                .foregroundColor(.white.opacity(0.9))
+                                                .lineLimit(1)
+                                                .truncationMode(.tail)
+                                            HStack(spacing: 4) {
+                                                Image(systemName: "icloud.fill")
+                                                    .font(.system(size: 9))
+                                                    .foregroundColor(Color(red: 0.30, green: 0.85, blue: 0.98))
+                                                Text(pack.subtitle)
+                                                    .font(.system(size: 10))
+                                                    .foregroundColor(Color(white: 0.52))
+                                                    .lineLimit(1)
+                                                    .truncationMode(.tail)
+                                            }
+                                        }
+
+                                        Spacer()
+
+                                        Image(systemName: "icloud.and.arrow.down")
+                                            .font(.system(size: 12.5, weight: .semibold))
+                                            .foregroundColor(Color(red: 0.30, green: 0.85, blue: 0.98))
+                                    }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 10)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                if idx < padManager.cloudOnlyPacks.count - 1 {
+                                    rowDivider
+                                }
+                            }
+                        }
+                        .background(cardBackground)
+                        .cornerRadius(10)
+                    }
 
                     Button(action: {
                         padManager.promptUploadPadPack { success in

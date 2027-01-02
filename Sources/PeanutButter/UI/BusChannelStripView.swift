@@ -10,8 +10,7 @@ public struct BusChannelStripView: View {
     var onToggleExpand: (() -> Void)? = nil
     let onParametersChanged: () -> Void
     
-    @State private var didCommandResetFader: Bool = false
-    @State private var isNormalDragFader: Bool = false
+    @State private var faderDragState = VerticalFaderDragState()
 
     // Fader calibration
     private var capHeight: CGFloat { layout.faderCapHeight }
@@ -202,46 +201,42 @@ public struct BusChannelStripView: View {
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
-                            if didCommandResetFader { return }
-                            if !isNormalDragFader && NSEvent.isCommandKeyDown {
-                                didCommandResetFader = true
+                            switch faderDragState.handleChanged(
+                                startLocation: value.startLocation,
+                                currentLocation: value.location,
+                                currentVolume: bus.volume,
+                                slotWidth: slotWidth,
+                                slotHeight: slotHeight,
+                                capWidth: capWidth,
+                                capHeight: capHeight,
+                                travel: travel,
+                                isCommandDown: NSEvent.isCommandKeyDown
+                            ) {
+                            case .none:
+                                break
+                            case .resetToDefault:
                                 bus.volume = 0.80 // 0.0 dB unity
                                 onParametersChanged()
-                                return
+                            case .setLiveVolume(let norm):
+                                bus.volume = norm
+                                if let liveDrag = onLiveDragChanged {
+                                    liveDrag()
+                                } else {
+                                    onParametersChanged()
+                                }
                             }
-                            isNormalDragFader = true
-                            let clampedY = max(capHeight / 2, min(slotHeight - capHeight / 2, value.location.y))
-                            let norm = 1.0 - Float((clampedY - capHeight / 2) / travel)
-                            bus.volume = max(0.0, min(1.0, norm))
-                            if let liveDrag = onLiveDragChanged {
-                                liveDrag()
-                            } else {
+                        }
+                        .onEnded { value in
+                            if case .commitVolume(let finalNorm) = faderDragState.handleEnded(
+                                startLocation: value.startLocation,
+                                endLocation: value.location,
+                                capHeight: capHeight,
+                                slotHeight: slotHeight,
+                                travel: travel
+                            ) {
+                                bus.volume = finalNorm
                                 onParametersChanged()
                             }
-                        }
-                        .onEnded { _ in
-                            isNormalDragFader = false
-                            if didCommandResetFader {
-                                didCommandResetFader = false
-                                return
-                            }
-                            onParametersChanged()
-                        }
-                )
-                .simultaneousGesture(
-                    TapGesture(count: 1)
-                        .onEnded {
-                            if NSEvent.isCommandKeyDown {
-                                bus.volume = 0.80 // 0.0 dB unity
-                                onParametersChanged()
-                            }
-                        }
-                )
-                .simultaneousGesture(
-                    TapGesture(count: 2)
-                        .onEnded {
-                            bus.volume = 0.80 // 0.0 dB unity
-                            onParametersChanged()
                         }
                 )
             }
@@ -250,7 +245,7 @@ public struct BusChannelStripView: View {
             // 4. Bus Name Label (Clicking mutes bus; grays out when muted; height matched to Mixer ChannelStripView)
             let busGreen = Color(red: 0.25, green: 0.88, blue: 0.45)
             let busNameColor: Color = (isAutomationMode || isBusAutomated)
-                ? (bus.isMuted ? busGreen.opacity(0.38) : busGreen)
+                ? (bus.isMuted ? busGreen.opacity(0.65) : busGreen)
                 : (bus.isMuted ? Color(white: 0.38) : Color.white)
             Button(action: {
                 bus.isMuted.toggle()

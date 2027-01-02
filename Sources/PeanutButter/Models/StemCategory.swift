@@ -110,6 +110,28 @@ public enum StemCategory: Int, CaseIterable, Comparable, Sendable {
            name.contains("timbale") || name.contains("cowbell") || name.contains("cajon") {
             return .percussion
         }
+
+        // 11. Piano (Checked before Loops & FX so "Piano FX" stays in Piano)
+        if name.contains("piano") || name.contains("grand") || name.contains("rhodes") ||
+           name.contains("wurli") || name.contains("wurlitzer") || name.contains("e-piano") ||
+           name.contains("ep ") || name == "ep" || name.contains("upright p") {
+            return .piano
+        }
+        
+        // 12. Organs (Checked before Vocals so "Vox Organ" stays in Organs)
+        if name.contains("organ") || name.contains("b3") || name.contains("hammond") ||
+           name.contains("leslie") || name.contains("vox organ") {
+            return .organs
+        }
+
+        // 17. Vocals (Checked before Loops & FX so "Vox FX", "Vocal FX", "BGVS FX", and "Vocal Loop" stay in Vocals)
+        if name.contains("vocal") || name.contains("vox") || name.contains("bgv") ||
+           name.contains("choir") || name.contains("harmony") || name.contains("lead vox") ||
+           name.contains("lead voc") || name.contains("adlib") || name.contains("ad lib") ||
+           name.contains("tenor") || name.contains("alto") || name.contains("soprano") ||
+           name.contains("oohs") || name.contains("spoken word") {
+            return .vocals
+        }
         
         // 5. Loops
         if name.contains("loop") || name.contains("loops") || name.contains("beat") || name.contains("groove") {
@@ -122,19 +144,6 @@ public enum StemCategory: Int, CaseIterable, Comparable, Sendable {
            name.contains("sub drop") || name.contains("white noise") || name.contains("laser") ||
            name.contains("transition") {
             return .fx
-        }
-        
-        // 11. Piano (Acoustic & Electric Pianos)
-        if name.contains("piano") || name.contains("grand") || name.contains("rhodes") ||
-           name.contains("wurli") || name.contains("wurlitzer") || name.contains("e-piano") ||
-           name.contains("ep ") || name == "ep" || name.contains("upright p") {
-            return .piano
-        }
-        
-        // 12. Organs
-        if name.contains("organ") || name.contains("b3") || name.contains("hammond") ||
-           name.contains("leslie") || name.contains("vox organ") {
-            return .organs
         }
         
         // 14. Arps (Checked before generic Keys & Synths)
@@ -164,14 +173,6 @@ public enum StemCategory: Int, CaseIterable, Comparable, Sendable {
            name.contains("clarinet") || name.contains("oboe") || name.contains("bassoon") ||
            name.contains("piccolo") || name.contains("orchestra") || name.contains("orchestral") {
             return .orchestral
-        }
-        
-        // 17. Vocals (Lead, BGVs, Harmonies, Adlibs, Choir)
-        if name.contains("vocal") || name.contains("vox") || name.contains("bgv") ||
-           name.contains("choir") || name.contains("harmony") || name.contains("lead vox") ||
-           name.contains("lead voc") || name.contains("adlib") || name.contains("ad lib") ||
-           name.contains("tenor") || name.contains("alto") || name.contains("soprano") {
-            return .vocals
         }
         
         return .other
@@ -482,14 +483,79 @@ public enum StemCategory: Int, CaseIterable, Comparable, Sendable {
             .joined(separator: " ")
     }
 
-    /// Returns Playback's canonical sort order for a track, falling back to `StemCategory` order * 1000.
+    /// Unified lookup keyed by normalized full track names and normalized abbreviations (preferring lowest `order`).
+    private static let canonicalTrackLookup: [String: (order: Int, abbr: String)] = {
+        var map: [String: (order: Int, abbr: String)] = [:]
+        // 1. Insert normalized full names first so exact track names always take precedence.
+        for (rawKey, entry) in playbackTrackTable {
+            let normKey = normalizedTrackLookupKey(rawKey)
+            if let existing = map[normKey] {
+                if entry.order < existing.order {
+                    map[normKey] = entry
+                }
+            } else {
+                map[normKey] = entry
+            }
+        }
+        // 2. Insert normalized abbreviations (e.g. "vox fx", "sfx", "bgvs", "bgvs fx", "lv", "eg 1", "ag").
+        for (_, entry) in playbackTrackTable {
+            let normAbbr = normalizedTrackLookupKey(entry.abbr)
+            guard !normAbbr.isEmpty else { continue }
+            if let existing = map[normAbbr] {
+                if entry.order < existing.order && !playbackTrackTable.keys.contains(where: { normalizedTrackLookupKey($0) == normAbbr }) {
+                    map[normAbbr] = entry
+                }
+            } else {
+                map[normAbbr] = entry
+            }
+        }
+        // 3. Common shorthand aliases not literally in `playbackTrackTable`
+        let aliases: [(String, Int, String)] = [
+            ("vox", 236, "Vocals"),
+            ("vox fx", 270, "Vox FX"),
+            ("bgv", 248, "BGVS"),
+            ("bgv fx", 264, "BGVS FX")
+        ]
+        for (alias, order, abbr) in aliases {
+            if map[alias] == nil {
+                map[alias] = (order, abbr)
+            }
+        }
+        return map
+    }()
+
+    /// Returns Playback's canonical global sort order for a track (matching `parts.json` `order * 10`),
+    /// placing unrecognized custom tracks cleanly at the end of their instrument family.
     public static func playbackOrder(for trackName: String, role: TrackRole? = nil) -> Int {
-        if role == .click { return StemCategory.click.rawValue * 1000 + 1 }
-        if role == .guide { return StemCategory.guide.rawValue * 1000 + 12 }
-        let cat = category(for: trackName, role: role)
+        if role == .click { return 10 }
+        if role == .guide { return 120 }
         let key = normalizedTrackLookupKey(trackName)
-        let withinCategory = playbackTrackTable[key]?.order ?? 999
-        return cat.rawValue * 1000 + withinCategory
+        if let entry = canonicalTrackLookup[key] {
+            return entry.order * 10
+        }
+        let cat = category(for: trackName, role: role)
+        let anchor: Int
+        switch cat {
+        case .click: anchor = 1
+        case .guide: anchor = 12
+        case .drums: anchor = 20
+        case .loops: anchor = 36
+        case .fx: anchor = 40
+        case .percussion: anchor = 65
+        case .bass: anchor = 68
+        case .synthBass: anchor = 72
+        case .acousticGuitars: anchor = 94
+        case .electricGuitars: anchor = 117
+        case .piano: anchor = 128
+        case .organs: anchor = 132
+        case .keys: anchor = 144
+        case .arps: anchor = 147
+        case .synths: anchor = 154
+        case .orchestral: anchor = 235
+        case .vocals: anchor = 276
+        case .other: anchor = 300
+        }
+        return anchor * 10 + 5
     }
 
     /// Returns Playback's shortened track name for narrow mixer strips & menus (e.g. `Electric Guitar 1` -> `EG 1`, `Acoustic Guitar` -> `AG`).
@@ -500,7 +566,7 @@ public enum StemCategory: Int, CaseIterable, Comparable, Sendable {
         guard !trimmed.isEmpty else { return trackName }
 
         let key = normalizedTrackLookupKey(trimmed)
-        if let entry = playbackTrackTable[key] {
+        if let entry = canonicalTrackLookup[key] {
             return entry.abbr
         }
 

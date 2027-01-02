@@ -82,6 +82,7 @@ struct SessionUndoSnapshot: Equatable {
     let currentSongIndex: Int
     let currentSong: Song
     let masterVolume: Float
+    let isMIDIMuted: Bool
     let padChannelVolume: Float
     let padChannelPan: Float
     let padChannelMuted: Bool
@@ -205,6 +206,7 @@ extension MultitrackAudioEngine {
             currentSongIndex: currentSongIndex,
             currentSong: currentSong,
             masterVolume: masterVolume,
+            isMIDIMuted: isMIDIMuted,
             padChannelVolume: padChannelVolume,
             padChannelPan: padChannelPan,
             padChannelMuted: padChannelMuted,
@@ -224,7 +226,7 @@ extension MultitrackAudioEngine {
         canRedo = false
     }
 
-    func recordUndoCheckpointIfNeeded() {
+    func recordUndoCheckpointIfNeeded(bypassCoalesce: Bool = false) {
         guard !isApplyingUndoRedo else { return }
         let current = captureCurrentUndoSnapshot()
         guard let previous = baselineUndoSnapshot else {
@@ -234,7 +236,7 @@ extension MultitrackAudioEngine {
         guard current != previous else { return }
 
         let now = ProcessInfo.processInfo.systemUptime
-        if (now - lastUndoCommitTime) < 0.30 && !undoStack.isEmpty {
+        if !bypassCoalesce && (now - lastUndoCommitTime) < 0.30 && !undoStack.isEmpty {
             baselineUndoSnapshot = current
             lastUndoCommitTime = now
             if !redoStack.isEmpty {
@@ -342,6 +344,7 @@ extension MultitrackAudioEngine {
         }
 
         masterVolume = snapshot.masterVolume
+        isMIDIMuted = snapshot.isMIDIMuted
         padChannelVolume = snapshot.padChannelVolume
         padChannelPan = snapshot.padChannelPan
         padChannelMuted = snapshot.padChannelMuted
@@ -531,7 +534,8 @@ extension MultitrackAudioEngine {
                 setKeyAndTempo(
                     semitones: currentSong.transposeSemitones,
                     tempoBPM: currentSong.bpm,
-                    forSongIndex: currentSongIndex
+                    forSongIndex: currentSongIndex,
+                    markChanged: false
                 )
             }
 
@@ -693,20 +697,54 @@ extension MultitrackAudioEngine {
             modifiedDate: modifiedDate
         )
     }
+
+    /// Syncs an in-place `session.json` metadata edit authored on this Mac into engine revision tracking,
+    /// and updates `currentSetlist` in memory when `url` matches the currently open session without dirtying it.
+    @MainActor
+    public func applyExternalSetlistMetadataUpdate(
+        for url: URL,
+        meta: SessionPackageMetadata,
+        modifiedDate: Date = Date()
+    ) {
+        let stdTarget = url.standardizedFileURL
+        if let rev = meta.lastSavedRevisionId {
+            acknowledgedCloudRevisionIds.insert(rev)
+        }
+        let fileKey = url.lastPathComponent.lowercased()
+        let prevAck = acknowledgedCloudModDatesByFileName[fileKey] ?? .distantPast
+        acknowledgedCloudModDatesByFileName[fileKey] = max(prevAck, modifiedDate)
+        cloudUpdateDownloadGraceByPath[stdTarget.path] = Date().addingTimeInterval(5.0)
+
+        guard currentSessionURL?.standardizedFileURL == stdTarget else { return }
+
+        currentSetlist.name = meta.name
+        currentSetlist.date = meta.date
+        currentSetlist.scheduledDate = meta.scheduledDate ?? meta.date
+        currentSetlist.serviceType = meta.serviceType
+        currentSetlist.serviceTypeId = meta.serviceTypeId
+        currentSetlist.serviceTime = meta.serviceTime
+        currentSetlist.serviceTimes = meta.serviceTimes
+        hasCloudSetlistUpdate = false
+        currentSessionLoadedModDate = max(currentSessionLoadedModDate ?? .distantPast, modifiedDate)
+        if let rev = meta.lastSavedRevisionId {
+            currentSessionLoadedRevisionId = rev
+        }
+        objectWillChange.send()
+    }
     
-    public func markSessionChanged() {
+    public func markSessionChanged(bypassUndoCoalesce: Bool = false) {
         if Thread.isMainThread {
             if !hasUnsavedChanges {
                 hasUnsavedChanges = true
             }
-            recordUndoCheckpointIfNeeded()
+            recordUndoCheckpointIfNeeded(bypassCoalesce: bypassUndoCoalesce)
         } else {
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
                 if !self.hasUnsavedChanges {
                     self.hasUnsavedChanges = true
                 }
-                self.recordUndoCheckpointIfNeeded()
+                self.recordUndoCheckpointIfNeeded(bypassCoalesce: bypassUndoCoalesce)
             }
         }
     }
@@ -1861,7 +1899,7 @@ extension MultitrackAudioEngine {
             if currentSong.needsAudioTransform &&
                cachedTransformedBuffers(for: currentSong) == nil &&
                transposeTasksBySong[currentSong.id] == nil {
-                setKeyAndTempo(forSongIndex: currentSongIndex)
+                setKeyAndTempo(forSongIndex: currentSongIndex, markChanged: false)
             }
 
             if pendingPlayAfterHydration && !isCurrentSongTransposing && !isCurrentSongDownloading && !isWaitingForGeneratedClick {

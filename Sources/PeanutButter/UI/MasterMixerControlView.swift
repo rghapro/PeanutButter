@@ -11,8 +11,7 @@ public struct MasterMixerControlView: View {
     let onTogglePadPlayer: () -> Void
     
     @State private var dragMasterVolume: Float? = nil
-    @State private var didCommandResetMaster: Bool = false
-    @State private var isNormalDragMaster: Bool = false
+    @State private var faderDragState = VerticalFaderDragState()
     
     private var capHeight: CGFloat { layout.faderCapHeight }
     private var capWidth: CGFloat { layout.faderCapWidth }
@@ -114,7 +113,9 @@ public struct MasterMixerControlView: View {
                 MIDIMappableButton(targetId: "mute_midi", isMappingMode: engine.isEditMIDIMappingMode, action: {
                     engine.isMIDIMuted.toggle()
                     if engine.isEditAutomationMode {
-                        engine.recordCurrentAutomationPointValues()
+                        engine.recordAutomationMIDIMuted(engine.isMIDIMuted)
+                    } else {
+                        engine.markSessionChanged()
                     }
                 }) {
                     VStack(spacing: 1.5) {
@@ -267,50 +268,45 @@ public struct MasterMixerControlView: View {
                                         } else {
                                             midiManager.selectTarget("master_fader")
                                         }
-                                    } else {
-                                        if didCommandResetMaster { return }
-                                        if !isNormalDragMaster && NSEvent.isCommandKeyDown {
-                                            didCommandResetMaster = true
-                                            dragMasterVolume = nil
-                                            engine.masterVolume = 0.80 // 0 dB unity
-                                            return
-                                        }
-                                        isNormalDragMaster = true
-                                        let clampedY = max(capHeight / 2, min(slotHeight - capHeight / 2, value.location.y))
-                                        let norm = max(0.0, min(1.0, 1.0 - Float((clampedY - capHeight / 2) / travel)))
+                                        return
+                                    }
+                                    switch faderDragState.handleChanged(
+                                        startLocation: value.startLocation,
+                                        currentLocation: value.location,
+                                        currentVolume: dragMasterVolume ?? engine.masterVolume,
+                                        slotWidth: slotWidth,
+                                        slotHeight: slotHeight,
+                                        capWidth: capWidth,
+                                        capHeight: capHeight,
+                                        travel: travel,
+                                        isCommandDown: NSEvent.isCommandKeyDown
+                                    ) {
+                                    case .none:
+                                        break
+                                    case .resetToDefault:
+                                        dragMasterVolume = nil
+                                        engine.masterVolume = 0.80 // 0 dB unity
+                                    case .setLiveVolume(let norm):
                                         dragMasterVolume = norm
                                         engine.applyInteractiveMasterVolume(norm)
                                     }
                                 }
-                                .onEnded { _ in
-                                    isNormalDragMaster = false
-                                    if didCommandResetMaster {
-                                        didCommandResetMaster = false
+                                .onEnded { value in
+                                    guard !isMasterMapping else {
+                                        dragMasterVolume = nil
                                         return
                                     }
-                                    if !isMasterMapping, let finalVol = dragMasterVolume {
+                                    if case .commitVolume(let finalNorm) = faderDragState.handleEnded(
+                                        startLocation: value.startLocation,
+                                        endLocation: value.location,
+                                        capHeight: capHeight,
+                                        slotHeight: slotHeight,
+                                        travel: travel
+                                    ) {
                                         dragMasterVolume = nil
-                                        engine.commitInteractiveMasterVolume(finalVol)
+                                        engine.commitInteractiveMasterVolume(finalNorm)
                                     } else {
                                         dragMasterVolume = nil
-                                    }
-                                }
-                        )
-                        .simultaneousGesture(
-                            TapGesture(count: 1)
-                                .onEnded {
-                                    if !isMasterMapping && NSEvent.isCommandKeyDown {
-                                        dragMasterVolume = nil
-                                        engine.masterVolume = 0.80 // 0 dB unity
-                                    }
-                                }
-                        )
-                        .simultaneousGesture(
-                            TapGesture(count: 2)
-                                .onEnded {
-                                    if !isMasterMapping {
-                                        dragMasterVolume = nil
-                                        engine.masterVolume = 0.80 // 0 dB unity
                                     }
                                 }
                         )

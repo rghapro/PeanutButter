@@ -1234,6 +1234,8 @@ public struct SettingsSheetView: View {
                         if panel.runModal() == .OK, let url = panel.url {
                             library.setCloudLibraryFolder(url)
                             PadLibraryManager.shared.reloadPacks()
+                            CustomSampleLibraryManager.shared.refreshPacks()
+                            ServiceTypeManager.shared.reload()
                             clearJellyGDriveShareState()
                         }
                     }
@@ -1244,6 +1246,8 @@ public struct SettingsSheetView: View {
                             library.refreshSongs()
                             library.refreshSetlists()
                             PadLibraryManager.shared.reloadPacks()
+                            CustomSampleLibraryManager.shared.refreshPacks()
+                            ServiceTypeManager.shared.reload()
                         }
                         .controlSize(.small)
 
@@ -1258,6 +1262,8 @@ public struct SettingsSheetView: View {
                         Button("Disconnect") {
                             library.disconnectCloudLibrary()
                             PadLibraryManager.shared.reloadPacks()
+                            CustomSampleLibraryManager.shared.refreshPacks()
+                            ServiceTypeManager.shared.reload()
                             clearJellyGDriveShareState()
                         }
                         .controlSize(.small)

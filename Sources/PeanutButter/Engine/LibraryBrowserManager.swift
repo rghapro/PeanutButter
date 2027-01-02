@@ -98,6 +98,9 @@ public struct SetlistLibraryItem: Identifiable {
     public let lastSavedByDeviceId: String?
     public let scheduledDate: Date?
     public let serviceType: String?
+    public let serviceTypeId: UUID?
+    public let serviceTime: String?
+    public let serviceTimes: [String]?
 
     public init(
         id: URL,
@@ -116,7 +119,10 @@ public struct SetlistLibraryItem: Identifiable {
         lastSavedRevisionId: UUID? = nil,
         lastSavedByDeviceId: String? = nil,
         scheduledDate: Date? = nil,
-        serviceType: String? = nil
+        serviceType: String? = nil,
+        serviceTypeId: UUID? = nil,
+        serviceTime: String? = nil,
+        serviceTimes: [String]? = nil
     ) {
         self.id = id
         self.url = url
@@ -135,6 +141,9 @@ public struct SetlistLibraryItem: Identifiable {
         self.lastSavedByDeviceId = lastSavedByDeviceId
         self.scheduledDate = scheduledDate
         self.serviceType = serviceType
+        self.serviceTypeId = serviceTypeId
+        self.serviceTime = serviceTime
+        self.serviceTimes = serviceTimes
     }
 }
 
@@ -371,6 +380,10 @@ public final class LibraryBrowserManager: ObservableObject {
 
     public nonisolated static var cloudGuidesDirectoryURL: URL? {
         cloudRootDirectoryURL?.appendingPathComponent("GuideSamples", isDirectory: true)
+    }
+
+    public nonisolated static var cloudServiceTypesFileURL: URL? {
+        cloudRootDirectoryURL?.appendingPathComponent("service_types.json")
     }
 
     public nonisolated static func isURLInCloudLibrary(_ url: URL) -> Bool {
@@ -680,6 +693,7 @@ public final class LibraryBrowserManager: ObservableObject {
                 startCloudWatchers()
                 PlaybackFileManager.shared.migrateLegacyCloudStemsInBackground()
                 CustomSampleLibraryManager.shared.refreshPacks()
+                ServiceTypeManager.shared.reload()
                 PadLibraryManager.shared.warmCloudPacksAsync()
                 CustomSampleLibraryManager.shared.warmCloudPacksAsync()
                 return
@@ -694,6 +708,7 @@ public final class LibraryBrowserManager: ObservableObject {
             startCloudWatchers()
             PlaybackFileManager.shared.migrateLegacyCloudStemsInBackground()
             CustomSampleLibraryManager.shared.refreshPacks()
+            ServiceTypeManager.shared.reload()
             PadLibraryManager.shared.warmCloudPacksAsync()
             CustomSampleLibraryManager.shared.warmCloudPacksAsync()
         }
@@ -729,6 +744,7 @@ public final class LibraryBrowserManager: ObservableObject {
         refreshSetlists()
         PadLibraryManager.shared.reloadPacks()
         CustomSampleLibraryManager.shared.refreshPacks()
+        ServiceTypeManager.shared.reload()
         PadLibraryManager.shared.warmCloudPacksAsync()
         CustomSampleLibraryManager.shared.warmCloudPacksAsync()
     }
@@ -745,6 +761,7 @@ public final class LibraryBrowserManager: ObservableObject {
         refreshSetlists()
         PadLibraryManager.shared.reloadPacks()
         CustomSampleLibraryManager.shared.refreshPacks()
+        ServiceTypeManager.shared.reload()
     }
 
     private func ensureCloudSubdirectoriesExist(at root: URL) {
@@ -880,6 +897,7 @@ public final class LibraryBrowserManager: ObservableObject {
             self?.refreshSetlists()
             PadLibraryManager.shared.reloadPacks()
             CustomSampleLibraryManager.shared.refreshPacks()
+            ServiceTypeManager.shared.reload()
             PadLibraryManager.shared.warmCloudPacksAsync()
             CustomSampleLibraryManager.shared.warmCloudPacksAsync()
         }
@@ -1112,7 +1130,10 @@ public final class LibraryBrowserManager: ObservableObject {
                     lastSavedRevisionId: matchesURL ? revisionId : item.lastSavedRevisionId,
                     lastSavedByDeviceId: matchesURL ? deviceId : item.lastSavedByDeviceId,
                     scheduledDate: item.scheduledDate,
-                    serviceType: item.serviceType
+                    serviceType: item.serviceType,
+                    serviceTypeId: item.serviceTypeId,
+                    serviceTime: item.serviceTime,
+                    serviceTimes: item.serviceTimes
                 )
                 didModify = true
             }
@@ -1150,7 +1171,10 @@ public final class LibraryBrowserManager: ObservableObject {
                     lastSavedRevisionId: revisionId ?? item.lastSavedRevisionId,
                     lastSavedByDeviceId: item.lastSavedByDeviceId,
                     scheduledDate: item.scheduledDate,
-                    serviceType: item.serviceType
+                    serviceType: item.serviceType,
+                    serviceTypeId: item.serviceTypeId,
+                    serviceTime: item.serviceTime,
+                    serviceTimes: item.serviceTimes
                 )
                 didModify = true
             }
@@ -1158,6 +1182,57 @@ public final class LibraryBrowserManager: ObservableObject {
         if didModify {
             setlists = updated
         }
+    }
+
+    /// Invalidates the package cache for `url` and updates the matching in-memory `SetlistLibraryItem`
+    /// after an in-place `session.json` metadata edit.
+    @MainActor
+    @discardableResult
+    public func applyUpdatedSetlistMetadata(
+        url: URL,
+        meta: SessionPackageMetadata,
+        modifiedDate: Date = Date()
+    ) -> SetlistLibraryItem? {
+        Self.invalidateSetlistPackageCache(for: url)
+        if Self.isURLInCloudLibrary(url) {
+            recordCloudSetlistAccess(at: url, now: modifiedDate)
+        }
+        let effectiveScheduledDate = meta.scheduledDate ?? meta.date
+        let formattedDate = Self.formatSetlistLibraryDate(
+            scheduledDate: effectiveScheduledDate,
+            serviceTime: meta.serviceTime
+        )
+        let targetStdURL = url.standardizedFileURL
+        guard let idx = setlists.firstIndex(where: { $0.url.standardizedFileURL == targetStdURL }) else {
+            return nil
+        }
+        let item = setlists[idx]
+        let updatedItem = SetlistLibraryItem(
+            id: item.id,
+            url: item.url,
+            name: meta.name.isEmpty ? item.name : meta.name,
+            songCount: item.songCount,
+            formattedDate: formattedDate,
+            formattedDuration: item.formattedDuration,
+            artworks: item.artworks,
+            modifiedDate: max(item.modifiedDate, modifiedDate),
+            source: item.source,
+            isDownloaded: item.isDownloaded,
+            hasCloudUpdate: false,
+            changeDescription: meta.changeDescription,
+            hasUnresolvedServerUpdate: false,
+            lastSavedRevisionId: meta.lastSavedRevisionId,
+            lastSavedByDeviceId: meta.lastSavedByDeviceId,
+            scheduledDate: effectiveScheduledDate,
+            serviceType: meta.serviceType,
+            serviceTypeId: meta.serviceTypeId,
+            serviceTime: meta.serviceTime,
+            serviceTimes: meta.serviceTimes
+        )
+        var updated = setlists
+        updated[idx] = updatedItem
+        setlists = updated
+        return updatedItem
     }
 
     @MainActor
@@ -2315,6 +2390,21 @@ public final class LibraryBrowserManager: ObservableObject {
         return max(rootMod, jsonMod)
     }
 
+    public nonisolated static func formatSetlistLibraryDate(scheduledDate: Date, serviceTime: String?) -> String {
+        let rawTime = serviceTime?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !rawTime.isEmpty && rawTime.lowercased() != "none" {
+            let dateOnlyFmt = DateFormatter()
+            dateOnlyFmt.dateStyle = .medium
+            dateOnlyFmt.timeStyle = .none
+            return "\(dateOnlyFmt.string(from: scheduledDate)) • \(rawTime)"
+        } else {
+            let dateFmt = DateFormatter()
+            dateFmt.dateStyle = .medium
+            dateFmt.timeStyle = .short
+            return dateFmt.string(from: scheduledDate)
+        }
+    }
+
     private nonisolated static func inspectSetlistPackage(at url: URL, source: LibrarySource, cloudReadFailed: inout Bool) -> SetlistLibraryItem? {
         let fm = FileManager.default
         let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isDirectoryKey])
@@ -2349,7 +2439,10 @@ public final class LibraryBrowserManager: ObservableObject {
                 lastSavedRevisionId: cached.meta.lastSavedRevisionId,
                 lastSavedByDeviceId: cached.meta.lastSavedByDeviceId,
                 scheduledDate: cached.effectiveScheduledDate,
-                serviceType: cached.meta.serviceType
+                serviceType: cached.meta.serviceType,
+                serviceTypeId: cached.meta.serviceTypeId,
+                serviceTime: cached.meta.serviceTime,
+                serviceTimes: cached.meta.serviceTimes
             )
         }
 
@@ -2428,10 +2521,7 @@ public final class LibraryBrowserManager: ObservableObject {
             let formattedDur = String(format: "%d:%02d", mins, secs)
 
             let effectiveScheduledDate = meta.scheduledDate ?? meta.date
-            let dateFmt = DateFormatter()
-            dateFmt.dateStyle = .medium
-            dateFmt.timeStyle = .short
-            let dateStr = dateFmt.string(from: effectiveScheduledDate)
+            let dateStr = formatSetlistLibraryDate(scheduledDate: effectiveScheduledDate, serviceTime: meta.serviceTime)
 
             setlistPackageCache.set(
                 url: url,
@@ -2471,7 +2561,10 @@ public final class LibraryBrowserManager: ObservableObject {
                 lastSavedRevisionId: meta.lastSavedRevisionId,
                 lastSavedByDeviceId: meta.lastSavedByDeviceId,
                 scheduledDate: effectiveScheduledDate,
-                serviceType: meta.serviceType
+                serviceType: meta.serviceType,
+                serviceTypeId: meta.serviceTypeId,
+                serviceTime: meta.serviceTime,
+                serviceTimes: meta.serviceTimes
             )
         }
 

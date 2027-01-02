@@ -69,6 +69,14 @@ public struct PlaybackTrackSlot: Identifiable, Hashable {
         if localM4AURL != nil { return false }
         return true
     }
+
+    /// True when this slot is a musical stem (not Click/Guide/subdivision) that lacks local Playback `.m4a` audio.
+    public var needsMusicalAudio: Bool {
+        guard needsUserAudio else { return false }
+        if isClickOrGuide { return false }
+        let role = StemTrack.autoDetectRole(for: title)
+        return role != .click && role != .guide
+    }
 }
 
 public struct PlaybackUniqueSong: Identifiable, Hashable {
@@ -120,10 +128,39 @@ public struct PlaybackUniqueSong: Identifiable, Hashable {
         if isClickAndPad { return 0 }
         return tracks.filter { $0.needsUserAudio }.count
     }
+
+    /// Number of musical (non-Click/Guide) tracks that lack local Playback `.m4a` audio.
+    public var missingMusicalAudioCount: Int {
+        if isClickAndPad { return 0 }
+        return tracks.filter { $0.needsMusicalAudio }.count
+    }
     
     public var embeddedM4ACount: Int {
         tracks.filter { $0.localM4AURL != nil }.count
     }
+
+    /// True when this song already has playable audio ready without an external folder
+    /// (Click & Pad, or at least one local Playback `.m4a` stem and zero missing musical stems).
+    public var hasCompletePlaybackAudio: Bool {
+        if isClickAndPad { return true }
+        return embeddedM4ACount > 0 && missingMusicalAudioCount == 0
+    }
+}
+
+public struct PlaybackSetlistAudioReadiness: Hashable, Sendable {
+    public let readySongCount: Int
+    public let totalSongCount: Int
+
+    public var allReady: Bool {
+        totalSongCount > 0 && readySongCount >= totalSongCount
+    }
+}
+
+public struct PlaybackLibraryAudioReadinessSummary: Sendable {
+    public let bySetlistPK: [Int64: PlaybackSetlistAudioReadiness]
+    public let uniqueLibrarySongCount: Int
+    public let readyLibrarySongCount: Int
+    public let libraryCandidates: [LibrarySongCandidate]
 }
 
 public struct LibrarySongCandidate: Identifiable, Hashable, Sendable {
@@ -217,7 +254,7 @@ public struct PlaybackSongMatch: Identifiable {
     }
 
     public var isAudioSatisfied: Bool {
-        song.isClickAndPad || matchedLibrarySong != nil || matchedFolderURL != nil || song.needsAudioCount == 0
+        song.isClickAndPad || matchedLibrarySong != nil || matchedFolderURL != nil || song.hasCompletePlaybackAudio
     }
     
     public var tracksNeedingUserAudio: [PlaybackTrackSlot] {
@@ -729,6 +766,152 @@ public final class PlaybackImporter {
                 ))
             }
             return results
+        }
+    }
+
+    /// Quickly computes per-setlist and overall library audio readiness for Step 1 badges,
+    /// deduplicating repeated songs across playlists so each unique song is inspected once.
+    public func fetchAudioReadinessSummary(
+        dbURL: URL,
+        songsDirURL: URL,
+        cloudSongsDir: URL?,
+        localSongsDir: URL
+    ) -> PlaybackLibraryAudioReadinessSummary {
+        let candidates = loadLibrarySongCandidates(
+            cloudSongsDir: cloudSongsDir,
+            localSongsDir: localSongsDir
+        )
+
+        do {
+            return try withReadOnlySnapshot(dbURL: dbURL) { db in
+                let keyMap = loadKeyMap(db: db)
+                let sql = """
+                SELECT ZSETLIST, Z_PK, COALESCE(ZTITLE, 'Untitled Song'), COALESCE(ZARTISTNAME, ''),
+                       COALESCE(ZCONTENTID, 0), COALESCE(ZCONTENTTYPEID, 0),
+                       COALESCE(ZBPM, 120.0), COALESCE(ZKEYID, 0),
+                       COALESCE(ZWORKINGCOPYARRANGEMENTID, 0), COALESCE(ZSTOREDBEHAVIORTYPE, 0)
+                FROM ZSONG
+                ORDER BY COALESCE(Z_PK, 0) DESC
+                """
+                var stmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                    return PlaybackLibraryAudioReadinessSummary(
+                        bySetlistPK: [:],
+                        uniqueLibrarySongCount: 0,
+                        readyLibrarySongCount: 0,
+                        libraryCandidates: candidates
+                    )
+                }
+                defer { sqlite3_finalize(stmt) }
+
+                var setlistTotals: [Int64: Int] = [:]
+                var setlistReady: [Int64: Int] = [:]
+                var uniqueSongByKey: [String: PlaybackUniqueSong] = [:]
+                var setlistKeys: [(setlistPK: Int64, contentKey: String, isClickAndPad: Bool)] = []
+
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    let setlistPK = sqlite3_column_int64(stmt, 0)
+                    let songPK = sqlite3_column_int64(stmt, 1)
+                    let title = columnString(stmt, 2) ?? "Untitled Song"
+                    let artist = columnString(stmt, 3) ?? ""
+                    let contentId = sqlite3_column_int64(stmt, 4)
+                    let contentTypeId = sqlite3_column_int64(stmt, 5)
+                    let bpm = sqlite3_column_double(stmt, 6)
+                    let keyId = sqlite3_column_int64(stmt, 7)
+                    let workingArrId = sqlite3_column_int64(stmt, 8)
+                    let behaviorType = sqlite3_column_int64(stmt, 9)
+
+                    if setlistPK > 0 {
+                        setlistTotals[setlistPK, default: 0] += 1
+                    }
+
+                    if Self.isClickAndPadSong(contentTypeId: contentTypeId, storedBehaviorType: behaviorType) {
+                        if setlistPK > 0 {
+                            setlistReady[setlistPK, default: 0] += 1
+                            setlistKeys.append((setlistPK, "", true))
+                        }
+                        continue
+                    }
+
+                    let contentKey = Self.makeContentKey(
+                        contentTypeId: contentTypeId,
+                        contentId: contentId,
+                        title: title,
+                        artist: artist
+                    )
+                    if setlistPK > 0 {
+                        setlistKeys.append((setlistPK, contentKey, false))
+                    }
+
+                    if uniqueSongByKey[contentKey] == nil {
+                        let arrPK = resolveWorkingArrangementPK(db: db, songPK: songPK, workingArrId: workingArrId)
+                        let tracks = arrPK.map {
+                            fetchTrackSlots(
+                                db: db,
+                                arrangementPK: $0,
+                                songsDirURL: songsDirURL,
+                                contentTypeId: contentTypeId,
+                                contentId: contentId
+                            )
+                        } ?? []
+                        uniqueSongByKey[contentKey] = PlaybackUniqueSong(
+                            id: contentKey,
+                            representativeSongPK: songPK,
+                            title: title,
+                            artist: artist,
+                            contentId: contentId,
+                            contentTypeId: contentTypeId,
+                            bpm: bpm > 0 ? bpm : 120.0,
+                            musicalKey: keyMap[keyId] ?? "C",
+                            artworkData: nil,
+                            tracks: tracks,
+                            isClickAndPad: false
+                        )
+                    }
+                }
+
+                let uniqueSongs = Array(uniqueSongByKey.values)
+                let matches = matchLibrarySongs(
+                    for: uniqueSongs,
+                    candidates: candidates,
+                    fallbackFolderRoot: nil
+                )
+                var isReadyByKey: [String: Bool] = [:]
+                var readyLibraryCount = 0
+                for match in matches {
+                    let ready = match.song.hasCompletePlaybackAudio || match.matchedLibrarySong != nil
+                    isReadyByKey[match.song.id] = ready
+                    if ready { readyLibraryCount += 1 }
+                }
+
+                for entry in setlistKeys where !entry.isClickAndPad {
+                    if isReadyByKey[entry.contentKey] == true {
+                        setlistReady[entry.setlistPK, default: 0] += 1
+                    }
+                }
+
+                var bySetlistPK: [Int64: PlaybackSetlistAudioReadiness] = [:]
+                for (slPK, total) in setlistTotals {
+                    bySetlistPK[slPK] = PlaybackSetlistAudioReadiness(
+                        readySongCount: setlistReady[slPK, default: 0],
+                        totalSongCount: total
+                    )
+                }
+
+                return PlaybackLibraryAudioReadinessSummary(
+                    bySetlistPK: bySetlistPK,
+                    uniqueLibrarySongCount: uniqueSongs.count,
+                    readyLibrarySongCount: readyLibraryCount,
+                    libraryCandidates: candidates
+                )
+            }
+        } catch {
+            return PlaybackLibraryAudioReadinessSummary(
+                bySetlistPK: [:],
+                uniqueLibrarySongCount: 0,
+                readyLibrarySongCount: 0,
+                libraryCandidates: candidates
+            )
         }
     }
     
@@ -4202,6 +4385,9 @@ public final class PlaybackImporter {
             var beat = 1
             var accentIdx = 0
             var tempoIdx = 0
+            var tsIdx = 0
+            var currentNum = timeSignatures.first?.numerator ?? 4
+            var currentDen = timeSignatures.first?.denominator ?? 4
             var currentBPM = tempoPoints.first?.bpm ?? baseBPM
             var prevTime: TimeInterval = -1.0
             
@@ -4213,6 +4399,11 @@ public final class PlaybackImporter {
                 while tempoIdx + 1 < tempoPoints.count && qt + 0.02 >= tempoPoints[tempoIdx + 1].time {
                     tempoIdx += 1
                     currentBPM = tempoPoints[tempoIdx].bpm
+                }
+                while tsIdx + 1 < timeSignatures.count && qt + 0.02 >= timeSignatures[tsIdx + 1].time {
+                    tsIdx += 1
+                    currentNum = timeSignatures[tsIdx].numerator
+                    currentDen = timeSignatures[tsIdx].denominator
                 }
                 
                 while accentIdx < clickAccents.count && clickAccents[accentIdx] < qt - 0.03 {
@@ -4235,12 +4426,54 @@ public final class PlaybackImporter {
                     time: qt,
                     bar: bar,
                     beat: beat,
-                    instantaneousBPM: currentBPM
+                    instantaneousBPM: currentBPM,
+                    timeSignatureNumerator: currentNum,
+                    timeSignatureDenominator: currentDen
                 ))
             }
             
             if !markers.isEmpty {
-                return markers
+                if timeSignatures.count <= 1 {
+                    return Song.expandCompoundDottedQuarterBeatGrid(
+                        markers,
+                        timeSignatureNumerator: timeSignatures.first?.numerator ?? 4,
+                        timeSignatureDenominator: timeSignatures.first?.denominator ?? 4,
+                        fallbackBPM: tempoPoints.first?.bpm ?? baseBPM
+                    )
+                }
+                var expanded: [BeatGridMarker] = []
+                expanded.reserveCapacity(markers.count)
+                for i in 0..<markers.count {
+                    let m = markers[i]
+                    let mNum = m.timeSignatureNumerator ?? 4
+                    let mDen = m.timeSignatureDenominator ?? 4
+                    if Song.isCompoundEighthMeter(numerator: mNum, denominator: mDen) {
+                        let localBPM = m.instantaneousBPM > 20.0 ? m.instantaneousBPM : max(20.0, baseBPM)
+                        let expectedEighthDur = (60.0 / localBPM) * 0.5
+                        let defaultBigBeatDur = 3.0 * expectedEighthDur
+                        let nextGap = (i + 1 < markers.count && markers[i + 1].time > m.time + 0.05)
+                            ? (markers[i + 1].time - m.time)
+                            : defaultBigBeatDur
+                        if expectedEighthDur > 0.001 && (nextGap / expectedEighthDur) >= 2.2 {
+                            let baseBeatIndex = max(0, m.beat - 1) * 3
+                            for sub in 0..<3 {
+                                let beatNum = ((baseBeatIndex + sub) % mNum) + 1
+                                let subTime = m.time + (Double(sub) / 3.0) * nextGap
+                                expanded.append(BeatGridMarker(
+                                    time: subTime,
+                                    bar: m.bar,
+                                    beat: beatNum,
+                                    instantaneousBPM: m.instantaneousBPM,
+                                    timeSignatureNumerator: mNum,
+                                    timeSignatureDenominator: mDen
+                                ))
+                            }
+                            continue
+                        }
+                    }
+                    expanded.append(m)
+                }
+                return expanded
             }
         }
         
@@ -4277,7 +4510,9 @@ public final class PlaybackImporter {
                 time: t,
                 bar: bar,
                 beat: beat,
-                instantaneousBPM: currentBPM
+                instantaneousBPM: currentBPM,
+                timeSignatureNumerator: currentNum,
+                timeSignatureDenominator: currentDen
             ))
             
             let beatDur = (60.0 / max(20.0, currentBPM)) * (4.0 / Double(max(1, currentDen)))

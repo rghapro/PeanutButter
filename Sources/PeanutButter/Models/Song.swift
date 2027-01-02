@@ -1426,18 +1426,112 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
         return val > 20.0 ? val : max(20.0, bpm)
     }
     
+    /// Returns true for compound /8 meters (3/8, 6/8, 9/8, 12/8, etc.) where eighth notes group in threes.
+    public static func isCompoundEighthMeter(numerator: Int, denominator: Int) -> Bool {
+        denominator == 8 && numerator >= 3 && numerator % 3 == 0
+    }
+
+    /// Expands a Playback-style dotted-quarter beat grid (e.g. 4 markers/bar in 12/8, 3 in 9/8, 2 in 6/8)
+    /// into full eighth-note BeatGridMarkers stamped with the song's compound /8 time signature.
+    /// Leaves already-expanded grids and non-compound meters untouched.
+    public static func expandCompoundDottedQuarterBeatGrid(
+        _ grid: [BeatGridMarker],
+        timeSignatureNumerator: Int,
+        timeSignatureDenominator: Int,
+        fallbackBPM: Double
+    ) -> [BeatGridMarker] {
+        guard isCompoundEighthMeter(numerator: timeSignatureNumerator, denominator: timeSignatureDenominator),
+              !grid.isEmpty else {
+            return grid
+        }
+
+        let ordered: [BeatGridMarker] = {
+            if grid.count <= 1 { return grid }
+            var isSorted = true
+            for i in 1..<grid.count where grid[i].time < grid[i - 1].time {
+                isSorted = false
+                break
+            }
+            return isSorted ? grid : grid.sorted { $0.time < $1.time }
+        }()
+
+        let bigBeatsPerBar = timeSignatureNumerator / 3
+        var countsByBar: [Int: Int] = [:]
+        var sampledBars: [Int] = []
+        var sampledBarSet = Set<Int>()
+        for marker in ordered {
+            if !sampledBarSet.contains(marker.bar) {
+                if sampledBars.count >= 8 { break }
+                sampledBarSet.insert(marker.bar)
+                sampledBars.append(marker.bar)
+            }
+            if let mNum = marker.timeSignatureNumerator, mNum != timeSignatureNumerator {
+                return ordered
+            }
+            countsByBar[marker.bar, default: 0] += 1
+        }
+
+        let hasBigBeatBar = countsByBar.values.contains { $0 == bigBeatsPerBar }
+        let hasMoreThanBigBeats = countsByBar.values.contains { $0 > bigBeatsPerBar }
+        guard hasBigBeatBar && !hasMoreThanBigBeats else {
+            return ordered
+        }
+
+        if ordered.count >= 2 {
+            let refBPM = ordered[0].instantaneousBPM > 20.0 ? ordered[0].instantaneousBPM : max(20.0, fallbackBPM)
+            let expectedEighthDur = (60.0 / refBPM) * 0.5
+            let gap = ordered[1].time - ordered[0].time
+            if expectedEighthDur > 0.001 && (gap / expectedEighthDur) < 2.2 {
+                return ordered
+            }
+        }
+
+        var expanded: [BeatGridMarker] = []
+        expanded.reserveCapacity(ordered.count * 3)
+        for i in 0..<ordered.count {
+            let marker = ordered[i]
+            let localBPM = marker.instantaneousBPM > 20.0 ? marker.instantaneousBPM : max(20.0, fallbackBPM)
+            let defaultBigBeatDur = 3.0 * (60.0 / localBPM) * 0.5
+            let stepDur = (i + 1 < ordered.count && ordered[i + 1].time > marker.time + 0.05)
+                ? (ordered[i + 1].time - marker.time)
+                : defaultBigBeatDur
+            let baseBeatIndex = max(0, marker.beat - 1) * 3
+            for sub in 0..<3 {
+                let beatNum = ((baseBeatIndex + sub) % timeSignatureNumerator) + 1
+                let subTime = marker.time + (Double(sub) / 3.0) * stepDur
+                expanded.append(BeatGridMarker(
+                    time: subTime,
+                    bar: marker.bar,
+                    beat: beatNum,
+                    instantaneousBPM: marker.instantaneousBPM,
+                    timeSignatureNumerator: timeSignatureNumerator,
+                    timeSignatureDenominator: timeSignatureDenominator
+                ))
+            }
+        }
+        return expanded
+    }
+
     /// Builds the source-timeline beat grid incorporating any mid-song `timeSignatureChanges` and `tempoEvents`.
     public func sourceBeatGrid(upToDuration: TimeInterval? = nil) -> [BeatGridMarker] {
         let sortedChanges = timeSignatureChanges.sorted { $0.audioTime < $1.audioTime }
         let spans = resolvedTempoSpans()
         if sortedChanges.isEmpty && spans.isEmpty {
-            if beatGrid.count <= 1 { return beatGrid }
-            var isSorted = true
-            for i in 1..<beatGrid.count where beatGrid[i].time < beatGrid[i - 1].time {
-                isSorted = false
-                break
-            }
-            return isSorted ? beatGrid : beatGrid.sorted { $0.time < $1.time }
+            let orderedGrid: [BeatGridMarker] = {
+                if beatGrid.count <= 1 { return beatGrid }
+                var isSorted = true
+                for i in 1..<beatGrid.count where beatGrid[i].time < beatGrid[i - 1].time {
+                    isSorted = false
+                    break
+                }
+                return isSorted ? beatGrid : beatGrid.sorted { $0.time < $1.time }
+            }()
+            return Self.expandCompoundDottedQuarterBeatGrid(
+                orderedGrid,
+                timeSignatureNumerator: timeSignatureNumerator,
+                timeSignatureDenominator: timeSignatureDenominator,
+                fallbackBPM: bpm
+            )
         }
 
         if spans.isEmpty && !beatGrid.isEmpty {
@@ -2297,8 +2391,48 @@ public struct Song: Identifiable, Hashable, Sendable, Codable {
     }
     
     public var formattedDuration: String {
-        let sec = Int(totalDuration)
-        return String(format: "%d:%02d", sec / 60, sec % 60)
+        Self.formatDurationMMSS(totalDuration)
+    }
+
+    public static func formatDurationMMSS(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds))
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+
+    /// Computes the duration for a specific arrangement (active edits, saved arrangement, or Default),
+    /// scaled to `targetBPM` (or that arrangement's saved BPM / original BPM when switching).
+    public func effectiveDuration(forArrangementId arrangementId: UUID?, targetBPM: Double? = nil) -> TimeInterval {
+        let chosenSections: [SongSection]
+        let savedArrangementBPM: Double?
+        if arrangementId == activeArrangementId {
+            chosenSections = sections
+            savedArrangementBPM = nil
+        } else if let arrId = arrangementId,
+                  let arr = savedArrangements.first(where: { $0.id == arrId }) {
+            chosenSections = arr.sections
+            savedArrangementBPM = (arr.bpm.flatMap { $0 > 0 ? $0 : nil })
+        } else {
+            chosenSections = defaultSections.isEmpty ? sections : defaultSections
+            savedArrangementBPM = originalBPM > 0 ? originalBPM : nil
+        }
+
+        let baseDuration = chosenSections.map { $0.endTime }.max() ?? 0.0
+        guard baseDuration > 0 else { return 0.0 }
+
+        let currentBPM = bpm > 0 ? bpm : (originalBPM > 0 ? originalBPM : 120.0)
+        let resolvedTargetBPM: Double
+        if let explicit = targetBPM, explicit > 0 {
+            resolvedTargetBPM = explicit
+        } else if let arrBPM = savedArrangementBPM, arrBPM > 0 {
+            resolvedTargetBPM = arrBPM
+        } else {
+            resolvedTargetBPM = currentBPM
+        }
+
+        guard abs(resolvedTargetBPM - currentBPM) > 0.005 else {
+            return baseDuration
+        }
+        return baseDuration * (currentBPM / resolvedTargetBPM)
     }
 
     public func isContinueClickEffective(isLastSongInSetlist: Bool) -> Bool {
@@ -2467,7 +2601,9 @@ public struct Setlist: Identifiable, Hashable, Sendable, Codable {
     public var name: String
     public var date: Date
     public var serviceType: String?
+    public var serviceTypeId: UUID?
     public var serviceTime: String?
+    public var serviceTimes: [String]?
     public var scheduledDate: Date?
     public var songs: [Song]
     
@@ -2476,7 +2612,9 @@ public struct Setlist: Identifiable, Hashable, Sendable, Codable {
         name: String = "Sunday Morning Set",
         date: Date = Date(),
         serviceType: String? = nil,
+        serviceTypeId: UUID? = nil,
         serviceTime: String? = nil,
+        serviceTimes: [String]? = nil,
         scheduledDate: Date? = nil,
         songs: [Song] = []
     ) {
@@ -2484,9 +2622,17 @@ public struct Setlist: Identifiable, Hashable, Sendable, Codable {
         self.name = name
         self.date = date
         self.serviceType = serviceType
+        self.serviceTypeId = serviceTypeId
         self.serviceTime = serviceTime
+        self.serviceTimes = serviceTimes
         self.scheduledDate = scheduledDate ?? date
         self.songs = songs
+    }
+
+    public var resolvedServiceStartTimes: [ServiceStartTime] {
+        let fromArray = ServiceStartTime.parse(serviceTimes)
+        if !fromArray.isEmpty { return fromArray }
+        return ServiceStartTime.parse(serviceTime)
     }
     
     public var totalSongsCount: Int {

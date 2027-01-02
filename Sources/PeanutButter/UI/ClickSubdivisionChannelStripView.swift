@@ -11,8 +11,7 @@ public struct ClickSubdivisionChannelStripView: View {
     private let capHeight: CGFloat = 34
     private let capWidth: CGFloat = 42
     @State private var draggingVolume: Float? = nil
-    @State private var didCommandResetFader: Bool = false
-    @State private var isNormalDragFader: Bool = false
+    @State private var faderDragState = VerticalFaderDragState()
     
     public init(subdivision: ClickSubdivision, engine: MultitrackAudioEngine) {
         self.subdivision = subdivision
@@ -172,45 +171,38 @@ public struct ClickSubdivisionChannelStripView: View {
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
-                            if didCommandResetFader { return }
-                            if !isNormalDragFader && NSEvent.isCommandKeyDown {
-                                didCommandResetFader = true
+                            switch faderDragState.handleChanged(
+                                startLocation: value.startLocation,
+                                currentLocation: value.location,
+                                currentVolume: volume,
+                                slotWidth: slotWidth,
+                                slotHeight: slotHeight,
+                                capWidth: capWidth,
+                                capHeight: capHeight,
+                                travel: travel,
+                                isCommandDown: NSEvent.isCommandKeyDown
+                            ) {
+                            case .none:
+                                break
+                            case .resetToDefault:
                                 draggingVolume = nil
                                 engine.setClickSubdivisionVolume(subdivision: subdivision, volume: defaultSubdivisionVolume, commit: true)
-                                return
+                            case .setLiveVolume(let norm):
+                                draggingVolume = norm
+                                engine.setClickSubdivisionVolume(subdivision: subdivision, volume: norm, commit: false)
                             }
-                            isNormalDragFader = true
-                            let clampedY = max(capHeight / 2, min(slotHeight - capHeight / 2, value.location.y))
-                            let norm = max(0.0, min(1.0, 1.0 - Float((clampedY - capHeight / 2) / travel)))
-                            draggingVolume = norm
-                            engine.setClickSubdivisionVolume(subdivision: subdivision, volume: norm, commit: false)
                         }
                         .onEnded { value in
-                            isNormalDragFader = false
-                            if didCommandResetFader {
-                                didCommandResetFader = false
-                                return
-                            }
-                            let clampedY = max(capHeight / 2, min(slotHeight - capHeight / 2, value.location.y))
-                            let norm = max(0.0, min(1.0, 1.0 - Float((clampedY - capHeight / 2) / travel)))
-                            draggingVolume = nil
-                            engine.setClickSubdivisionVolume(subdivision: subdivision, volume: norm, commit: true)
-                        }
-                )
-                .simultaneousGesture(
-                    TapGesture(count: 1)
-                        .onEnded {
-                            if NSEvent.isCommandKeyDown {
+                            if case .commitVolume(let finalNorm) = faderDragState.handleEnded(
+                                startLocation: value.startLocation,
+                                endLocation: value.location,
+                                capHeight: capHeight,
+                                slotHeight: slotHeight,
+                                travel: travel
+                            ) {
                                 draggingVolume = nil
-                                engine.setClickSubdivisionVolume(subdivision: subdivision, volume: defaultSubdivisionVolume, commit: true)
+                                engine.setClickSubdivisionVolume(subdivision: subdivision, volume: finalNorm, commit: true)
                             }
-                        }
-                )
-                .simultaneousGesture(
-                    TapGesture(count: 2)
-                        .onEnded {
-                            draggingVolume = nil
-                            engine.setClickSubdivisionVolume(subdivision: subdivision, volume: defaultSubdivisionVolume, commit: true)
                         }
                 )
             }

@@ -141,7 +141,7 @@ public final class ClickGenerator: @unchecked Sendable {
         let eighthSample = soundType.isSampled ? AudioSampleBank.shared.getClickSample(sound: soundType, subdivision: .eighth, format: format) : nil
         let sixteenthSample = soundType.isSampled ? AudioSampleBank.shared.getClickSample(sound: soundType, subdivision: .sixteenth, format: format) : nil
         
-        let is68 = (timeSignatureNumerator == 6 && timeSignatureDenominator == 8)
+        let isCompoundEighth = Song.isCompoundEighthMeter(numerator: timeSignatureNumerator, denominator: timeSignatureDenominator)
         let beatScale = 4.0 / Double(max(1, timeSignatureDenominator))
 
         // If a dynamic beat grid is available, render pulses exactly at grid positions
@@ -159,11 +159,12 @@ public final class ClickGenerator: @unchecked Sendable {
                 let isAccent = (marker.beat == 1)
                 let markerNum = marker.timeSignatureNumerator ?? timeSignatureNumerator
                 let markerDen = marker.timeSignatureDenominator ?? timeSignatureDenominator
-                let markerIs68 = (markerNum == 6 && markerDen == 8)
+                let markerIsCompoundEighth = Song.isCompoundEighthMeter(numerator: markerNum, denominator: markerDen)
                 
-                if markerIs68 {
-                    // 6/8 Playback-style divisions:
-                    // Beat 1 = Accent + 1/4 (when both enabled), Beat 4 = 1/4, Beats 2,3,5,6 = 1/8
+                if markerIsCompoundEighth {
+                    // Compound /8 Playback-style divisions (6/8, 9/8, 12/8):
+                    // Beat 1 = Accent + 1/4 (when both enabled), dotted-quarter beats (1,4,7,10...) = 1/4, remaining eighth beats = 1/8
+                    let isCompoundQuarterBeat = ((max(1, marker.beat) - 1) % 3 == 0)
                     if isAccent && effAccentVol > 0.001 {
                         playClick(
                             to: buffer,
@@ -178,7 +179,7 @@ public final class ClickGenerator: @unchecked Sendable {
                             totalFrames: totalFrames
                         )
                     }
-                    if (marker.beat == 1 || marker.beat == 4) && effQuarterVol > 0.001 {
+                    if isCompoundQuarterBeat && effQuarterVol > 0.001 {
                         playClick(
                             to: buffer,
                             atTime: marker.time,
@@ -191,7 +192,7 @@ public final class ClickGenerator: @unchecked Sendable {
                             channelCount: channelCount,
                             totalFrames: totalFrames
                         )
-                    } else if (marker.beat != 1 && marker.beat != 4) && effEighthVol > 0.001 {
+                    } else if !isCompoundQuarterBeat && effEighthVol > 0.001 {
                         playClick(
                             to: buffer,
                             atTime: marker.time,
@@ -248,10 +249,10 @@ public final class ClickGenerator: @unchecked Sendable {
                 let markerBeatScale = 4.0 / Double(max(1, markerDen))
                 let nextTime: TimeInterval = (i + 1 < sortedGrid.count) ? sortedGrid[i + 1].time : (marker.time + (60.0 / max(20.0, tailBPM)) * markerBeatScale)
                 let beatDur = nextTime - marker.time
-                guard beatDur > 0.1 else { continue }
+                guard beatDur > 0.05 else { continue }
                 
-                if markerIs68 {
-                    // 1/16 in 6/8 counts the midpoint "&" between beats without duplicating the 1/8 beat pulse
+                if markerIsCompoundEighth {
+                    // 1/16 in compound /8 counts the midpoint "&" between eighth beats without duplicating the 1/8 pulse
                     if effSixteenthVol > 0.001 {
                         let andTime = marker.time + (beatDur * 0.5)
                         if andTime < duration {
@@ -352,9 +353,10 @@ public final class ClickGenerator: @unchecked Sendable {
             let beatInBar = (currentBeat % beatsPerBar) + 1
             let isAccent = (beatInBar == 1)
             
-            if is68 {
-                // 6/8 Playback-style divisions:
-                // Beat 1 = Accent + 1/4 (when both enabled), Beat 4 = 1/4, Beats 2,3,5,6 = 1/8
+            if isCompoundEighth {
+                // Compound /8 Playback-style divisions (6/8, 9/8, 12/8):
+                // Beat 1 = Accent + 1/4 (when both enabled), dotted-quarter beats (1,4,7,10...) = 1/4, remaining eighth beats = 1/8
+                let isCompoundQuarterBeat = ((beatInBar - 1) % 3 == 0)
                 if isAccent && effAccentVol > 0.001 {
                     playClick(
                         to: buffer,
@@ -369,7 +371,7 @@ public final class ClickGenerator: @unchecked Sendable {
                         totalFrames: totalFrames
                     )
                 }
-                if (beatInBar == 1 || beatInBar == 4) && effQuarterVol > 0.001 {
+                if isCompoundQuarterBeat && effQuarterVol > 0.001 {
                     playClick(
                         to: buffer,
                         atTime: currentTime,
@@ -382,7 +384,7 @@ public final class ClickGenerator: @unchecked Sendable {
                         channelCount: channelCount,
                         totalFrames: totalFrames
                     )
-                } else if (beatInBar != 1 && beatInBar != 4) && effEighthVol > 0.001 {
+                } else if !isCompoundQuarterBeat && effEighthVol > 0.001 {
                     playClick(
                         to: buffer,
                         atTime: currentTime,
@@ -434,8 +436,8 @@ public final class ClickGenerator: @unchecked Sendable {
                 break
             }
             
-            if is68 {
-                // 1/16 in 6/8 counts the midpoint "&" between beats
+            if isCompoundEighth {
+                // 1/16 in compound /8 counts the midpoint "&" between eighth beats
                 if effSixteenthVol > 0.001 {
                     let andTime = currentTime + (secPerBeat * 0.5)
                     if andTime < duration {

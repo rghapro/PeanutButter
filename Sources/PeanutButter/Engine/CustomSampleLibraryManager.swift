@@ -15,6 +15,7 @@ public struct CustomClickPack: Identifiable, Codable, Hashable, Sendable {
     public var sixteenthFile: String?
     public var isCloud: Bool
     public var isBundled: Bool = false
+    public var isDownloaded: Bool = true
 
     public init(
         id: String,
@@ -25,7 +26,8 @@ public struct CustomClickPack: Identifiable, Codable, Hashable, Sendable {
         eighthFile: String? = nil,
         sixteenthFile: String? = nil,
         isCloud: Bool,
-        isBundled: Bool = false
+        isBundled: Bool = false,
+        isDownloaded: Bool = true
     ) {
         self.id = id
         self.name = name
@@ -36,10 +38,11 @@ public struct CustomClickPack: Identifiable, Codable, Hashable, Sendable {
         self.sixteenthFile = sixteenthFile
         self.isCloud = isCloud
         self.isBundled = isBundled
+        self.isDownloaded = isDownloaded
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, folderPath, accentFile, quarterFile, eighthFile, sixteenthFile, isCloud, isBundled
+        case id, name, folderPath, accentFile, quarterFile, eighthFile, sixteenthFile, isCloud, isBundled, isDownloaded
     }
 
     public init(from decoder: Decoder) throws {
@@ -53,6 +56,7 @@ public struct CustomClickPack: Identifiable, Codable, Hashable, Sendable {
         sixteenthFile = try c.decodeIfPresent(String.self, forKey: .sixteenthFile)
         isCloud = try c.decode(Bool.self, forKey: .isCloud)
         isBundled = try c.decodeIfPresent(Bool.self, forKey: .isBundled) ?? false
+        isDownloaded = try c.decodeIfPresent(Bool.self, forKey: .isDownloaded) ?? true
     }
     
     public var folderURL: URL {
@@ -130,6 +134,7 @@ public struct CustomGuidePack: Identifiable, Codable, Hashable, Sendable {
     public var phraseFiles: [String: String]
     public var isCloud: Bool
     public var isBundled: Bool = false
+    public var isDownloaded: Bool = true
     /// Classification overrides for non-standard user-uploaded guide cues (.directional vs .songSection)
     public var customCueKinds: [String: CustomGuideCueKind] = [:]
     /// Preserved display casing for custom guide cues (e.g. "Horns In", "Altar Call")
@@ -142,6 +147,7 @@ public struct CustomGuidePack: Identifiable, Codable, Hashable, Sendable {
         phraseFiles: [String: String],
         isCloud: Bool,
         isBundled: Bool = false,
+        isDownloaded: Bool = true,
         customCueKinds: [String: CustomGuideCueKind] = [:],
         customCueLabels: [String: String] = [:]
     ) {
@@ -151,8 +157,26 @@ public struct CustomGuidePack: Identifiable, Codable, Hashable, Sendable {
         self.phraseFiles = phraseFiles
         self.isCloud = isCloud
         self.isBundled = isBundled
+        self.isDownloaded = isDownloaded
         self.customCueKinds = customCueKinds
         self.customCueLabels = customCueLabels
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, folderPath, phraseFiles, isCloud, isBundled, isDownloaded, customCueKinds, customCueLabels
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        folderPath = try c.decode(String.self, forKey: .folderPath)
+        phraseFiles = try c.decode([String: String].self, forKey: .phraseFiles)
+        isCloud = try c.decode(Bool.self, forKey: .isCloud)
+        isBundled = try c.decodeIfPresent(Bool.self, forKey: .isBundled) ?? false
+        isDownloaded = try c.decodeIfPresent(Bool.self, forKey: .isDownloaded) ?? true
+        customCueKinds = try c.decodeIfPresent([String: CustomGuideCueKind].self, forKey: .customCueKinds) ?? [:]
+        customCueLabels = try c.decodeIfPresent([String: String].self, forKey: .customCueLabels) ?? [:]
     }
     
     public var folderURL: URL {
@@ -446,7 +470,9 @@ public final class CustomSampleLibraryManager: ObservableObject, @unchecked Send
     }
     
     @Published public private(set) var customClickPacks: [CustomClickPack] = []
+    @Published public private(set) var cloudOnlyClickPacks: [CustomClickPack] = []
     @Published public private(set) var customGuidePacks: [CustomGuidePack] = []
+    @Published public private(set) var cloudOnlyGuidePacks: [CustomGuidePack] = []
 
     public var includedGuidePacks: [CustomGuidePack] {
         customGuidePacks.filter { $0.isBundled }
@@ -471,15 +497,33 @@ public final class CustomSampleLibraryManager: ObservableObject, @unchecked Send
     
     public let localClickSamplesDirectory: URL
     public let localGuideSamplesDirectory: URL
+    private let cloudClickSamplesDirectoryOverride: URL?
+    private let cloudGuideSamplesDirectoryOverride: URL?
     private let isIsolatedForTesting: Bool
 
-    internal init(isolatedRootDirectory: URL) {
+    public var cloudClickSamplesDirectory: URL? {
+        cloudClickSamplesDirectoryOverride ?? (isIsolatedForTesting ? nil : LibraryBrowserManager.cloudClicksDirectoryURL)
+    }
+
+    public var cloudGuideSamplesDirectory: URL? {
+        cloudGuideSamplesDirectoryOverride ?? (isIsolatedForTesting ? nil : LibraryBrowserManager.cloudGuidesDirectoryURL)
+    }
+
+    internal init(isolatedRootDirectory: URL, isolatedCloudRootDirectory: URL? = nil) {
         self.localClickSamplesDirectory = isolatedRootDirectory.appendingPathComponent("ClickSamples", isDirectory: true)
         self.localGuideSamplesDirectory = isolatedRootDirectory.appendingPathComponent("GuideSamples", isDirectory: true)
+        self.cloudClickSamplesDirectoryOverride = isolatedCloudRootDirectory?.appendingPathComponent("ClickSamples", isDirectory: true)
+        self.cloudGuideSamplesDirectoryOverride = isolatedCloudRootDirectory?.appendingPathComponent("GuideSamples", isDirectory: true)
         self.isIsolatedForTesting = true
 
         try? FileManager.default.createDirectory(at: localClickSamplesDirectory, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: localGuideSamplesDirectory, withIntermediateDirectories: true)
+        if let cloudClicks = cloudClickSamplesDirectoryOverride {
+            try? FileManager.default.createDirectory(at: cloudClicks, withIntermediateDirectories: true)
+        }
+        if let cloudGuides = cloudGuideSamplesDirectoryOverride {
+            try? FileManager.default.createDirectory(at: cloudGuides, withIntermediateDirectories: true)
+        }
 
         self.defaultClickSoundRaw = ""
         self.defaultGuideVoiceRaw = ""
@@ -499,6 +543,8 @@ public final class CustomSampleLibraryManager: ObservableObject, @unchecked Send
         let rootDir = appSupport.appendingPathComponent("PeanutButter", isDirectory: true)
         self.localClickSamplesDirectory = rootDir.appendingPathComponent("ClickSamples", isDirectory: true)
         self.localGuideSamplesDirectory = rootDir.appendingPathComponent("GuideSamples", isDirectory: true)
+        self.cloudClickSamplesDirectoryOverride = nil
+        self.cloudGuideSamplesDirectoryOverride = nil
         self.isIsolatedForTesting = false
         
         try? FileManager.default.createDirectory(at: localClickSamplesDirectory, withIntermediateDirectories: true)
@@ -698,15 +744,11 @@ public final class CustomSampleLibraryManager: ObservableObject, @unchecked Send
     
     public func refreshPacks() {
         var loadedClicks: [CustomClickPack] = []
+        var cloudOnlyClicks: [CustomClickPack] = []
         var loadedGuides: [CustomGuidePack] = []
+        var cloudOnlyGuides: [CustomGuidePack] = []
         
         loadedClicks.append(contentsOf: scanClickDirectory(localClickSamplesDirectory, isCloud: false))
-        if !isIsolatedForTesting, let cloudClicks = LibraryBrowserManager.cloudClicksDirectoryURL {
-            let existingIds = Set(loadedClicks.map { $0.id })
-            for pack in scanClickDirectory(cloudClicks, isCloud: true) where !existingIds.contains(pack.id) {
-                loadedClicks.append(pack)
-            }
-        }
         #if DEBUG
         if !isIsolatedForTesting {
             var devClickDirs: [URL] = []
@@ -724,7 +766,19 @@ public final class CustomSampleLibraryManager: ObservableObject, @unchecked Send
             }
         }
         #endif
+        if let cloudClicks = cloudClickSamplesDirectory {
+            for var pack in scanClickDirectory(cloudClicks, isCloud: true) {
+                if let localIndex = loadedClicks.firstIndex(where: { $0.id == pack.id }) {
+                    loadedClicks[localIndex].isCloud = true
+                } else {
+                    pack.isCloud = true
+                    pack.isDownloaded = false
+                    cloudOnlyClicks.append(pack)
+                }
+            }
+        }
         loadedClicks.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        cloudOnlyClicks.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         
         loadedGuides.append(contentsOf: scanGuideDirectory(localGuideSamplesDirectory, isCloud: false, isBundled: false))
         var bundledDirs: [URL] = []
@@ -748,26 +802,36 @@ public final class CustomSampleLibraryManager: ObservableObject, @unchecked Send
         for i in 0..<loadedGuides.count where bundledPackIds.contains(loadedGuides[i].id) {
             loadedGuides[i].isBundled = true
         }
-        if !isIsolatedForTesting, let cloudGuides = LibraryBrowserManager.cloudGuidesDirectoryURL {
-            let existingIds = Set(loadedGuides.map { $0.id })
-            for pack in scanGuideDirectory(cloudGuides, isCloud: true, isBundled: false) where !existingIds.contains(pack.id) {
-                loadedGuides.append(pack)
+        if let cloudGuides = cloudGuideSamplesDirectory {
+            for var pack in scanGuideDirectory(cloudGuides, isCloud: true, isBundled: false) {
+                if let localIndex = loadedGuides.firstIndex(where: { !$0.isBundled && $0.id == pack.id }) {
+                    loadedGuides[localIndex].isCloud = true
+                } else {
+                    pack.isCloud = true
+                    pack.isDownloaded = false
+                    cloudOnlyGuides.append(pack)
+                }
             }
         }
         loadedGuides.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        cloudOnlyGuides.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         
         lock.withLock {
-            clickPackIndex = Dictionary(loadedClicks.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-            guidePackIndex = Dictionary(loadedGuides.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            clickPackIndex = Dictionary((loadedClicks + cloudOnlyClicks).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            guidePackIndex = Dictionary((loadedGuides + cloudOnlyGuides).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         }
         
         if Thread.isMainThread {
             self.customClickPacks = loadedClicks
+            self.cloudOnlyClickPacks = cloudOnlyClicks
             self.customGuidePacks = loadedGuides
+            self.cloudOnlyGuidePacks = cloudOnlyGuides
         } else {
             DispatchQueue.main.async { [weak self] in
                 self?.customClickPacks = loadedClicks
+                self?.cloudOnlyClickPacks = cloudOnlyClicks
                 self?.customGuidePacks = loadedGuides
+                self?.cloudOnlyGuidePacks = cloudOnlyGuides
             }
         }
     }
@@ -882,10 +946,10 @@ public final class CustomSampleLibraryManager: ObservableObject, @unchecked Send
         return result
     }
 
-    /// Materializes evicted cloud custom Click and Guide audio files off-main on a utility task.
+    /// Materializes evicted cloud-only custom Click and Guide audio files off-main on a utility task.
     public func warmCloudPacksAsync() {
-        let clicks = lock.withLock { Array(clickPackIndex.values).filter { $0.isCloud } }
-        let guides = lock.withLock { Array(guidePackIndex.values).filter { $0.isCloud } }
+        let clicks = lock.withLock { Array(clickPackIndex.values).filter { !$0.isDownloaded } }
+        let guides = lock.withLock { Array(guidePackIndex.values).filter { !$0.isDownloaded } }
         guard !clicks.isEmpty || !guides.isEmpty else { return }
         Task.detached(priority: .utility) {
             var urls: [URL] = []
@@ -1096,10 +1160,53 @@ public final class CustomSampleLibraryManager: ObservableObject, @unchecked Send
         }
     }
     
+    private func copyDirectoryReplacingAtomically(
+        from sourceFolder: URL,
+        to destFolder: URL,
+        materializeCloudSource: Bool
+    ) throws {
+        let fm = FileManager.default
+        if materializeCloudSource {
+            for item in Self.listDirectoryUnwrappingICloud(at: sourceFolder, recursive: true) {
+                let isDir = (try? item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                if isDir { continue }
+                if LibraryBrowserManager.isCloudStorageURL(item) && !LibraryBrowserManager.checkIsDownloaded(at: item) {
+                    _ = LibraryBrowserManager.materializeCloudFilePinned(
+                        at: item,
+                        stallTimeout: 30.0,
+                        maxTotalTimeout: 120.0,
+                        openPinnedFD: false
+                    )
+                }
+            }
+        }
+        let destRoot = destFolder.deletingLastPathComponent()
+        try fm.createDirectory(at: destRoot, withIntermediateDirectories: true)
+        let stagingFolder = destRoot.appendingPathComponent(".\(UUID().uuidString)_\(destFolder.lastPathComponent)", isDirectory: true)
+        do {
+            try fm.copyItem(at: sourceFolder, to: stagingFolder)
+            if fm.fileExists(atPath: destFolder.path) {
+                try fm.removeItem(at: destFolder)
+            }
+            try fm.moveItem(at: stagingFolder, to: destFolder)
+        } catch {
+            try? fm.removeItem(at: stagingFolder)
+            throw error
+        }
+    }
+
+    private func findCloudClickFolder(id: String, in cloudRoot: URL) -> URL? {
+        scanClickDirectory(cloudRoot, isCloud: true).first(where: { $0.id == id })?.folderURL
+    }
+
+    private func findCloudGuideFolder(id: String, in cloudRoot: URL) -> URL? {
+        scanGuideDirectory(cloudRoot, isCloud: true, isBundled: false).first(where: { $0.id == id })?.folderURL
+    }
+
     // MARK: - Click Pack CRUD & Import
     
     @discardableResult
-    public func createCustomClickPack(name: String) -> CustomClickPack {
+    public func createCustomClickPack(name: String, saveToCloud: Bool = false) -> CustomClickPack {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let packName = trimmed.isEmpty ? "Custom Click \(customClickPacks.count + 1)" : trimmed
         let packId = makeUniqueClickPackId(base: packName)
@@ -1114,15 +1221,85 @@ public final class CustomSampleLibraryManager: ObservableObject, @unchecked Send
             quarterFile: nil,
             eighthFile: nil,
             sixteenthFile: nil,
-            isCloud: false
+            isCloud: false,
+            isDownloaded: true
         )
         writeClickManifest(pack)
         refreshPacks()
+        if saveToCloud && cloudClickSamplesDirectory != nil {
+            if case .success(let updated) = saveClickPackToCloud(id: packId) {
+                return updated
+            }
+        }
         return clickPack(forId: packId) ?? pack
+    }
+
+    /// Copies a downloaded local click pack into Cloud Library `ClickSamples/` without deleting the local copy.
+    public func saveClickPackToCloud(id: String) -> Result<CustomClickPack, Error> {
+        guard let pack = clickPack(forId: id), !pack.isBundled, pack.isDownloaded else {
+            return .failure(NSError(domain: "CustomSampleLibraryManager", code: 1, userInfo: [NSLocalizedDescriptionKey: "Custom click pack not found locally."]))
+        }
+        guard let cloudRoot = cloudClickSamplesDirectory else {
+            return .failure(NSError(domain: "CustomSampleLibraryManager", code: 2, userInfo: [NSLocalizedDescriptionKey: "Connect a Cloud Library folder in Settings first."]))
+        }
+        let sourceFolder = pack.folderURL
+        guard FileManager.default.fileExists(atPath: sourceFolder.path) else {
+            return .failure(NSError(domain: "CustomSampleLibraryManager", code: 3, userInfo: [NSLocalizedDescriptionKey: "Click pack folder not found on disk."]))
+        }
+        let existingCloud = findCloudClickFolder(id: pack.id, in: cloudRoot)
+        let destFolder = existingCloud ?? cloudRoot.appendingPathComponent(sourceFolder.lastPathComponent, isDirectory: true)
+        do {
+            try copyDirectoryReplacingAtomically(from: sourceFolder, to: destFolder, materializeCloudSource: false)
+        } catch {
+            return .failure(error)
+        }
+        refreshPacks()
+        var updated = pack
+        updated.isCloud = true
+        return .success(clickPack(forId: pack.id) ?? updated)
+    }
+
+    /// Downloads a click pack from Cloud Library `ClickSamples/` to local Application Support without deleting the Cloud copy.
+    public func downloadCloudClickPack(id: String) -> Result<CustomClickPack, Error> {
+        guard let cloudRoot = cloudClickSamplesDirectory else {
+            return .failure(NSError(domain: "CustomSampleLibraryManager", code: 2, userInfo: [NSLocalizedDescriptionKey: "Connect a Cloud Library folder in Settings first."]))
+        }
+        guard let sourceFolder = findCloudClickFolder(id: id, in: cloudRoot) else {
+            return .failure(NSError(domain: "CustomSampleLibraryManager", code: 3, userInfo: [NSLocalizedDescriptionKey: "Cloud click pack not found."]))
+        }
+        let destFolder = localClickSamplesDirectory.appendingPathComponent(sourceFolder.lastPathComponent, isDirectory: true)
+        do {
+            try copyDirectoryReplacingAtomically(from: sourceFolder, to: destFolder, materializeCloudSource: true)
+        } catch {
+            return .failure(error)
+        }
+        AudioSampleBank.shared.invalidateCachedBuffers(matchingPathPrefix: sourceFolder.path)
+        refreshPacks()
+        guard let local = clickPack(forId: id) else {
+            return .failure(NSError(domain: "CustomSampleLibraryManager", code: 5, userInfo: [NSLocalizedDescriptionKey: "Downloaded click pack could not be loaded."]))
+        }
+        return .success(local)
+    }
+
+    /// Removes a click pack ONLY from Cloud Library `ClickSamples/`. Any local copy stays intact.
+    public func removeClickPackFromCloud(id: String) -> Result<Void, Error> {
+        guard let cloudRoot = cloudClickSamplesDirectory else {
+            return .failure(NSError(domain: "CustomSampleLibraryManager", code: 2, userInfo: [NSLocalizedDescriptionKey: "Connect a Cloud Library folder in Settings first."]))
+        }
+        guard let cloudFolder = findCloudClickFolder(id: id, in: cloudRoot) else {
+            return .failure(NSError(domain: "CustomSampleLibraryManager", code: 3, userInfo: [NSLocalizedDescriptionKey: "Cloud click pack not found."]))
+        }
+        do {
+            try FileManager.default.removeItem(at: cloudFolder)
+        } catch {
+            return .failure(error)
+        }
+        refreshPacks()
+        return .success(())
     }
     
     @discardableResult
-    public func importCustomClickPack(from selectedURLs: [URL], preferredName: String? = nil) -> CustomClickPack? {
+    public func importCustomClickPack(from selectedURLs: [URL], preferredName: String? = nil, saveToCloud: Bool = false) -> CustomClickPack? {
         guard !selectedURLs.isEmpty else { return nil }
         let fm = FileManager.default
         
@@ -1149,7 +1326,7 @@ public final class CustomSampleLibraryManager: ObservableObject, @unchecked Send
             if derivedName.isEmpty { derivedName = "Custom Click" }
         }
         
-        let pack = createCustomClickPack(name: derivedName)
+        let pack = createCustomClickPack(name: derivedName, saveToCloud: false)
         let folder = pack.folderURL
         let mapped = autoMapClickFiles(collectedFiles)
         
@@ -1171,6 +1348,11 @@ public final class CustomSampleLibraryManager: ObservableObject, @unchecked Send
         
         writeClickManifest(updated)
         refreshPacks()
+        if saveToCloud && cloudClickSamplesDirectory != nil {
+            if case .success(let cloudSynced) = saveClickPackToCloud(id: pack.id) {
+                return cloudSynced
+            }
+        }
         return clickPack(forId: pack.id) ?? updated
     }
     
@@ -1219,7 +1401,10 @@ public final class CustomSampleLibraryManager: ObservableObject, @unchecked Send
     }
     
     public func deleteClickPack(id: String) {
-        guard let pack = clickPack(forId: id), !pack.isBundled else { return }
+        guard let pack = clickPack(forId: id), !pack.isBundled, pack.isDownloaded else { return }
+        let localRootPath = localClickSamplesDirectory.resolvingSymlinksInPath().standardizedFileURL.path
+        let folderCanonPath = pack.folderURL.resolvingSymlinksInPath().standardizedFileURL.path
+        guard folderCanonPath.hasPrefix(localRootPath + "/") else { return }
         AudioSampleBank.shared.invalidateCachedBuffers(matchingPathPrefix: pack.folderPath)
         try? FileManager.default.removeItem(at: pack.folderURL)
         if defaultClickSound.customPackId == id {
@@ -1232,7 +1417,7 @@ public final class CustomSampleLibraryManager: ObservableObject, @unchecked Send
     // MARK: - Guide Pack CRUD & Import
     
     @discardableResult
-    public func createCustomGuidePack(name: String) -> CustomGuidePack {
+    public func createCustomGuidePack(name: String, saveToCloud: Bool = false) -> CustomGuidePack {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let packName = trimmed.isEmpty ? "Custom Guide \(customGuidePacks.count + 1)" : trimmed
         let packId = makeUniqueGuidePackId(base: packName)
@@ -1244,11 +1429,82 @@ public final class CustomSampleLibraryManager: ObservableObject, @unchecked Send
             name: packName,
             folderPath: folder.path,
             phraseFiles: [:],
-            isCloud: false
+            isCloud: false,
+            isDownloaded: true
         )
         writeGuideManifest(pack)
         refreshPacks()
+        if saveToCloud && cloudGuideSamplesDirectory != nil {
+            if case .success(let updated) = saveGuidePackToCloud(id: packId) {
+                return updated
+            }
+        }
         return guidePack(forId: packId) ?? pack
+    }
+
+    /// Copies a downloaded local guide pack into Cloud Library `GuideSamples/` without deleting the local copy.
+    public func saveGuidePackToCloud(id: String) -> Result<CustomGuidePack, Error> {
+        guard let pack = guidePack(forId: id), !pack.isBundled, pack.isDownloaded else {
+            return .failure(NSError(domain: "CustomSampleLibraryManager", code: 1, userInfo: [NSLocalizedDescriptionKey: "Custom guide pack not found locally."]))
+        }
+        guard let cloudRoot = cloudGuideSamplesDirectory else {
+            return .failure(NSError(domain: "CustomSampleLibraryManager", code: 2, userInfo: [NSLocalizedDescriptionKey: "Connect a Cloud Library folder in Settings first."]))
+        }
+        let sourceFolder = pack.folderURL
+        guard FileManager.default.fileExists(atPath: sourceFolder.path) else {
+            return .failure(NSError(domain: "CustomSampleLibraryManager", code: 3, userInfo: [NSLocalizedDescriptionKey: "Guide pack folder not found on disk."]))
+        }
+        let existingCloud = findCloudGuideFolder(id: pack.id, in: cloudRoot)
+        let destFolder = existingCloud ?? cloudRoot.appendingPathComponent(sourceFolder.lastPathComponent, isDirectory: true)
+        do {
+            try copyDirectoryReplacingAtomically(from: sourceFolder, to: destFolder, materializeCloudSource: false)
+        } catch {
+            return .failure(error)
+        }
+        refreshPacks()
+        var updated = pack
+        updated.isCloud = true
+        return .success(guidePack(forId: pack.id) ?? updated)
+    }
+
+    /// Downloads a guide pack from Cloud Library `GuideSamples/` to local Application Support without deleting the Cloud copy.
+    public func downloadCloudGuidePack(id: String) -> Result<CustomGuidePack, Error> {
+        guard let cloudRoot = cloudGuideSamplesDirectory else {
+            return .failure(NSError(domain: "CustomSampleLibraryManager", code: 2, userInfo: [NSLocalizedDescriptionKey: "Connect a Cloud Library folder in Settings first."]))
+        }
+        guard let sourceFolder = findCloudGuideFolder(id: id, in: cloudRoot) else {
+            return .failure(NSError(domain: "CustomSampleLibraryManager", code: 3, userInfo: [NSLocalizedDescriptionKey: "Cloud guide pack not found."]))
+        }
+        let destFolder = localGuideSamplesDirectory.appendingPathComponent(sourceFolder.lastPathComponent, isDirectory: true)
+        do {
+            try copyDirectoryReplacingAtomically(from: sourceFolder, to: destFolder, materializeCloudSource: true)
+        } catch {
+            return .failure(error)
+        }
+        AudioSampleBank.shared.invalidateCachedBuffers(matchingPathPrefix: sourceFolder.path)
+        VoiceCloneService.shared.invalidatePack(packId: id)
+        refreshPacks()
+        guard let local = guidePack(forId: id) else {
+            return .failure(NSError(domain: "CustomSampleLibraryManager", code: 5, userInfo: [NSLocalizedDescriptionKey: "Downloaded guide pack could not be loaded."]))
+        }
+        return .success(local)
+    }
+
+    /// Removes a guide pack ONLY from Cloud Library `GuideSamples/`. Any local copy stays intact.
+    public func removeGuidePackFromCloud(id: String) -> Result<Void, Error> {
+        guard let cloudRoot = cloudGuideSamplesDirectory else {
+            return .failure(NSError(domain: "CustomSampleLibraryManager", code: 2, userInfo: [NSLocalizedDescriptionKey: "Connect a Cloud Library folder in Settings first."]))
+        }
+        guard let cloudFolder = findCloudGuideFolder(id: id, in: cloudRoot) else {
+            return .failure(NSError(domain: "CustomSampleLibraryManager", code: 3, userInfo: [NSLocalizedDescriptionKey: "Cloud guide pack not found."]))
+        }
+        do {
+            try FileManager.default.removeItem(at: cloudFolder)
+        } catch {
+            return .failure(error)
+        }
+        refreshPacks()
+        return .success(())
     }
     
     public func prepareGuideImportItems(from selectedURLs: [URL]) -> (derivedPackName: String, items: [PendingGuideImportItem]) {
@@ -1310,10 +1566,15 @@ public final class CustomSampleLibraryManager: ObservableObject, @unchecked Send
     }
 
     @discardableResult
-    public func importCustomGuidePack(name: String, items: [PendingGuideImportItem]) -> CustomGuidePack? {
+    public func importCustomGuidePack(name: String, items: [PendingGuideImportItem], saveToCloud: Bool = false) -> CustomGuidePack? {
         guard !items.isEmpty else { return nil }
-        let pack = createCustomGuidePack(name: name)
+        let pack = createCustomGuidePack(name: name, saveToCloud: false)
         _ = importGuideFiles(items, intoPackId: pack.id)
+        if saveToCloud && cloudGuideSamplesDirectory != nil {
+            if case .success(let cloudSynced) = saveGuidePackToCloud(id: pack.id) {
+                return cloudSynced
+            }
+        }
         return guidePack(forId: pack.id)
     }
 
@@ -1375,13 +1636,13 @@ public final class CustomSampleLibraryManager: ObservableObject, @unchecked Send
     }
 
     @discardableResult
-    public func importCustomGuidePack(from selectedURLs: [URL], preferredName: String? = nil) -> CustomGuidePack? {
+    public func importCustomGuidePack(from selectedURLs: [URL], preferredName: String? = nil, saveToCloud: Bool = false) -> CustomGuidePack? {
         guard !selectedURLs.isEmpty else { return nil }
         let prepared = prepareGuideImportItems(from: selectedURLs)
         let preferred = preferredName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let derivedName = preferred.isEmpty ? prepared.derivedPackName : preferred
 
-        let pack = createCustomGuidePack(name: derivedName)
+        let pack = createCustomGuidePack(name: derivedName, saveToCloud: saveToCloud)
         _ = importGuideFiles(prepared.items, intoPackId: pack.id)
         return guidePack(forId: pack.id)
     }
@@ -1528,7 +1789,10 @@ public final class CustomSampleLibraryManager: ObservableObject, @unchecked Send
     }
     
     public func deleteGuidePack(id: String) {
-        guard let pack = guidePack(forId: id), !pack.isBundled else { return }
+        guard let pack = guidePack(forId: id), !pack.isBundled, pack.isDownloaded else { return }
+        let localRootPath = localGuideSamplesDirectory.resolvingSymlinksInPath().standardizedFileURL.path
+        let folderCanonPath = pack.folderURL.resolvingSymlinksInPath().standardizedFileURL.path
+        guard folderCanonPath.hasPrefix(localRootPath + "/") else { return }
         AudioSampleBank.shared.invalidateCachedBuffers(matchingPathPrefix: pack.folderPath)
         VoiceCloneService.shared.invalidatePack(packId: id)
         try? FileManager.default.removeItem(at: pack.folderURL)
@@ -1630,9 +1894,11 @@ public final class CustomSampleLibraryManager: ObservableObject, @unchecked Send
     
     // MARK: - Open Panels
     
-    public func promptImportCustomClickPack(completion: ((CustomClickPack?) -> Void)? = nil) {
+    public func promptImportCustomClickPack(saveToCloud: Bool = false, completion: ((CustomClickPack?) -> Void)? = nil) {
         let panel = NSOpenPanel()
-        panel.title = "Import Custom Click Samples"
+        panel.title = saveToCloud && cloudClickSamplesDirectory != nil
+            ? "Import Custom Click Samples to Cloud"
+            : "Import Custom Click Samples"
         panel.message = "Select a folder or 1–4 audio files (.wav, .m4a, .mp3, .aiff) for your custom click sound."
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
@@ -1644,7 +1910,7 @@ public final class CustomSampleLibraryManager: ObservableObject, @unchecked Send
                 completion?(nil)
                 return
             }
-            let imported = self?.importCustomClickPack(from: panel.urls)
+            let imported = self?.importCustomClickPack(from: panel.urls, saveToCloud: saveToCloud)
             completion?(imported)
         }
     }
@@ -1690,9 +1956,11 @@ public final class CustomSampleLibraryManager: ObservableObject, @unchecked Send
         }
     }
 
-    public func promptImportCustomGuidePack(completion: ((CustomGuidePack?) -> Void)? = nil) {
+    public func promptImportCustomGuidePack(saveToCloud: Bool = false, completion: ((CustomGuidePack?) -> Void)? = nil) {
         let panel = NSOpenPanel()
-        panel.title = "Import Custom Guide Voice Samples"
+        panel.title = saveToCloud && cloudGuideSamplesDirectory != nil
+            ? "Import Custom Guide Voice Samples to Cloud"
+            : "Import Custom Guide Voice Samples"
         panel.message = "Select a folder or audio files named by cue (e.g. 1.wav, Intro.wav, Chorus.wav, All In.wav)."
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
@@ -1704,7 +1972,7 @@ public final class CustomSampleLibraryManager: ObservableObject, @unchecked Send
                 completion?(nil)
                 return
             }
-            let imported = self?.importCustomGuidePack(from: panel.urls)
+            let imported = self?.importCustomGuidePack(from: panel.urls, saveToCloud: saveToCloud)
             completion?(imported)
         }
     }
@@ -1886,7 +2154,8 @@ public final class CustomSampleLibraryManager: ObservableObject, @unchecked Send
         let fm = FileManager.default
         var candidate = slug
         var index = 2
-        while fm.fileExists(atPath: localClickSamplesDirectory.appendingPathComponent(candidate).path) {
+        while fm.fileExists(atPath: localClickSamplesDirectory.appendingPathComponent(candidate).path)
+            || (cloudClickSamplesDirectory.map { fm.fileExists(atPath: $0.appendingPathComponent(candidate).path) } ?? false) {
             candidate = "\(slug)-\(index)"
             index += 1
         }
@@ -1898,7 +2167,8 @@ public final class CustomSampleLibraryManager: ObservableObject, @unchecked Send
         let fm = FileManager.default
         var candidate = slug
         var index = 2
-        while fm.fileExists(atPath: localGuideSamplesDirectory.appendingPathComponent(candidate).path) {
+        while fm.fileExists(atPath: localGuideSamplesDirectory.appendingPathComponent(candidate).path)
+            || (cloudGuideSamplesDirectory.map { fm.fileExists(atPath: $0.appendingPathComponent(candidate).path) } ?? false) {
             candidate = "\(slug)-\(index)"
             index += 1
         }

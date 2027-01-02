@@ -10,6 +10,8 @@ public enum SetlistNavScreen {
     case editSetlistInfo
     case setlistsBrowser
     case librarySetlistDetail
+    case manageServiceTypes
+    case editServiceType
     case exportReference
     case exportPractice
 }
@@ -40,10 +42,13 @@ public struct SetlistMenuPopoverView: View {
     var onDismiss: () -> Void
     
     @ObservedObject private var library = LibraryBrowserManager.shared
+    @ObservedObject private var serviceTypeManager = ServiceTypeManager.shared
     @State private var currentScreen: SetlistNavScreen = .main
     @State private var isNavigatingForward: Bool = true
+    @State private var serviceTypesReturnScreen: SetlistNavScreen = .main
     @State private var setlistSearchText: String = ""
-    @State private var setlistSourceFilter: LibrarySourceFilter = .all
+    @State private var setlistFilter: SetlistBrowserFilterState = SetlistBrowserFilterState.load()
+    @State private var showingSetlistFilterPanel: Bool = false
     @State private var setlistTimeCategory: SetlistTimeCategory = .upcoming
     @State private var setlistSortField: SetlistSortField = .date
     @State private var setlistSortAscending: Bool = true
@@ -51,10 +56,16 @@ public struct SetlistMenuPopoverView: View {
     // New Setlist form state (Photo 1)
     private static let newSetlistDefaultCloudKey = "PB_NewSetlist_DefaultToCloud"
     @State private var newSetlistName: String = ""
+    @State private var newSetlistNameIsAuto: Bool = false
+    @State private var isApplyingAutoName: Bool = false
     @State private var saveAsNewName: String = ""
     @State private var saveAsNewNotes: String = ""
     @State private var newSetlistDate: Date = Date()
     @State private var newSetlistServiceType: String = ""
+    @State private var newSetlistServiceTypeId: UUID? = nil
+    @State private var newSetlistStartTimes: [ServiceStartTime] = [ServiceStartTime(hour: 9, minute: 0)]
+    @State private var newSetlistShowingAddTime: Bool = false
+    @State private var newSetlistPendingTime: Date = ServiceStartTime(hour: 11, minute: 0).toDate(on: Date())
     @State private var newSetlistSaveToCloud: Bool = true
     @State private var newSetlistTime: Date = {
         var comp = Calendar.current.dateComponents([.year, .month, .day], from: Date())
@@ -64,11 +75,35 @@ public struct SetlistMenuPopoverView: View {
     }()
     
     // Edit Setlist Info form state
+    private enum EditSetlistInfoTarget {
+        case currentSetlist
+        case librarySetlist(SetlistLibraryItem)
+    }
+
+    @State private var editSetlistTarget: EditSetlistInfoTarget = .currentSetlist
     @State private var editSetlistName: String = ""
     @State private var editSetlistDate: Date = Date()
     @State private var editSetlistServiceType: String = ""
+    @State private var editSetlistServiceTypeId: UUID? = nil
+    @State private var editSetlistStartTimes: [ServiceStartTime] = []
+    @State private var editSetlistShowingAddTime: Bool = false
+    @State private var editSetlistPendingTime: Date = ServiceStartTime(hour: 11, minute: 0).toDate(on: Date())
     @State private var editSetlistTime: Date = Date()
     @State private var isHoveringCurrentSetlistHeader: Bool = false
+    @State private var isHoveringLibrarySetlistHeader: Bool = false
+    @State private var isSavingLibrarySetlistInfo: Bool = false
+    @State private var editSetlistInfoError: String? = nil
+
+    // Service Type Manager draft state
+    @State private var editingServiceTypeId: UUID? = nil
+    @State private var draftServiceTypeName: String = ""
+    @State private var draftServiceTypeWeekday: Int? = nil
+    @State private var draftServiceTypeStartTimes: [ServiceStartTime] = [ServiceStartTime(hour: 9, minute: 0)]
+    @State private var draftServiceTypeShowingAddTime: Bool = false
+    @State private var draftServiceTypePendingTime: Date = ServiceStartTime(hour: 11, minute: 0).toDate(on: Date())
+    @State private var draftServiceTypeTemplate: String = "{Name} - {M.d.yy}"
+    @State private var draftServiceTypeDefaultCloud: Bool = true
+    @State private var showingDeleteServiceTypeAlert: Bool = false
 
     // Dialog & alert state
     @State private var showingDeleteConfirmation: Bool = false
@@ -108,6 +143,7 @@ public struct SetlistMenuPopoverView: View {
     }
     
     private func navigate(to screen: SetlistNavScreen, forward: Bool) {
+        showingSetlistFilterPanel = false
         isNavigatingForward = forward
         withAnimation(PopoverSlideNavigation.animation) {
             currentScreen = screen
@@ -140,6 +176,10 @@ public struct SetlistMenuPopoverView: View {
                 slidePage { setlistsBrowserView }
             case .librarySetlistDetail:
                 slidePage { librarySetlistDetailView }
+            case .manageServiceTypes:
+                slidePage { manageServiceTypesView }
+            case .editServiceType:
+                slidePage { editServiceTypeView }
             case .exportReference:
                 slidePage {
                     OfflineBounceSheetView(
@@ -219,6 +259,26 @@ public struct SetlistMenuPopoverView: View {
                     : "Add an optional note describing your changes."
             )
         }
+        .alert("Delete Service Type?", isPresented: $showingDeleteServiceTypeAlert) {
+            Button("Delete", role: .destructive) {
+                if let id = editingServiceTypeId {
+                    let deletedName = draftServiceTypeName
+                    serviceTypeManager.delete(id: id)
+                    if newSetlistServiceTypeId == id {
+                        newSetlistServiceTypeId = nil
+                    }
+                    if editSetlistServiceTypeId == id {
+                        editSetlistServiceTypeId = nil
+                    }
+                    setlistFilter.removeServiceType(deletedName)
+                    editingServiceTypeId = nil
+                    navigate(to: .manageServiceTypes, forward: false)
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Delete \"\(draftServiceTypeName)\"? Existing setlists will keep their Service Type label.")
+        }
     }
     
     private var currentSetlistLocation: SessionStorageLocation {
@@ -274,12 +334,51 @@ public struct SetlistMenuPopoverView: View {
         .help(helpText)
     }
 
+    // MARK: - Shared Header
+
+    private func setlistPopoverHeader<Left: View, Right: View>(
+        title: String,
+        @ViewBuilder left: () -> Left,
+        @ViewBuilder right: () -> Right = { EmptyView() }
+    ) -> some View {
+        VStack(spacing: 0) {
+            ZStack {
+                Text(title)
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+
+                HStack {
+                    left()
+                    Spacer()
+                    right()
+                }
+            }
+            .padding(.horizontal, 16)
+            .frame(height: 43)
+
+            Divider()
+                .background(Color.white.opacity(0.12))
+        }
+    }
+
+    private func headerBackChevronButton(disabled: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: "chevron.left")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundColor(Color(red: 0.28, green: 0.68, blue: 0.98))
+                .frame(minWidth: 24, minHeight: 28, alignment: .leading)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+    }
+
     // MARK: - 1. Main Setlists View
     
     private var mainSetlistsView: some View {
         VStack(spacing: 0) {
-            // Header: Cancel (left), Setlists (center)
-            HStack {
+            setlistPopoverHeader(title: "Setlists") {
                 Button(action: {
                     onDismiss()
                 }) {
@@ -288,24 +387,7 @@ public struct SetlistMenuPopoverView: View {
                         .foregroundColor(Color(red: 0.28, green: 0.68, blue: 0.98))
                 }
                 .buttonStyle(.plain)
-                
-                Spacer()
-                
-                Text("Setlists")
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundColor(.white)
-                
-                Spacer()
-                
-                Text("Cancel")
-                    .font(.system(size: 14, weight: .regular))
-                    .foregroundColor(.clear)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            
-            Divider()
-                .background(Color.white.opacity(0.12))
             
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 0) {
@@ -313,9 +395,14 @@ public struct SetlistMenuPopoverView: View {
                     VStack(spacing: 0) {
                         // New Setlist (Navigates to Photo 1 screen)
                         menuRow(title: "New Setlist", showChevron: true) {
+                            serviceTypeManager.reload()
                             newSetlistName = ""
+                            newSetlistNameIsAuto = false
                             newSetlistDate = Date()
                             newSetlistServiceType = ""
+                            newSetlistServiceTypeId = nil
+                            newSetlistStartTimes = [ServiceStartTime(hour: 9, minute: 0)]
+                            newSetlistShowingAddTime = false
                             if library.isCloudConnected {
                                 if UserDefaults.standard.object(forKey: Self.newSetlistDefaultCloudKey) != nil {
                                     newSetlistSaveToCloud = UserDefaults.standard.bool(forKey: Self.newSetlistDefaultCloudKey)
@@ -334,6 +421,7 @@ public struct SetlistMenuPopoverView: View {
                         Button(action: {
                             setlistSearchText = ""
                             library.refreshSetlists()
+                            serviceTypeManager.reload()
                             navigate(to: .setlistsBrowser, forward: true)
                         }) {
                             HStack(spacing: 8) {
@@ -350,6 +438,15 @@ public struct SetlistMenuPopoverView: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+
+                        rowDivider
+
+                        // Service Types Manager
+                        menuRow(title: "Service Types", showChevron: true) {
+                            serviceTypesReturnScreen = .main
+                            serviceTypeManager.reload()
+                            navigate(to: .manageServiceTypes, forward: true)
+                        }
                         
                         rowDivider
                         
@@ -589,36 +686,11 @@ public struct SetlistMenuPopoverView: View {
         let isSaveEnabled = !saveAsNewName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
         return VStack(spacing: 0) {
-            HStack {
-                Button(action: {
+            setlistPopoverHeader(title: "Save As New") {
+                headerBackChevronButton {
                     navigate(to: .main, forward: false)
-                }) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 13, weight: .semibold))
-                        Text("Back")
-                            .font(.system(size: 14))
-                    }
-                    .foregroundColor(Color(red: 0.28, green: 0.68, blue: 0.98))
                 }
-                .buttonStyle(.plain)
-
-                Spacer()
-
-                Text("Save As New")
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundColor(.white)
-
-                Spacer()
-
-                Color.clear
-                    .frame(width: 48, height: 1)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-
-            Divider()
-                .background(Color.white.opacity(0.12))
 
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(spacing: 14) {
@@ -630,11 +702,7 @@ public struct SetlistMenuPopoverView: View {
 
                             Spacer()
 
-                            TextField("Setlist Name", text: $saveAsNewName)
-                                .font(.system(size: 13.5))
-                                .multilineTextAlignment(.trailing)
-                                .textFieldStyle(.plain)
-                                .foregroundColor(.white)
+                            RightAlignedTextField("Setlist Name", text: $saveAsNewName, fontSize: 13.5, textColor: .white)
                                 .frame(maxWidth: 185)
                         }
                         .padding(.horizontal, 16)
@@ -670,11 +738,7 @@ public struct SetlistMenuPopoverView: View {
 
                                 Spacer()
 
-                                TextField("Optional", text: $saveAsNewNotes)
-                                    .font(.system(size: 13.5))
-                                    .multilineTextAlignment(.trailing)
-                                    .textFieldStyle(.plain)
-                                    .foregroundColor(.white)
+                                RightAlignedTextField("Optional", text: $saveAsNewNotes, fontSize: 13.5, textColor: .white)
                                     .frame(maxWidth: 185)
                             }
                             .padding(.horizontal, 16)
@@ -704,25 +768,11 @@ public struct SetlistMenuPopoverView: View {
     
     private var newSetlistView: some View {
         VStack(spacing: 0) {
-            // Header: < Back (left), New Setlist (center), Create (right)
-            HStack {
-                Button(action: {
+            setlistPopoverHeader(title: "New Setlist") {
+                headerBackChevronButton {
                     navigate(to: .main, forward: false)
-                }) {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundColor(Color(red: 0.28, green: 0.68, blue: 0.98))
                 }
-                .buttonStyle(.plain)
-                
-                Spacer()
-                
-                Text("New Setlist")
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundColor(.white)
-                
-                Spacer()
-                
+            } right: {
                 let isCreateEnabled = !newSetlistName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 Button(action: {
                     createNewSetlistAction()
@@ -734,11 +784,6 @@ public struct SetlistMenuPopoverView: View {
                 .buttonStyle(.plain)
                 .disabled(!isCreateEnabled)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            
-            Divider()
-                .background(Color.white.opacity(0.12))
             
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(spacing: 0) {
@@ -746,32 +791,54 @@ public struct SetlistMenuPopoverView: View {
                     VStack(spacing: 0) {
                         // 1. Name Row
                         HStack {
-                            Text("Name")
-                                .font(.system(size: 13.5))
-                                .foregroundColor(.white)
+                            HStack(spacing: 6) {
+                                Text("Name")
+                                    .font(.system(size: 13.5))
+                                    .foregroundColor(.white)
+                                if newSetlistNameIsAuto && newSetlistServiceTypeId != nil {
+                                    Text("Auto")
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundColor(Color(white: 0.72))
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1.5)
+                                        .background(Color.white.opacity(0.10))
+                                        .cornerRadius(3)
+                                }
+                            }
                             
                             Spacer()
                             
-                            TextField("Setlist Name", text: $newSetlistName)
-                                .font(.system(size: 13.5))
-                                .multilineTextAlignment(.trailing)
-                                .textFieldStyle(.plain)
-                                .foregroundColor(.white)
+                            RightAlignedTextField("Setlist Name", text: $newSetlistName, fontSize: 13.5, textColor: .white)
                                 .frame(maxWidth: 180)
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 11)
+                        .onChange(of: newSetlistName) { _, _ in
+                            if !isApplyingAutoName {
+                                newSetlistNameIsAuto = false
+                            }
+                        }
                         
                         rowDivider
                         
                         // 2. Date Row
                         InlineSetlistDatePickerRow(selectedDate: $newSetlistDate)
+                            .onChange(of: newSetlistDate) { _, newDate in
+                                if newSetlistNameIsAuto,
+                                   let profile = serviceTypeManager.profile(forId: newSetlistServiceTypeId) {
+                                    isApplyingAutoName = true
+                                    newSetlistName = profile.renderSetlistName(for: newDate)
+                                    DispatchQueue.main.async {
+                                        isApplyingAutoName = false
+                                    }
+                                }
+                            }
                     }
                     .background(Color(red: 0.16, green: 0.17, blue: 0.18))
                     
                     // Service Type & Service Times Group
                     VStack(spacing: 0) {
-                        // 3. Service Type Row
+                        // 3. Service Type Picker Row
                         HStack {
                             Text("Service Type")
                                 .font(.system(size: 13.5))
@@ -779,37 +846,26 @@ public struct SetlistMenuPopoverView: View {
                             
                             Spacer()
                             
-                            TextField("None", text: $newSetlistServiceType)
-                                .font(.system(size: 13.5))
-                                .multilineTextAlignment(.trailing)
-                                .textFieldStyle(.plain)
-                                .foregroundColor(newSetlistServiceType.isEmpty ? Color(white: 0.5) : Color(red: 0.28, green: 0.68, blue: 0.98))
-                                .frame(maxWidth: 150)
+                            serviceTypeMenuPicker(
+                                selectedId: newSetlistServiceTypeId,
+                                selectedName: newSetlistServiceType,
+                                returnScreen: .newSetlist,
+                                onSelect: { profile in
+                                    applyServiceTypeToNewSetlist(profile)
+                                }
+                            )
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 11)
                         
                         rowDivider
                         
-                        // 4. Service Times Row (12-hour AM/PM clock)
-                        HStack {
-                            Text("Service Times")
-                                .font(.system(size: 13.5))
-                                .foregroundColor(.white)
-                            
-                            Spacer()
-                            
-                            DatePicker(
-                                "",
-                                selection: $newSetlistTime,
-                                displayedComponents: [.hourAndMinute]
-                            )
-                            .datePickerStyle(.compact)
-                            .labelsHidden()
-                            .colorScheme(.dark)
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
+                        // 4. Service Times Row (multiple removable chips + Add Time)
+                        serviceTimesEditorSection(
+                            times: $newSetlistStartTimes,
+                            isAddingTime: $newSetlistShowingAddTime,
+                            pendingTime: $newSetlistPendingTime
+                        )
                     }
                     .background(Color(red: 0.16, green: 0.17, blue: 0.18))
                     .padding(.top, 16)
@@ -893,28 +949,26 @@ public struct SetlistMenuPopoverView: View {
         let name = newSetlistName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return }
         
-        // Merge date and 12-hour time into scheduled Date
-        let calendar = Calendar.current
-        let timeComps = calendar.dateComponents([.hour, .minute], from: newSetlistTime)
-        var dateComps = calendar.dateComponents([.year, .month, .day], from: newSetlistDate)
-        dateComps.hour = timeComps.hour
-        dateComps.minute = timeComps.minute
-        let mergedDate = calendar.date(from: dateComps) ?? newSetlistDate
-        
-        let tf = DateFormatter()
-        tf.dateFormat = "h:mm a"
-        let timeString = tf.string(from: newSetlistTime)
+        // Merge date with earliest service start time (default 9:00 AM)
+        let sortedTimes = Array(Set(newSetlistStartTimes)).sorted()
+        let earliest = sortedTimes.first ?? ServiceStartTime(hour: 9, minute: 0)
+        let mergedDate = earliest.toDate(on: newSetlistDate)
+        let formattedTimes = sortedTimes.map(\.formatted)
+        let timeString: String? = formattedTimes.isEmpty ? nil : formattedTimes.joined(separator: ", ")
 
         let saveToCloud = newSetlistSaveToCloud && library.isCloudConnected && library.cloudSetlistsDirectory != nil
         if library.isCloudConnected {
             UserDefaults.standard.set(saveToCloud, forKey: Self.newSetlistDefaultCloudKey)
         }
         
+        let normalizedServiceType = ServiceTypeManager.normalizedServiceTypeName(newSetlistServiceType)
         engine.newSession(
             name: name,
             date: mergedDate,
-            serviceType: newSetlistServiceType.isEmpty ? nil : newSetlistServiceType,
-            serviceTime: timeString
+            serviceType: normalizedServiceType,
+            serviceTypeId: normalizedServiceType == nil ? nil : newSetlistServiceTypeId,
+            serviceTime: timeString,
+            serviceTimes: formattedTimes.isEmpty ? nil : formattedTimes
         )
 
         let destination = LibraryBrowserManager.resolveNewSetlistDestinationURL(
@@ -951,75 +1005,87 @@ public struct SetlistMenuPopoverView: View {
     // MARK: - 2b. Edit Setlist Info View
 
     private func openEditSetlistInfo() {
+        serviceTypeManager.reload()
+        editSetlistTarget = .currentSetlist
+        editSetlistInfoError = nil
+        isSavingLibrarySetlistInfo = false
         editSetlistName = engine.currentSetlist.name
         let baseDate = engine.currentSetlist.scheduledDate ?? engine.currentSetlist.date
         editSetlistDate = baseDate
 
-        var resolvedTime = baseDate
-        if let rawTime = engine.currentSetlist.serviceTime?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !rawTime.isEmpty,
-           rawTime.lowercased() != "none" {
-            let posixFormatter = DateFormatter()
-            posixFormatter.locale = Locale(identifier: "en_US_POSIX")
-            posixFormatter.dateFormat = "h:mm a"
+        let parsedTimes = engine.currentSetlist.resolvedServiceStartTimes
+        editSetlistStartTimes = parsedTimes
+        editSetlistShowingAddTime = false
+        let earliest = parsedTimes.first ?? ServiceStartTime(date: baseDate)
+        editSetlistTime = earliest.toDate(on: baseDate)
 
-            let fallbackFormatter = DateFormatter()
-            fallbackFormatter.dateFormat = "h:mm a"
+        let matchedProfile = serviceTypeManager.profile(
+            forId: engine.currentSetlist.serviceTypeId,
+            fallbackName: engine.currentSetlist.serviceType
+        )
+        editSetlistServiceTypeId = matchedProfile?.id ?? engine.currentSetlist.serviceTypeId
+        editSetlistServiceType = engine.currentSetlist.serviceType ?? matchedProfile?.name ?? ""
 
-            if let parsedTime = posixFormatter.date(from: rawTime) ?? fallbackFormatter.date(from: rawTime) {
-                let calendar = Calendar.current
-                let timeComps = calendar.dateComponents([.hour, .minute], from: parsedTime)
-                var dateComps = calendar.dateComponents([.year, .month, .day], from: baseDate)
-                dateComps.hour = timeComps.hour
-                dateComps.minute = timeComps.minute
-                if let merged = calendar.date(from: dateComps) {
-                    resolvedTime = merged
-                }
-            }
-        }
-        editSetlistTime = resolvedTime
-        editSetlistServiceType = engine.currentSetlist.serviceType ?? ""
+        navigate(to: .editSetlistInfo, forward: true)
+    }
+
+    private func openEditLibrarySetlistInfo(_ item: SetlistLibraryItem) {
+        serviceTypeManager.reload()
+        editSetlistTarget = .librarySetlist(item)
+        editSetlistInfoError = nil
+        isSavingLibrarySetlistInfo = false
+        editSetlistName = item.name
+        let baseDate = item.scheduledDate ?? item.modifiedDate
+        editSetlistDate = baseDate
+
+        let fromArray = ServiceStartTime.parse(item.serviceTimes)
+        let parsedTimes = !fromArray.isEmpty ? fromArray : ServiceStartTime.parse(item.serviceTime)
+        editSetlistStartTimes = parsedTimes
+        editSetlistShowingAddTime = false
+        let earliest = parsedTimes.first ?? ServiceStartTime(date: baseDate)
+        editSetlistTime = earliest.toDate(on: baseDate)
+
+        let matchedProfile = serviceTypeManager.profile(
+            forId: item.serviceTypeId,
+            fallbackName: item.serviceType
+        )
+        editSetlistServiceTypeId = matchedProfile?.id ?? item.serviceTypeId
+        editSetlistServiceType = ServiceTypeManager.normalizedServiceTypeName(item.serviceType) ?? matchedProfile?.name ?? ""
 
         navigate(to: .editSetlistInfo, forward: true)
     }
 
     private var editSetlistInfoView: some View {
-        VStack(spacing: 0) {
-            // Header: < Back (left), Setlist Info (center), Save (right)
-            HStack {
-                Button(action: {
-                    navigate(to: .setlistDetail, forward: false)
-                }) {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundColor(Color(red: 0.28, green: 0.68, blue: 0.98))
+        let backScreen: SetlistNavScreen = {
+            if case .librarySetlist = editSetlistTarget {
+                return .librarySetlistDetail
+            }
+            return .setlistDetail
+        }()
+
+        return VStack(spacing: 0) {
+            setlistPopoverHeader(title: "Setlist Info") {
+                headerBackChevronButton(disabled: isSavingLibrarySetlistInfo) {
+                    navigate(to: backScreen, forward: false)
                 }
-                .buttonStyle(.plain)
-
-                Spacer()
-
-                Text("Setlist Info")
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundColor(.white)
-
-                Spacer()
-
-                let isSaveEnabled = !editSetlistName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            } right: {
+                let isSaveEnabled = !editSetlistName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isSavingLibrarySetlistInfo
                 Button(action: {
                     saveSetlistInfoAction()
                 }) {
-                    Text("Save")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundColor(isSaveEnabled ? Color(red: 0.28, green: 0.68, blue: 0.98) : Color(white: 0.40))
+                    if isSavingLibrarySetlistInfo {
+                        ProgressView()
+                            .controlSize(.small)
+                            .scaleEffect(0.8)
+                    } else {
+                        Text("Save")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(isSaveEnabled ? Color(red: 0.28, green: 0.68, blue: 0.98) : Color(white: 0.40))
+                    }
                 }
                 .buttonStyle(.plain)
                 .disabled(!isSaveEnabled)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-
-            Divider()
-                .background(Color.white.opacity(0.12))
 
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(spacing: 0) {
@@ -1033,11 +1099,7 @@ public struct SetlistMenuPopoverView: View {
 
                             Spacer()
 
-                            TextField("Setlist Name", text: $editSetlistName)
-                                .font(.system(size: 13.5))
-                                .multilineTextAlignment(.trailing)
-                                .textFieldStyle(.plain)
-                                .foregroundColor(.white)
+                            RightAlignedTextField("Setlist Name", text: $editSetlistName, fontSize: 13.5, textColor: .white)
                                 .frame(maxWidth: 180)
                         }
                         .padding(.horizontal, 16)
@@ -1052,7 +1114,7 @@ public struct SetlistMenuPopoverView: View {
 
                     // Service Type & Service Times Group
                     VStack(spacing: 0) {
-                        // 3. Service Type Row
+                        // 3. Service Type Picker Row
                         HStack {
                             Text("Service Type")
                                 .font(.system(size: 13.5))
@@ -1060,40 +1122,49 @@ public struct SetlistMenuPopoverView: View {
 
                             Spacer()
 
-                            TextField("None", text: $editSetlistServiceType)
-                                .font(.system(size: 13.5))
-                                .multilineTextAlignment(.trailing)
-                                .textFieldStyle(.plain)
-                                .foregroundColor(editSetlistServiceType.isEmpty ? Color(white: 0.5) : Color(red: 0.28, green: 0.68, blue: 0.98))
-                                .frame(maxWidth: 150)
+                            serviceTypeMenuPicker(
+                                selectedId: editSetlistServiceTypeId,
+                                selectedName: editSetlistServiceType,
+                                returnScreen: .editSetlistInfo,
+                                onSelect: { profile in
+                                    editSetlistServiceTypeId = profile?.id
+                                    editSetlistServiceType = profile?.name ?? ""
+                                    if let profile, !profile.startTimes.isEmpty {
+                                        editSetlistStartTimes = profile.startTimes
+                                    }
+                                }
+                            )
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 11)
 
                         rowDivider
 
-                        // 4. Service Times Row (12-hour AM/PM clock)
-                        HStack {
-                            Text("Service Times")
-                                .font(.system(size: 13.5))
-                                .foregroundColor(.white)
-
-                            Spacer()
-
-                            DatePicker(
-                                "",
-                                selection: $editSetlistTime,
-                                displayedComponents: [.hourAndMinute]
-                            )
-                            .datePickerStyle(.compact)
-                            .labelsHidden()
-                            .colorScheme(.dark)
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
+                        // 4. Service Times Row (multiple removable chips + optional Apply Defaults)
+                        let selectedEditProfile = serviceTypeManager.profile(forId: editSetlistServiceTypeId)
+                        let offerApplyTimes = (selectedEditProfile.map { !$0.startTimes.isEmpty && $0.startTimes != editSetlistStartTimes } ?? false)
+                        serviceTimesEditorSection(
+                            times: $editSetlistStartTimes,
+                            isAddingTime: $editSetlistShowingAddTime,
+                            pendingTime: $editSetlistPendingTime,
+                            applyProfileTimesAction: offerApplyTimes ? {
+                                if let times = selectedEditProfile?.startTimes {
+                                    editSetlistStartTimes = times
+                                }
+                            } : nil
+                        )
                     }
                     .background(Color(red: 0.16, green: 0.17, blue: 0.18))
                     .padding(.top, 16)
+
+                    if let errorMessage = editSetlistInfoError {
+                        Text(errorMessage)
+                            .font(.system(size: 11.5))
+                            .foregroundColor(Color(red: 1.0, green: 0.45, blue: 0.45))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 16)
+                            .padding(.top, 12)
+                    }
                 }
             }
         }
@@ -1101,65 +1172,85 @@ public struct SetlistMenuPopoverView: View {
 
     private func saveSetlistInfoAction() {
         let name = editSetlistName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { return }
+        guard !name.isEmpty, !isSavingLibrarySetlistInfo else { return }
 
-        let calendar = Calendar.current
-        let timeComps = calendar.dateComponents([.hour, .minute], from: editSetlistTime)
-        var dateComps = calendar.dateComponents([.year, .month, .day], from: editSetlistDate)
-        dateComps.hour = timeComps.hour
-        dateComps.minute = timeComps.minute
-        let mergedDate = calendar.date(from: dateComps) ?? editSetlistDate
+        let sortedTimes = Array(Set(editSetlistStartTimes)).sorted()
+        let earliest = sortedTimes.first ?? ServiceStartTime(hour: 9, minute: 0)
+        let mergedDate = earliest.toDate(on: editSetlistDate)
+        let formattedTimes = sortedTimes.map(\.formatted)
+        let timeString: String? = formattedTimes.isEmpty ? nil : formattedTimes.joined(separator: ", ")
 
-        let tf = DateFormatter()
-        tf.dateFormat = "h:mm a"
-        let timeString = tf.string(from: editSetlistTime)
+        let normalizedServiceType = ServiceTypeManager.normalizedServiceTypeName(editSetlistServiceType)
+        let effectiveServiceTypeId: UUID? = normalizedServiceType == nil ? nil : editSetlistServiceTypeId
 
-        let trimmedServiceType = editSetlistServiceType.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch editSetlistTarget {
+        case .currentSetlist:
+            engine.currentSetlist.name = name
+            engine.currentSetlist.date = mergedDate
+            engine.currentSetlist.scheduledDate = mergedDate
+            engine.currentSetlist.serviceTime = timeString
+            engine.currentSetlist.serviceTimes = formattedTimes.isEmpty ? nil : formattedTimes
+            engine.currentSetlist.serviceType = normalizedServiceType
+            engine.currentSetlist.serviceTypeId = effectiveServiceTypeId
+            engine.markSessionChanged()
+            engine.objectWillChange.send()
+            navigate(to: .setlistDetail, forward: false)
 
-        engine.currentSetlist.name = name
-        engine.currentSetlist.date = mergedDate
-        engine.currentSetlist.scheduledDate = mergedDate
-        engine.currentSetlist.serviceTime = timeString
-        engine.currentSetlist.serviceType = trimmedServiceType.isEmpty ? nil : trimmedServiceType
-        engine.markSessionChanged()
-        engine.objectWillChange.send()
-
-        navigate(to: .setlistDetail, forward: false)
+        case .librarySetlist(let item):
+            let update = SessionMetadataUpdate(
+                name: name,
+                date: mergedDate,
+                scheduledDate: mergedDate,
+                serviceType: normalizedServiceType,
+                serviceTypeId: effectiveServiceTypeId,
+                serviceTime: timeString,
+                serviceTimes: formattedTimes.isEmpty ? nil : formattedTimes,
+                changeDescription: item.source == .cloud ? "Updated setlist info" : nil,
+                revisionId: UUID()
+            )
+            isSavingLibrarySetlistInfo = true
+            editSetlistInfoError = nil
+            Task.detached(priority: .userInitiated) {
+                do {
+                    let updatedMeta = try PlaybackFileManager.shared.updateSessionMetadata(at: item.url, update: update)
+                    await MainActor.run {
+                        self.isSavingLibrarySetlistInfo = false
+                        let now = Date()
+                        let updatedItem = self.library.applyUpdatedSetlistMetadata(
+                            url: item.url,
+                            meta: updatedMeta,
+                            modifiedDate: now
+                        )
+                        self.engine.applyExternalSetlistMetadataUpdate(
+                            for: item.url,
+                            meta: updatedMeta,
+                            modifiedDate: now
+                        )
+                        if let updatedItem {
+                            self.selectedLibrarySetlist = updatedItem
+                        }
+                        self.library.refreshSetlists()
+                        self.navigate(to: .librarySetlistDetail, forward: false)
+                    }
+                } catch {
+                    await MainActor.run {
+                        self.isSavingLibrarySetlistInfo = false
+                        self.editSetlistInfoError = error.localizedDescription
+                    }
+                }
+            }
+        }
     }
     
     // MARK: - 3. Current Setlist Detail View (Matching Photo 2)
     
     private var setlistDetailView: some View {
         VStack(spacing: 0) {
-            // Header: < Back (left), Setlist (center)
-            HStack {
-                Button(action: {
+            setlistPopoverHeader(title: "Setlist") {
+                headerBackChevronButton {
                     navigate(to: .main, forward: false)
-                }) {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundColor(Color(red: 0.28, green: 0.68, blue: 0.98))
                 }
-                .buttonStyle(.plain)
-                
-                Spacer()
-                
-                Text("Setlist")
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundColor(.white)
-                
-                Spacer()
-                
-                // Balancer
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundColor(.clear)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            
-            Divider()
-                .background(Color.white.opacity(0.12))
             
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 0) {
@@ -1183,10 +1274,23 @@ public struct SetlistMenuPopoverView: View {
                                     .foregroundColor(Color(white: 0.6))
                                     .lineLimit(1)
                                 
-                                Text("\(engine.currentSetlist.songs.count) Songs • \(engine.currentSetlist.formattedDuration)")
-                                    .font(.system(size: 10.5))
-                                    .foregroundColor(Color(white: 0.6))
-                                    .lineLimit(1)
+                                HStack(spacing: 5) {
+                                    Text("\(engine.currentSetlist.songs.count) Songs • \(engine.currentSetlist.formattedDuration)")
+                                        .font(.system(size: 10.5))
+                                        .foregroundColor(Color(white: 0.6))
+                                        .lineLimit(1)
+
+                                    if let serviceType = ServiceTypeManager.normalizedServiceTypeName(engine.currentSetlist.serviceType) {
+                                        Text(serviceType)
+                                            .font(.system(size: 9, weight: .semibold))
+                                            .foregroundColor(Color(white: 0.84))
+                                            .lineLimit(1)
+                                            .padding(.horizontal, 4.5)
+                                            .padding(.vertical, 1)
+                                            .background(Color.white.opacity(0.09))
+                                            .cornerRadius(3)
+                                    }
+                                }
                             }
                             
                             Spacer()
@@ -1327,6 +1431,567 @@ public struct SetlistMenuPopoverView: View {
         }
     }
     
+    // MARK: - Service Types Helpers & Management Views
+
+    private func applyServiceTypeToNewSetlist(_ profile: ServiceTypeProfile?) {
+        newSetlistServiceTypeId = profile?.id
+        newSetlistServiceType = profile?.name ?? ""
+        guard let profile else { return }
+
+        if profile.defaultWeekday != nil {
+            newSetlistDate = profile.nextOccurrenceDate(from: Date())
+        }
+        newSetlistStartTimes = profile.startTimes
+        if library.isCloudConnected {
+            newSetlistSaveToCloud = profile.defaultSaveToCloud
+        }
+        if newSetlistNameIsAuto || newSetlistName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            isApplyingAutoName = true
+            newSetlistName = profile.renderSetlistName(for: newSetlistDate)
+            newSetlistNameIsAuto = true
+            DispatchQueue.main.async {
+                isApplyingAutoName = false
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func serviceTypeMenuPicker(
+        selectedId: UUID?,
+        selectedName: String,
+        returnScreen: SetlistNavScreen,
+        onSelect: @escaping (ServiceTypeProfile?) -> Void
+    ) -> some View {
+        let displayLabel: String = {
+            if let profile = serviceTypeManager.profile(forId: selectedId) {
+                return profile.name
+            }
+            return ServiceTypeManager.normalizedServiceTypeName(selectedName) ?? "None"
+        }()
+
+        Menu {
+            Button(action: {
+                onSelect(nil)
+            }) {
+                if selectedId == nil && ServiceTypeManager.normalizedServiceTypeName(selectedName) == nil {
+                    Label("None", systemImage: "checkmark")
+                } else {
+                    Text("None")
+                }
+            }
+            if !serviceTypeManager.serviceTypes.isEmpty {
+                Divider()
+                ForEach(serviceTypeManager.serviceTypes) { profile in
+                    Button(action: {
+                        onSelect(profile)
+                    }) {
+                        let subtitle = profile.startTimes.isEmpty
+                            ? profile.weekdaySummary
+                            : "\(profile.weekdaySummary) • \(profile.formattedStartTimes)"
+                        let title = "\(profile.name) (\(subtitle))"
+                        if selectedId == profile.id {
+                            Label(title, systemImage: "checkmark")
+                        } else {
+                            Text(title)
+                        }
+                    }
+                }
+            }
+            Divider()
+            Button("Manage Service Types...") {
+                serviceTypesReturnScreen = returnScreen
+                serviceTypeManager.reload()
+                navigate(to: .manageServiceTypes, forward: true)
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(displayLabel)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundColor(displayLabel == "None" ? Color(white: 0.55) : Color(red: 0.28, green: 0.68, blue: 0.98))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundColor(Color(red: 0.28, green: 0.68, blue: 0.98))
+            }
+            .frame(maxWidth: 180, alignment: .trailing)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    @ViewBuilder
+    private func serviceTimesEditorSection(
+        times: Binding<[ServiceStartTime]>,
+        isAddingTime: Binding<Bool>,
+        pendingTime: Binding<Date>,
+        applyProfileTimesAction: (() -> Void)? = nil
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("Service Times")
+                    .font(.system(size: 13.5))
+                    .foregroundColor(.white)
+
+                Spacer()
+
+                if let applyProfileTimesAction {
+                    Button("Apply Defaults") {
+                        applyProfileTimesAction()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundColor(Color(white: 0.68))
+                }
+
+                Button(action: {
+                    isAddingTime.wrappedValue.toggle()
+                }) {
+                    Text(isAddingTime.wrappedValue ? "Done" : "+ Add Time")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(Color(red: 0.28, green: 0.68, blue: 0.98))
+                }
+                .buttonStyle(.plain)
+            }
+
+            if times.wrappedValue.isEmpty {
+                Text("No start times set")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(Color(white: 0.45))
+            } else {
+                ServiceTimeChipsFlowLayout(spacing: 6) {
+                    ForEach(times.wrappedValue, id: \.self) { time in
+                        HStack(spacing: 5) {
+                            Text(time.formatted)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(.white)
+                            Button(action: {
+                                times.wrappedValue.removeAll { $0 == time }
+                            }) {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 8.5, weight: .bold))
+                                    .foregroundColor(Color(white: 0.60))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.white.opacity(0.10))
+                        .cornerRadius(5)
+                    }
+                }
+            }
+
+            if isAddingTime.wrappedValue {
+                HStack(spacing: 8) {
+                    DatePicker(
+                        "",
+                        selection: pendingTime,
+                        displayedComponents: [.hourAndMinute]
+                    )
+                    .datePickerStyle(.compact)
+                    .labelsHidden()
+                    .colorScheme(.dark)
+
+                    Spacer()
+
+                    Button("Add") {
+                        let newTime = ServiceStartTime(date: pendingTime.wrappedValue)
+                        var updated = Set(times.wrappedValue)
+                        updated.insert(newTime)
+                        times.wrappedValue = updated.sorted()
+                        isAddingTime.wrappedValue = false
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .background(Color(red: 0.28, green: 0.68, blue: 0.98))
+                    .cornerRadius(5)
+                }
+                .padding(.top, 2)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+    }
+
+    private func beginNewServiceType() {
+        editingServiceTypeId = nil
+        draftServiceTypeName = ""
+        draftServiceTypeWeekday = nil
+        draftServiceTypeStartTimes = [ServiceStartTime(hour: 9, minute: 0)]
+        draftServiceTypeShowingAddTime = false
+        draftServiceTypeTemplate = "{Name} - {M.d.yy}"
+        draftServiceTypeDefaultCloud = library.isCloudConnected
+        navigate(to: .editServiceType, forward: true)
+    }
+
+    private func beginEditServiceType(_ profile: ServiceTypeProfile) {
+        editingServiceTypeId = profile.id
+        draftServiceTypeName = profile.name
+        draftServiceTypeWeekday = profile.defaultWeekday
+        draftServiceTypeStartTimes = profile.startTimes
+        draftServiceTypeShowingAddTime = false
+        draftServiceTypeTemplate = profile.nameTemplate ?? ""
+        draftServiceTypeDefaultCloud = profile.defaultSaveToCloud
+        navigate(to: .editServiceType, forward: true)
+    }
+
+    private func saveDraftServiceType() {
+        let trimmedName = draftServiceTypeName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else { return }
+
+        let oldName = editingServiceTypeId.flatMap { serviceTypeManager.profile(forId: $0)?.name }
+        let profile = ServiceTypeProfile(
+            id: editingServiceTypeId ?? UUID(),
+            name: trimmedName,
+            defaultWeekday: draftServiceTypeWeekday,
+            startTimes: draftServiceTypeStartTimes,
+            nameTemplate: draftServiceTypeTemplate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftServiceTypeTemplate,
+            defaultSaveToCloud: draftServiceTypeDefaultCloud,
+            updatedAt: Date()
+        )
+        serviceTypeManager.save(profile)
+
+        if let oldName {
+            setlistFilter.renameServiceType(from: oldName, to: profile.name)
+        }
+        if newSetlistServiceTypeId == profile.id {
+            applyServiceTypeToNewSetlist(profile)
+        }
+        if editSetlistServiceTypeId == profile.id {
+            editSetlistServiceType = profile.name
+            if !profile.startTimes.isEmpty {
+                editSetlistStartTimes = profile.startTimes
+            }
+        }
+        navigate(to: .manageServiceTypes, forward: false)
+    }
+
+    private var manageServiceTypesView: some View {
+        let unlinkedNames = serviceTypeManager.unlinkedServiceTypeNames(from: library.setlists)
+        return VStack(spacing: 0) {
+            setlistPopoverHeader(title: "Service Types") {
+                headerBackChevronButton {
+                    navigate(to: serviceTypesReturnScreen, forward: false)
+                }
+            } right: {
+                Button(action: beginNewServiceType) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(Color(red: 0.28, green: 0.68, blue: 0.98))
+                }
+                .buttonStyle(.plain)
+                .help("New Service Type")
+            }
+
+            if library.isCloudConnected {
+                HStack(spacing: 6) {
+                    Image(systemName: "icloud.fill")
+                        .font(.system(size: 10))
+                        .foregroundColor(Color(red: 0.30, green: 0.85, blue: 0.98))
+                    Text("Synced with Cloud Library")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundColor(Color(white: 0.78))
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 7)
+                .background(Color(red: 0.30, green: 0.85, blue: 0.98).opacity(0.08))
+            }
+
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 14) {
+                    if serviceTypeManager.serviceTypes.isEmpty {
+                        VStack(spacing: 6) {
+                            Image(systemName: "calendar.badge.plus")
+                                .font(.system(size: 24))
+                                .foregroundColor(Color(white: 0.45))
+                            Text("No Service Types Yet")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(.white)
+                            Text("Create reusable profiles with default days, multiple start times, and auto-name templates.")
+                                .font(.system(size: 11))
+                                .foregroundColor(Color(white: 0.55))
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 20)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 26)
+                        .background(Color(red: 0.16, green: 0.17, blue: 0.18))
+                        .cornerRadius(10)
+                    } else {
+                        VStack(spacing: 0) {
+                            ForEach(Array(serviceTypeManager.serviceTypes.enumerated()), id: \.element.id) { idx, profile in
+                                Button(action: {
+                                    beginEditServiceType(profile)
+                                }) {
+                                    HStack(spacing: 10) {
+                                        VStack(alignment: .leading, spacing: 2.5) {
+                                            HStack(spacing: 6) {
+                                                Text(profile.name)
+                                                    .font(.system(size: 13, weight: .semibold))
+                                                    .foregroundColor(.white)
+                                                    .lineLimit(1)
+                                                    .truncationMode(.tail)
+                                                Text(profile.defaultSaveToCloud ? "Cloud" : "Local")
+                                                    .font(.system(size: 9, weight: .semibold))
+                                                    .foregroundColor(Color(white: 0.68))
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 1)
+                                                    .background(Color.white.opacity(0.09))
+                                                    .cornerRadius(3)
+                                            }
+                                            Text(profile.startTimes.isEmpty ? "\(profile.weekdaySummary) • No times" : "\(profile.weekdaySummary) • \(profile.formattedStartTimes)")
+                                                .font(.system(size: 10.5))
+                                                .foregroundColor(Color(white: 0.55))
+                                                .lineLimit(1)
+                                                .truncationMode(.tail)
+                                        }
+                                        Spacer()
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 11.5, weight: .semibold))
+                                            .foregroundColor(Color(white: 0.38))
+                                    }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 10)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                if idx < serviceTypeManager.serviceTypes.count - 1 {
+                                    rowDivider
+                                }
+                            }
+                        }
+                        .background(Color(red: 0.16, green: 0.17, blue: 0.18))
+                        .cornerRadius(10)
+                    }
+
+                    if !unlinkedNames.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("FOUND IN EXISTING SETLISTS")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundColor(Color(white: 0.50))
+
+                            ForEach(unlinkedNames, id: \.self) { name in
+                                HStack {
+                                    Text(name)
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .foregroundColor(.white.opacity(0.9))
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                    Spacer()
+                                    Button("+ Add") {
+                                        let imported = serviceTypeManager.importFromExistingSetlistName(name)
+                                        beginEditServiceType(imported)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundColor(Color(red: 0.28, green: 0.68, blue: 0.98))
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(Color.white.opacity(0.09))
+                                    .cornerRadius(5)
+                                }
+                            }
+                        }
+                        .padding(12)
+                        .background(Color(red: 0.16, green: 0.17, blue: 0.18))
+                        .cornerRadius(10)
+                    }
+
+                    Button(action: beginNewServiceType) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "plus.circle.fill")
+                                .font(.system(size: 13))
+                            Text("New Service Type")
+                                .font(.system(size: 12.5, weight: .semibold))
+                        }
+                        .foregroundColor(Color(red: 0.28, green: 0.68, blue: 0.98))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(Color(red: 0.16, green: 0.17, blue: 0.18))
+                        .cornerRadius(10)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(14)
+            }
+        }
+    }
+
+    private var editServiceTypeView: some View {
+        let canSave = !draftServiceTypeName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let previewProfile = ServiceTypeProfile(
+            name: draftServiceTypeName,
+            defaultWeekday: draftServiceTypeWeekday,
+            startTimes: draftServiceTypeStartTimes,
+            nameTemplate: draftServiceTypeTemplate,
+            defaultSaveToCloud: draftServiceTypeDefaultCloud
+        )
+        let previewDate = previewProfile.nextOccurrenceDate(from: Date())
+        let previewText = previewProfile.renderSetlistName(for: previewDate)
+
+        return VStack(spacing: 0) {
+            setlistPopoverHeader(title: editingServiceTypeId == nil ? "New Service Type" : "Edit Service Type") {
+                headerBackChevronButton {
+                    navigate(to: .manageServiceTypes, forward: false)
+                }
+            } right: {
+                Button("Save") {
+                    saveDraftServiceType()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(canSave ? Color(red: 0.28, green: 0.68, blue: 0.98) : Color(white: 0.40))
+                .disabled(!canSave)
+            }
+
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 12) {
+                    // Name & Default Day
+                    VStack(spacing: 0) {
+                        HStack {
+                            Text("Name")
+                                .font(.system(size: 13))
+                                .foregroundColor(.white)
+                            Spacer()
+                            RightAlignedTextField("e.g. Sunday Morning", text: $draftServiceTypeName, fontSize: 13, textColor: .white)
+                                .frame(maxWidth: 175)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+
+                        rowDivider
+
+                        HStack {
+                            Text("Default Day")
+                                .font(.system(size: 13))
+                                .foregroundColor(.white)
+                            Spacer()
+                            Picker("Default Day", selection: $draftServiceTypeWeekday) {
+                                ForEach(ServiceTypeProfile.weekdayOptions, id: \.label) { opt in
+                                    Text(opt.label).tag(opt.value)
+                                }
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.menu)
+                            .frame(width: 118, alignment: .trailing)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                    }
+                    .background(Color(red: 0.16, green: 0.17, blue: 0.18))
+                    .cornerRadius(10)
+
+                    // Start Times
+                    VStack(spacing: 0) {
+                        serviceTimesEditorSection(
+                            times: $draftServiceTypeStartTimes,
+                            isAddingTime: $draftServiceTypeShowingAddTime,
+                            pendingTime: $draftServiceTypePendingTime
+                        )
+                    }
+                    .background(Color(red: 0.16, green: 0.17, blue: 0.18))
+                    .cornerRadius(10)
+
+                    // Auto-Name Template
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Auto-Name Template")
+                            .font(.system(size: 13))
+                            .foregroundColor(.white)
+
+                        TextField("{Name} - {M.d.yy}", text: $draftServiceTypeTemplate)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 7)
+                            .background(Color.black.opacity(0.28))
+                            .cornerRadius(6)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .stroke(Color.white.opacity(0.12), lineWidth: 1)
+                            )
+
+                        ServiceTimeChipsFlowLayout(spacing: 5) {
+                            ForEach(ServiceTypeProfile.templateTokens, id: \.self) { token in
+                                Button(token) {
+                                    let needsSpace = !draftServiceTypeTemplate.isEmpty
+                                        && !draftServiceTypeTemplate.hasSuffix(" ")
+                                        && !draftServiceTypeTemplate.hasSuffix("-")
+                                    draftServiceTypeTemplate += (needsSpace ? " " : "") + token
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                .foregroundColor(Color(red: 0.28, green: 0.68, blue: 0.98))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(Color.white.opacity(0.09))
+                                .cornerRadius(4)
+                            }
+                        }
+
+                        HStack {
+                            Text("Preview")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(Color(white: 0.50))
+                            Spacer()
+                            Text(previewText)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(.white.opacity(0.88))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                    }
+                    .padding(14)
+                    .background(Color(red: 0.16, green: 0.17, blue: 0.18))
+                    .cornerRadius(10)
+
+                    // Default Location
+                    HStack {
+                        Text("Default Location")
+                            .font(.system(size: 13))
+                            .foregroundColor(.white)
+                        Spacer()
+                        Picker("Default Location", selection: $draftServiceTypeDefaultCloud) {
+                            Text("Cloud").tag(true)
+                            Text("Local").tag(false)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .controlSize(.small)
+                        .frame(width: 118)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(Color(red: 0.16, green: 0.17, blue: 0.18))
+                    .cornerRadius(10)
+
+                    if editingServiceTypeId != nil {
+                        Button(role: .destructive) {
+                            showingDeleteServiceTypeAlert = true
+                        } label: {
+                            Text("Delete Service Type")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundColor(Color(red: 0.96, green: 0.35, blue: 0.35))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(Color(red: 0.16, green: 0.17, blue: 0.18))
+                                .cornerRadius(10)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(14)
+            }
+        }
+    }
+
     // MARK: - Row Builder
     
     private func menuRow(
@@ -1479,19 +2144,27 @@ public struct SetlistMenuPopoverView: View {
     
     // MARK: - 4. Saved Setlists Browser (~/Library/Application Support/PeanutButter/Setlists/)
 
-    private var baseFilteredLibrarySetlists: [SetlistLibraryItem] {
-        let bySource: [SetlistLibraryItem]
-        switch setlistSourceFilter {
-        case .all:
-            bySource = library.setlists
-        case .local:
-            bySource = library.setlists.filter { $0.source == .local }
-        case .cloud:
-            bySource = library.setlists.filter { $0.source == .cloud }
+    private var availableBrowserServiceTypeNames: [String] {
+        var names: [String] = []
+        var seen = Set<String>()
+        let allCandidates = serviceTypeManager.serviceTypes.map(\.name)
+            + library.setlists.compactMap(\.serviceType)
+            + setlistFilter.selectedServiceTypes
+        for raw in allCandidates {
+            guard let trimmed = ServiceTypeManager.normalizedServiceTypeName(raw) else { continue }
+            let lower = trimmed.lowercased()
+            if seen.insert(lower).inserted {
+                names.append(trimmed)
+            }
         }
+        return names.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+
+    private var baseFilteredLibrarySetlists: [SetlistLibraryItem] {
+        let filtered = library.setlists.filter { setlistFilter.matches($0) }
         let q = setlistSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return bySource }
-        return bySource.filter { item in
+        guard !q.isEmpty else { return filtered }
+        return filtered.filter { item in
             item.name.lowercased().contains(q)
                 || (item.serviceType?.lowercased().contains(q) ?? false)
         }
@@ -1586,41 +2259,20 @@ public struct SetlistMenuPopoverView: View {
         let rightControlWidth: CGFloat = 92
         let sortArrowWidth: CGFloat = 26
 
-        return VStack(spacing: 0) {
-            HStack {
-                Button(action: {
+        return ZStack(alignment: .topTrailing) {
+            VStack(spacing: 0) {
+            setlistPopoverHeader(title: "Open Setlist") {
+                headerBackChevronButton {
                     navigate(to: .main, forward: false)
-                }) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 12, weight: .semibold))
-                        Text("Setlists")
-                            .font(.system(size: 13))
-                    }
-                    .foregroundColor(Color(red: 0.28, green: 0.68, blue: 0.98))
                 }
-                .buttonStyle(.plain)
-
-                Spacer()
-
-                Text("Open Setlist")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundColor(.white)
-
-                Spacer()
-
+            } right: {
                 Button("Browse...") {
                     openSessionDialog()
                 }
                 .buttonStyle(.plain)
-                .font(.system(size: 12, weight: .medium))
+                .font(.system(size: 14, weight: .regular))
                 .foregroundColor(Color(red: 0.28, green: 0.68, blue: 0.98))
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-
-            Divider()
-                .background(Color.white.opacity(0.12))
 
             // Bar 1: Search + Compact Split Sort Control
             HStack(spacing: 6) {
@@ -1754,41 +2406,35 @@ public struct SetlistMenuPopoverView: View {
                         .stroke(Color.white.opacity(0.10), lineWidth: 1)
                 )
 
-                let isSourceFiltered = setlistSourceFilter != .all
-                Menu {
-                    ForEach(LibrarySourceFilter.allCases, id: \.self) { filter in
-                        Button(action: {
-                            setlistSourceFilter = filter
-                        }) {
-                            if setlistSourceFilter == filter {
-                                Label(filter.rawValue, systemImage: "checkmark")
-                            } else {
-                                Text(filter.rawValue)
-                            }
-                        }
-                    }
-                } label: {
-                    HStack {
-                        Text(setlistSourceFilter.rawValue)
-                            .font(.system(size: 11, weight: isSourceFiltered ? .semibold : .medium))
+                let isAnyFiltered = setlistFilter.isAnyFiltered
+                let isHighlighted = isAnyFiltered
+
+                Button(action: {
+                    showingSetlistFilterPanel.toggle()
+                }) {
+                    HStack(spacing: 3) {
+                        Text(setlistFilter.buttonLabel)
+                            .font(.system(size: 11, weight: isHighlighted ? .semibold : .medium))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                         Spacer(minLength: 2)
                         Image(systemName: "chevron.down")
                             .font(.system(size: 8.5, weight: .semibold))
                             .opacity(0.75)
                     }
-                    .foregroundColor(isSourceFiltered ? Color(red: 0.28, green: 0.68, blue: 0.98) : .white)
+                    .foregroundColor(isHighlighted ? Color(red: 0.28, green: 0.68, blue: 0.98) : .white)
                     .padding(.horizontal, 8)
                     .frame(width: rightControlWidth, height: controlHeight)
+                    .background(isHighlighted ? Color(red: 0.28, green: 0.68, blue: 0.98).opacity(0.16) : Color(white: 0.18))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(isHighlighted ? Color(red: 0.28, green: 0.68, blue: 0.98).opacity(0.40) : Color.white.opacity(0.10), lineWidth: 1)
+                    )
                 }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
+                .buttonStyle(.plain)
                 .frame(width: rightControlWidth, height: controlHeight)
-                .background(isSourceFiltered ? Color(red: 0.28, green: 0.68, blue: 0.98).opacity(0.16) : Color(white: 0.18))
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke(isSourceFiltered ? Color(red: 0.28, green: 0.68, blue: 0.98).opacity(0.40) : Color.white.opacity(0.10), lineWidth: 1)
-                )
+                .help(setlistFilter.helpSummary)
             }
             .padding(.horizontal, 10)
             .padding(.bottom, 7)
@@ -1797,7 +2443,7 @@ public struct SetlistMenuPopoverView: View {
                 .background(Color.white.opacity(0.10))
 
             if let warning = library.cloudSyncWarning,
-               (setlistSourceFilter == .all || setlistSourceFilter == .cloud) {
+               (setlistFilter.source == .all || setlistFilter.source == .cloud) {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.icloud")
                         .font(.system(size: 13))
@@ -1841,7 +2487,7 @@ public struct SetlistMenuPopoverView: View {
                 Spacer()
             } else if visibleItems.isEmpty {
                 Spacer()
-                if setlistSourceFilter == .cloud && !library.isCloudConnected {
+                if setlistFilter.source == .cloud && !library.isCloudConnected {
                     VStack(spacing: 8) {
                         Image(systemName: "icloud.slash")
                             .font(.system(size: 24))
@@ -1877,8 +2523,20 @@ public struct SetlistMenuPopoverView: View {
                             .padding(.vertical, 6)
                             .background(Color(red: 0.28, green: 0.68, blue: 0.98).opacity(0.15))
                             .cornerRadius(5)
+                        } else if setlistFilter.isAnyFiltered || !setlistSearchText.isEmpty {
+                            Button("Reset Filters") {
+                                setlistFilter.reset()
+                                setlistSearchText = ""
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(Color(red: 0.28, green: 0.68, blue: 0.98))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Color(red: 0.28, green: 0.68, blue: 0.98).opacity(0.15))
+                            .cornerRadius(5)
                         } else {
-                            Text(setlistSourceFilter == .cloud ? (library.cloudSetlistsDirectory?.path ?? "Cloud/Setlists") : "~/Library/Application Support/PeanutButter/Setlists")
+                            Text(setlistFilter.source == .cloud ? (library.cloudSetlistsDirectory?.path ?? "Cloud/Setlists") : "~/Library/Application Support/PeanutButter/Setlists")
                                 .font(.system(size: 10.5, design: .monospaced))
                                 .foregroundColor(Color(white: 0.5))
                                 .lineLimit(1)
@@ -1930,8 +2588,7 @@ public struct SetlistMenuPopoverView: View {
                                                         .foregroundColor(Color(white: 0.58))
                                                         .lineLimit(1)
 
-                                                    if let serviceType = item.serviceType?.trimmingCharacters(in: .whitespacesAndNewlines),
-                                                       !serviceType.isEmpty {
+                                                    if let serviceType = ServiceTypeManager.normalizedServiceTypeName(item.serviceType) {
                                                         Text(serviceType)
                                                             .font(.system(size: 9, weight: .semibold))
                                                             .foregroundColor(Color(white: 0.84))
@@ -2107,7 +2764,121 @@ public struct SetlistMenuPopoverView: View {
                     }
                 }
             }
+            }
+
+            if showingSetlistFilterPanel {
+                Color.black.opacity(0.001)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        showingSetlistFilterPanel = false
+                    }
+
+                setlistFilterPanelView
+                    .padding(.top, 114)
+                    .padding(.trailing, 10)
+            }
         }
+        .onChange(of: setlistFilter) { _, newValue in
+            newValue.save()
+        }
+        .onExitCommand {
+            if showingSetlistFilterPanel {
+                showingSetlistFilterPanel = false
+            }
+        }
+    }
+
+    private var macMenuInsetDivider: some View {
+        Rectangle()
+            .fill(Color.white.opacity(0.12))
+            .frame(height: 1)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+    }
+
+    private func macMenuSectionHeader(_ title: String, topPadding: CGFloat = 2) -> some View {
+        Text(title)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundColor(Color.white.opacity(0.48))
+            .padding(.horizontal, 10)
+            .padding(.top, topPadding)
+            .padding(.bottom, 2)
+    }
+
+    private var setlistFilterPanelView: some View {
+        let serviceNames = availableBrowserServiceTypeNames
+
+        return VStack(alignment: .leading, spacing: 1) {
+            macMenuSectionHeader("Location", topPadding: 3)
+
+            ForEach(LibrarySourceFilter.allCases, id: \.self) { filter in
+                MacOSFilterMenuRow(
+                    title: filter.rawValue,
+                    isChecked: setlistFilter.source == filter
+                ) {
+                    setlistFilter.source = filter
+                }
+            }
+
+            macMenuInsetDivider
+
+            macMenuSectionHeader("Service Type")
+
+            MacOSFilterMenuRow(
+                title: "All Services",
+                isChecked: setlistFilter.selectedServiceTypes.isEmpty
+            ) {
+                setlistFilter.clearServiceTypes()
+            }
+
+            if !serviceNames.isEmpty {
+                let rowList = VStack(alignment: .leading, spacing: 1) {
+                    ForEach(serviceNames, id: \.self) { typeName in
+                        MacOSFilterMenuRow(
+                            title: typeName,
+                            isChecked: setlistFilter.containsServiceType(typeName)
+                        ) {
+                            setlistFilter.toggleServiceType(typeName)
+                        }
+                    }
+                }
+
+                if serviceNames.count > 7 {
+                    ScrollView(.vertical, showsIndicators: true) {
+                        rowList
+                    }
+                    .frame(maxHeight: 168)
+                } else {
+                    rowList
+                }
+            }
+
+            if setlistFilter.isAnyFiltered {
+                macMenuInsetDivider
+
+                MacOSFilterMenuRow(title: "Reset Filters", isChecked: false) {
+                    setlistFilter.reset()
+                }
+            }
+
+            macMenuInsetDivider
+
+            MacOSFilterMenuRow(title: "Manage Service Types...", isChecked: false) {
+                showingSetlistFilterPanel = false
+                serviceTypesReturnScreen = .setlistsBrowser
+                serviceTypeManager.reload()
+                navigate(to: .manageServiceTypes, forward: true)
+            }
+        }
+        .padding(5)
+        .frame(width: 196)
+        .background(MacOSMenuMaterialBackground())
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(Color.white.opacity(0.18), lineWidth: 0.75)
+        )
+        .shadow(color: .black.opacity(0.50), radius: 18, x: 0, y: 8)
     }
 
     // MARK: - 5. Library Setlist Detail View
@@ -2149,25 +2920,11 @@ public struct SetlistMenuPopoverView: View {
     private var librarySetlistDetailView: some View {
         if let item = selectedLibrarySetlist {
             VStack(spacing: 0) {
-                // Header: < (left), Setlist (center), Load (right)
-                HStack {
-                    Button(action: {
+                setlistPopoverHeader(title: "Setlist") {
+                    headerBackChevronButton {
                         navigate(to: .setlistsBrowser, forward: false)
-                    }) {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundColor(Color(red: 0.28, green: 0.68, blue: 0.98))
                     }
-                    .buttonStyle(.plain)
-
-                    Spacer()
-
-                    Text("Setlist")
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundColor(.white)
-
-                    Spacer()
-
+                } right: {
                     Button(action: {
                         if setlistHasCloudUpdate(item) {
                             presentCloudUpdateDialog(for: item)
@@ -2180,7 +2937,7 @@ public struct SetlistMenuPopoverView: View {
                                 ProgressView()
                                     .controlSize(.small)
                                 Text("Loading...")
-                                    .font(.system(size: 13, weight: .semibold))
+                                    .font(.system(size: 14, weight: .semibold))
                                     .foregroundColor(Color(red: 0.28, green: 0.68, blue: 0.98))
                             }
                         } else {
@@ -2192,48 +2949,66 @@ public struct SetlistMenuPopoverView: View {
                     .buttonStyle(.plain)
                     .disabled(isLoadingSetlist)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-
-                Divider()
-                    .background(Color.white.opacity(0.12))
 
                 ScrollView(.vertical, showsIndicators: true) {
                     VStack(alignment: .leading, spacing: 0) {
-                        // Setlist Summary Card
-                        HStack(spacing: 12) {
-                            setlistLibraryThumbnail(item.artworks)
+                        // Setlist Summary Card (clickable to edit metadata)
+                        HStack(spacing: 8) {
+                            Button(action: {
+                                openEditLibrarySetlistInfo(item)
+                            }) {
+                                HStack(spacing: 12) {
+                                    setlistLibraryThumbnail(item.artworks)
 
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Text(item.name)
-                                        .font(.system(size: 13, weight: .semibold))
-                                        .foregroundColor(.white)
-                                        .lineLimit(1)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text(item.name)
+                                                .font(.system(size: 13, weight: .semibold))
+                                                .foregroundColor(.white)
+                                                .lineLimit(1)
 
-                                    storageLocationBadge(item.source == .cloud ? .cloud : .local)
+                                            storageLocationBadge(item.source == .cloud ? .cloud : .local)
+                                        }
+
+                                        if !item.formattedDate.isEmpty {
+                                            Text(item.formattedDate)
+                                                .font(.system(size: 10.5))
+                                                .foregroundColor(Color(white: 0.6))
+                                                .lineLimit(1)
+                                        }
+
+                                        HStack(spacing: 5) {
+                                            Text("\(item.songCount) Songs • \(item.formattedDuration)")
+                                                .font(.system(size: 10.5))
+                                                .foregroundColor(Color(white: 0.6))
+                                                .lineLimit(1)
+
+                                            if let serviceType = ServiceTypeManager.normalizedServiceTypeName(item.serviceType) {
+                                                Text(serviceType)
+                                                    .font(.system(size: 9, weight: .semibold))
+                                                    .foregroundColor(Color(white: 0.84))
+                                                    .lineLimit(1)
+                                                    .padding(.horizontal, 4.5)
+                                                    .padding(.vertical, 1)
+                                                    .background(Color.white.opacity(0.09))
+                                                    .cornerRadius(3)
+                                            }
+                                        }
+                                    }
+
+                                    Spacer(minLength: 4)
+
+                                    Image(systemName: "square.and.pencil")
+                                        .font(.system(size: 13))
+                                        .foregroundColor(isHoveringLibrarySetlistHeader ? Color(red: 0.28, green: 0.68, blue: 0.98) : Color(white: 0.50))
                                 }
-
-                                if !item.formattedDate.isEmpty {
-                                    Text(item.formattedDate)
-                                        .font(.system(size: 10.5))
-                                        .foregroundColor(Color(white: 0.6))
-                                        .lineLimit(1)
-                                }
-
-                                Text("\(item.songCount) Songs • \(item.formattedDuration)")
-                                    .font(.system(size: 10.5))
-                                    .foregroundColor(Color(white: 0.6))
-                                    .lineLimit(1)
+                                .contentShape(Rectangle())
                             }
+                            .buttonStyle(.plain)
+                            .onHover { isHoveringLibrarySetlistHeader = $0 }
+                            .help("Edit Setlist Info")
 
-                            Spacer()
-
-                            if setlistHasCloudUpdate(item) {
-                                Image(systemName: "arrow.triangle.2.circlepath")
-                                    .font(.system(size: 14))
-                                    .foregroundColor(Color(red: 0.30, green: 0.88, blue: 0.98))
-                            } else if let dl = library.activeOfflineDownloads[item.url.standardizedFileURL] {
+                            if let dl = library.activeOfflineDownloads[item.url.standardizedFileURL] {
                                 HStack(spacing: 6) {
                                     if let p = dl.progress {
                                         Text("\(Int(p * 100))%")
@@ -2254,6 +3029,7 @@ public struct SetlistMenuPopoverView: View {
                                     .buttonStyle(.plain)
                                     .help("Cancel offline download")
                                 }
+                                .fixedSize()
                             } else if item.source == .cloud && !item.isDownloaded {
                                 Button(action: {
                                     library.downloadSetlistForOffline(item)
@@ -2264,15 +3040,12 @@ public struct SetlistMenuPopoverView: View {
                                 }
                                 .buttonStyle(.plain)
                                 .help("Download Setlist for Offline Use")
-                            } else {
-                                Image(systemName: "checkmark.square")
-                                    .font(.system(size: 14))
-                                    .foregroundColor(Color(white: 0.55))
+                                .fixedSize()
                             }
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 12)
-                        .background(Color(red: 0.16, green: 0.17, blue: 0.18))
+                        .background(isHoveringLibrarySetlistHeader ? Color(red: 0.20, green: 0.21, blue: 0.23) : Color(red: 0.16, green: 0.17, blue: 0.18))
 
                         if setlistHasCloudUpdate(item) {
                             HStack(spacing: 8) {
@@ -2760,38 +3533,14 @@ public struct SetlistMenuPopoverView: View {
         }()
         let accentBlue = Color(red: 0.28, green: 0.68, blue: 0.98)
 
-        return VStack(alignment: .leading, spacing: 10) {
-            // Header (matching Export Reference)
-            HStack {
-                Button(action: {
+        return VStack(spacing: 0) {
+            setlistPopoverHeader(title: "Export Practice") {
+                headerBackChevronButton(disabled: engine.isExportingPracticeBundle) {
                     navigate(to: .main, forward: false)
-                }) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 13, weight: .semibold))
-                        Text("Back")
-                            .font(.system(size: 14, weight: .regular))
-                    }
-                    .foregroundColor(accentBlue)
                 }
-                .buttonStyle(.plain)
-                .disabled(engine.isExportingPracticeBundle)
-
-                Spacer()
-
-                Text("Export Practice")
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundColor(.white)
-
-                Spacer()
-
-                Text("Back")
-                    .font(.system(size: 14, weight: .regular))
-                    .foregroundColor(.clear)
             }
 
-            Divider().background(Color.white.opacity(0.12))
-
+            VStack(alignment: .leading, spacing: 10) {
             // Songs Card (matching Export Reference sessionReferenceSection)
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
@@ -2980,8 +3729,10 @@ public struct SetlistMenuPopoverView: View {
                 .buttonStyle(.borderedProminent)
                 .disabled(!canExport)
             }
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
-        .padding(16)
         .frame(width: 325, height: 496)
         .background(Color(red: 0.12, green: 0.13, blue: 0.15))
     }
@@ -3371,5 +4122,103 @@ private struct InlineSetlistDatePickerRow: View {
         if let updated = calendar.date(byAdding: .month, value: offset, to: displayedMonth) {
             displayedMonth = updated
         }
+    }
+}
+
+private struct ServiceTimeChipsFlowLayout: Layout {
+    var spacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var currentX: CGFloat = 0
+        var currentY: CGFloat = 0
+        var lineHeight: CGFloat = 0
+        var usedWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > 0 && currentX + size.width > maxWidth {
+                currentX = 0
+                currentY += lineHeight + spacing
+                lineHeight = 0
+            }
+            usedWidth = max(usedWidth, currentX + size.width)
+            currentX += size.width + spacing
+            lineHeight = max(lineHeight, size.height)
+        }
+        return CGSize(width: usedWidth, height: currentY + lineHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var currentX = bounds.minX
+        var currentY = bounds.minY
+        var lineHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > bounds.minX && currentX + size.width > bounds.maxX {
+                currentX = bounds.minX
+                currentY += lineHeight + spacing
+                lineHeight = 0
+            }
+            subview.place(at: CGPoint(x: currentX, y: currentY), proposal: ProposedViewSize(size))
+            currentX += size.width + spacing
+            lineHeight = max(lineHeight, size.height)
+        }
+    }
+}
+
+private struct MacOSMenuMaterialBackground: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .menu
+        view.blendingMode = .withinWindow
+        view.state = .active
+        view.appearance = NSAppearance(named: .darkAqua)
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        nsView.material = .menu
+        nsView.blendingMode = .withinWindow
+        nsView.state = .active
+        nsView.appearance = NSAppearance(named: .darkAqua)
+    }
+}
+
+private struct MacOSFilterMenuRow: View {
+    let title: String
+    let isChecked: Bool
+    var showCheckmarkSlot: Bool = true
+    let action: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                if showCheckmarkSlot {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .opacity(isChecked ? 1 : 0)
+                        .frame(width: 12, alignment: .center)
+                }
+                Text(title)
+                    .font(.system(size: 13, weight: .regular))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
+            }
+            .foregroundColor(isHovered ? .white : Color.white.opacity(0.92))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
+            .background(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(isHovered ? Color(nsColor: .selectedContentBackgroundColor) : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
     }
 }

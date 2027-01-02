@@ -2451,12 +2451,12 @@ public final class MultitrackAudioEngine: ObservableObject {
         }
 
         let isBeatOne = (beatIndexInBar == 0)
-        let is68 = (timeSignatureNumerator == 6 && timeSignatureDenominator == 8)
+        let isCompoundEighth = Song.isCompoundEighthMeter(numerator: timeSignatureNumerator, denominator: timeSignatureDenominator)
         let beatElapsed = beatPhase * beatSec
         let accentLvl = isBeatOne ? flash(beatElapsed, period: beatSec, volume: accentVolume, enabled: accentEnabled) : 0.0
 
-        if is68 {
-            let isQuarterBeat = (beatIndexInBar == 0 || beatIndexInBar == 3)
+        if isCompoundEighth {
+            let isQuarterBeat = (beatIndexInBar % 3 == 0)
             let quarterLvl = isQuarterBeat ? flash(beatElapsed, period: beatSec, volume: quarterVolume, enabled: quarterEnabled) : 0.0
             let eighthLvl = (!isOnEndingDownbeat && !isQuarterBeat) ? flash(beatElapsed, period: beatSec, volume: eighthVolume, enabled: eighthEnabled) : 0.0
             let andElapsed = (beatPhase - 0.5) * beatSec
@@ -3180,11 +3180,11 @@ public final class MultitrackAudioEngine: ObservableObject {
     }
 
     public func updateTrackParameters(track: StemTrack) {
-        markSessionChanged()
         updateMatrix()
         if isEditAutomationMode {
-            recordCurrentAutomationPointValues()
+            recordAutomationTrack(track)
         } else {
+            markSessionChanged()
             let activePoints = currentSong.automationPoints.filter { !isAutomationPointTrimmedOut($0) }
             let firstAffectingTime = activePoints
                 .filter { $0.trackFaders[track.id] != nil || $0.trackPans[track.id] != nil || $0.trackMutes[track.id] != nil }
@@ -3200,11 +3200,11 @@ public final class MultitrackAudioEngine: ObservableObject {
     }
 
     public func updateBusParameters(bus: AudioBus) {
-        markSessionChanged()
         updateMatrix()
         if isEditAutomationMode {
-            recordCurrentAutomationPointValues()
+            recordAutomationBus(bus)
         } else {
+            markSessionChanged()
             let busLower = bus.name.lowercased()
             let activePoints = currentSong.automationPoints.filter { !isAutomationPointTrimmedOut($0) }
             let firstAffectingTime = activePoints
@@ -3528,7 +3528,9 @@ public final class MultitrackAudioEngine: ObservableObject {
                 if let markerDen = timelineMarker.timeSignatureDenominator, markerDen > 0 {
                     tsDen = markerDen
                 }
-            } else if currentSong.timeSignatureChanges.isEmpty, bestIdx >= 0 {
+            } else if currentSong.timeSignatureChanges.isEmpty,
+                      !Song.isCompoundEighthMeter(numerator: tsNum, denominator: tsDen),
+                      bestIdx >= 0 {
                 var maxBeatInBar = timelineMarker.beat
                 var i = bestIdx + 1
                 while i < activeGrid.count && activeGrid[i].bar == timelineMarker.bar {

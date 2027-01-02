@@ -917,4 +917,382 @@ struct PlaybackImporterAndClickRaceTests {
 
         #expect(resolved == "D")
     }
+
+    @Test
+    @MainActor
+    func bounceSessionReferenceIgnoreMixAndAutomationResetsMixWhileKeepingExcludedTracksExcluded() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PBIgnoreMixBounceTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let engine = MultitrackAudioEngine()
+        let sr = engine.getCanonicalProcessingFormat().sampleRate
+        let format = AVAudioFormat(standardFormatWithSampleRate: sr, channels: 2)!
+        let frameCount = AVAudioFrameCount(0.5 * sr)
+
+        func constantBuffer(_ value: Float) throws -> AVAudioPCMBuffer {
+            let buf = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount))
+            buf.frameLength = frameCount
+            let ch = try #require(buf.floatChannelData)
+            for i in 0..<Int(frameCount) {
+                ch[0][i] = value
+                ch[1][i] = value
+            }
+            return buf
+        }
+
+        let bufA = try constantBuffer(0.25)
+        let bufExcluded = try constantBuffer(0.30)
+        let bufClick = try constantBuffer(0.20)
+
+        let trackA = StemTrack(name: "Drums", role: .stem, volume: 0.10, pan: -1.0, isMuted: true, isIncluded: true)
+        trackA.assignedBusName = "Drums"
+        let trackExcluded = StemTrack(name: "Demo Vocal", role: .stem, volume: 0.80, pan: 0.0, isMuted: false, isIncluded: false)
+        trackExcluded.assignedBusName = "Vocals"
+        let trackClick = StemTrack(name: "Click", role: .click, volume: 0.80, pan: 0.0, isMuted: false, isIncluded: true)
+
+        let drumsBus = AudioBus(name: "Drums", volume: 0.20, isMuted: true, isMono: true)
+        let vocalsBus = AudioBus(name: "Vocals", volume: 0.80, isMuted: false)
+        engine.busses = [drumsBus, vocalsBus]
+
+        let sec = SongSection(name: "Verse", startTime: 0.0, duration: 0.5)
+        let muteAuto = AutomationPoint(
+            time: 0.1,
+            name: "Mute A",
+            sectionId: sec.id,
+            trackFaders: [trackA.id: 0.05],
+            trackMutes: [trackA.id: true],
+            busMutes: ["Drums": true]
+        )
+        let song = Song(
+            title: "Clean Mix Song",
+            artist: "Artist",
+            bpm: 120.0,
+            musicalKey: "C",
+            sections: [sec],
+            automationPoints: [muteAuto],
+            transitionType: .cueNextSong,
+            continuePad: false,
+            startPadWithSong: false
+        )
+
+        engine.currentSetlist = Setlist(name: "Clean Mix Set", songs: [song])
+        engine.songBuffersCache[song.id] = [(trackA, bufA), (trackExcluded, bufExcluded), (trackClick, bufClick)]
+
+        let cleanURL = tempDir.appendingPathComponent("clean.wav")
+        try await OfflineBounceEngine.bounceSessionReference(
+            engine: engine,
+            includedSongIds: Set([song.id]),
+            includeClick: false,
+            includeGuide: false,
+            ignoreMixAndAutomation: true,
+            format: .wav,
+            outputURL: cleanURL,
+            progress: { _, _ in }
+        )
+
+        let cleanFile = try AVAudioFile(forReading: cleanURL)
+        let cleanRead = try #require(AVAudioPCMBuffer(pcmFormat: cleanFile.processingFormat, frameCapacity: AVAudioFrameCount(cleanFile.length)))
+        try cleanFile.read(into: cleanRead)
+        let cleanCh = try #require(cleanRead.floatChannelData)
+        let midIdx = Int(0.25 * sr)
+        // Only Track A should be present at unity (0.25) centered (L == R); excluded track and click remain silent.
+        #expect(abs(cleanCh[0][midIdx] - 0.25) < 0.005)
+        #expect(abs(cleanCh[1][midIdx] - 0.25) < 0.005)
+
+        let normalURL = tempDir.appendingPathComponent("normal.wav")
+        try await OfflineBounceEngine.bounceSessionReference(
+            engine: engine,
+            includedSongIds: Set([song.id]),
+            includeClick: false,
+            includeGuide: false,
+            ignoreMixAndAutomation: false,
+            format: .wav,
+            outputURL: normalURL,
+            progress: { _, _ in }
+        )
+
+        let normalFile = try AVAudioFile(forReading: normalURL)
+        let normalRead = try #require(AVAudioPCMBuffer(pcmFormat: normalFile.processingFormat, frameCapacity: AVAudioFrameCount(normalFile.length)))
+        try normalFile.read(into: normalRead)
+        let normalCh = try #require(normalRead.floatChannelData)
+        #expect(abs(normalCh[0][midIdx]) < 0.0005)
+        #expect(abs(normalCh[1][midIdx]) < 0.0005)
+    }
+
+    @Test
+    @MainActor
+    func bounceSessionReferenceNormalModeAppliesBusAutomationAndSparseCueCarryForward() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PBBusAutoSparseTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let engine = MultitrackAudioEngine()
+        let sr = engine.getCanonicalProcessingFormat().sampleRate
+        let format = AVAudioFormat(standardFormatWithSampleRate: sr, channels: 2)!
+        let frameCount = AVAudioFrameCount(0.8 * sr)
+
+        func constantBuffer(_ value: Float) throws -> AVAudioPCMBuffer {
+            let buf = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount))
+            buf.frameLength = frameCount
+            let ch = try #require(buf.floatChannelData)
+            for i in 0..<Int(frameCount) {
+                ch[0][i] = value
+                ch[1][i] = value
+            }
+            return buf
+        }
+
+        let bufKeys = try constantBuffer(0.20)
+        let bufDrums = try constantBuffer(0.30)
+
+        let trackA = StemTrack(name: "Keys", role: .stem, volume: 0.80, pan: 0.0, isMuted: false, isIncluded: true)
+        trackA.assignedBusName = "Keys"
+        let trackB = StemTrack(name: "Drums", role: .stem, volume: 0.80, pan: 0.0, isMuted: false, isIncluded: true)
+        trackB.assignedBusName = "Drums"
+
+        engine.busses = [
+            AudioBus(name: "Keys", volume: 0.80, isMuted: false),
+            AudioBus(name: "Drums", volume: 0.80, isMuted: false)
+        ]
+
+        let sec = SongSection(name: "Verse", startTime: 0.0, duration: 0.8)
+        let cue1 = AutomationPoint(
+            time: 0.25,
+            name: "Mute Keys Track",
+            sectionId: sec.id,
+            trackMutes: [trackA.id: true]
+        )
+        let cue2 = AutomationPoint(
+            time: 0.50,
+            name: "Mute Drums Bus",
+            sectionId: sec.id,
+            busMutes: ["Drums": true]
+        )
+        let song = Song(
+            title: "Bus Auto Sparse Song",
+            artist: "Artist",
+            bpm: 120.0,
+            musicalKey: "C",
+            sections: [sec],
+            automationPoints: [cue1, cue2],
+            transitionType: .cueNextSong,
+            continuePad: false,
+            startPadWithSong: false
+        )
+
+        engine.currentSetlist = Setlist(name: "Bus Auto Set", songs: [song])
+        engine.songBuffersCache[song.id] = [(trackA, bufKeys), (trackB, bufDrums)]
+
+        let outURL = tempDir.appendingPathComponent("sparse.wav")
+        try await OfflineBounceEngine.bounceSessionReference(
+            engine: engine,
+            includedSongIds: Set([song.id]),
+            includeClick: false,
+            includeGuide: false,
+            ignoreMixAndAutomation: false,
+            format: .wav,
+            outputURL: outURL,
+            progress: { _, _ in }
+        )
+
+        let file = try AVAudioFile(forReading: outURL)
+        let readBuf = try #require(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)))
+        try file.read(into: readBuf)
+        let ch = try #require(readBuf.floatChannelData)
+
+        let idxBefore = Int(0.12 * sr)
+        let idxAfterCue1 = Int(0.38 * sr)
+        let idxAfterCue2 = Int(0.65 * sr)
+
+        // [0.05..0.20]: Track A (0.20) + Track B (0.30) = 0.50
+        #expect(abs(ch[0][idxBefore] - 0.50) < 0.005)
+        // [0.30..0.45]: Track A muted, only Track B (0.30)
+        #expect(abs(ch[0][idxAfterCue1] - 0.30) < 0.005)
+        // [0.55..0.75]: Track A stays muted (carry-forward) AND Drums bus muted -> silent
+        #expect(abs(ch[0][idxAfterCue2]) < 0.0005)
+    }
+
+    @Test
+    @MainActor
+    func bounceSessionReferenceNormalModeSkipsTrimmedOutAndOrphanedAutomationCues() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PBTrimmedOrphanAutoTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let engine = MultitrackAudioEngine()
+        let sr = engine.getCanonicalProcessingFormat().sampleRate
+        let format = AVAudioFormat(standardFormatWithSampleRate: sr, channels: 2)!
+        let frameCount = AVAudioFrameCount(1.0 * sr)
+
+        let buf = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount))
+        buf.frameLength = frameCount
+        let srcCh = try #require(buf.floatChannelData)
+        for i in 0..<Int(frameCount) {
+            srcCh[0][i] = 0.25
+            srcCh[1][i] = 0.25
+        }
+
+        let trackA = StemTrack(name: "Keys", role: .stem, volume: 0.80, pan: 0.0, isMuted: false, isIncluded: true)
+        trackA.assignedBusName = "Keys"
+        engine.busses = [AudioBus(name: "Keys", volume: 0.80, isMuted: false)]
+
+        let sec = SongSection(
+            name: "Verse",
+            startTime: 0.0,
+            duration: 1.0,
+            originalDuration: 2.0,
+            leadingTrimDuration: 0.5,
+            trailingTrimDuration: 0.5
+        )
+        let trimmedLeadCue = AutomationPoint(
+            time: -0.25,
+            name: "Trimmed Lead Mute",
+            sectionId: sec.id,
+            trackMutes: [trackA.id: true]
+        )
+        let orphanedCue = AutomationPoint(
+            time: 0.10,
+            name: "Orphaned Section Mute",
+            sectionId: UUID(),
+            trackMutes: [trackA.id: true]
+        )
+        let song = Song(
+            title: "Trimmed Auto Song",
+            artist: "Artist",
+            bpm: 120.0,
+            musicalKey: "C",
+            sections: [sec],
+            automationPoints: [trimmedLeadCue, orphanedCue],
+            transitionType: .cueNextSong,
+            continuePad: false,
+            startPadWithSong: false
+        )
+
+        #expect(OfflineBounceEngine.activeAutomationPoints(for: song).isEmpty)
+
+        engine.currentSetlist = Setlist(name: "Trimmed Auto Set", songs: [song])
+        engine.songBuffersCache[song.id] = [(trackA, buf)]
+
+        let outURL = tempDir.appendingPathComponent("trimmed.wav")
+        try await OfflineBounceEngine.bounceSessionReference(
+            engine: engine,
+            includedSongIds: Set([song.id]),
+            includeClick: false,
+            includeGuide: false,
+            ignoreMixAndAutomation: false,
+            format: .wav,
+            outputURL: outURL,
+            progress: { _, _ in }
+        )
+
+        let file = try AVAudioFile(forReading: outURL)
+        let readBuf = try #require(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)))
+        try file.read(into: readBuf)
+        let ch = try #require(readBuf.floatChannelData)
+        // Both cues were skipped, so Track A stays at 0.25 throughout.
+        #expect(abs(ch[0][Int(0.25 * sr)] - 0.25) < 0.005)
+        #expect(abs(ch[0][Int(0.75 * sr)] - 0.25) < 0.005)
+    }
+
+    @Test
+    func linkOrCopyFileSucceedsWhenCalledTwiceOnSameHardlinkedDestination() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory
+            .appendingPathComponent("PBLinkOrCopySameInode-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let src = tempDir.appendingPathComponent("source.m4a")
+        let dst = tempDir.appendingPathComponent("dest.m4a")
+        let payload = Data(repeating: 0x42, count: 4096)
+        try payload.write(to: src)
+
+        try PlaybackFileManager.shared.linkOrCopyFile(from: src, to: dst)
+        // Second call hits the same inode (APFS replaceItemAt would previously throw EINVAL / Cocoa 512).
+        try PlaybackFileManager.shared.linkOrCopyFile(from: src, to: dst)
+
+        #expect(fm.fileExists(atPath: dst.path))
+        let readBack = try Data(contentsOf: dst)
+        #expect(readBack == payload)
+    }
+
+    @Test
+    func playbackUniqueSongHasCompletePlaybackAudioIgnoresClickAndGuidePlaceholders() {
+        let drumsURL = URL(fileURLWithPath: "/tmp/PlaybackCache/drums.m4a")
+        let keysURL = URL(fileURLWithPath: "/tmp/PlaybackCache/keys.m4a")
+        let tracks: [PlaybackTrackSlot] = [
+            PlaybackTrackSlot(pk: 1, title: "Click", abbreviation: "CLK", volume: 0.8, isMuted: false, isClickOrGuide: true, filename: "silence-long.m4a", orderBy: 0, partId: 44, storedUUID: "u1", localM4AURL: nil),
+            PlaybackTrackSlot(pk: 2, title: "Guide", abbreviation: "GDE", volume: 0.8, isMuted: false, isClickOrGuide: true, filename: "", orderBy: 1, partId: 51, storedUUID: "u2", localM4AURL: nil),
+            PlaybackTrackSlot(pk: 3, title: "Drums", abbreviation: "DRM", volume: 0.8, isMuted: false, isClickOrGuide: false, filename: "drums.m4a", orderBy: 2, partId: 1, storedUUID: "u3", localM4AURL: drumsURL),
+            PlaybackTrackSlot(pk: 4, title: "Keys", abbreviation: "KEY", volume: 0.8, isMuted: false, isClickOrGuide: false, filename: "keys.m4a", orderBy: 3, partId: 2, storedUUID: "u4", localM4AURL: keysURL)
+        ]
+        let song = PlaybackUniqueSong(
+            id: "song-complete",
+            representativeSongPK: 10,
+            title: "You Deserve It All",
+            artist: "Josh Baldwin",
+            contentId: 100,
+            contentTypeId: 1,
+            bpm: 70,
+            musicalKey: "C",
+            artworkData: nil,
+            tracks: tracks
+        )
+
+        #expect(song.embeddedM4ACount == 2)
+        #expect(song.missingMusicalAudioCount == 0)
+        #expect(song.hasCompletePlaybackAudio == true)
+
+        let match = PlaybackSongMatch(song: song, matchedFolderURL: nil, trackFileMatches: [:], availableAudioFiles: [])
+        #expect(match.isAudioSatisfied == true)
+    }
+
+    @Test
+    func playbackUniqueSongDetectsPartialPlaybackAudioWhenMusicalStemMissing() {
+        let drumsURL = URL(fileURLWithPath: "/tmp/PlaybackCache/drums.m4a")
+        let keysURL = URL(fileURLWithPath: "/tmp/PlaybackCache/keys.m4a")
+        let partialTracks: [PlaybackTrackSlot] = [
+            PlaybackTrackSlot(pk: 1, title: "Drums", abbreviation: "DRM", volume: 0.8, isMuted: false, isClickOrGuide: false, filename: "drums.m4a", orderBy: 0, partId: 1, storedUUID: "u1", localM4AURL: drumsURL),
+            PlaybackTrackSlot(pk: 2, title: "Keys", abbreviation: "KEY", volume: 0.8, isMuted: false, isClickOrGuide: false, filename: "keys.m4a", orderBy: 1, partId: 2, storedUUID: "u2", localM4AURL: keysURL),
+            PlaybackTrackSlot(pk: 3, title: "EG 3", abbreviation: "EG3", volume: 0.8, isMuted: false, isClickOrGuide: false, filename: "", orderBy: 2, partId: 3, storedUUID: "u3", localM4AURL: nil)
+        ]
+        let partialSong = PlaybackUniqueSong(
+            id: "song-partial",
+            representativeSongPK: 11,
+            title: "Praise",
+            artist: "Elevation Worship",
+            contentId: 101,
+            contentTypeId: 1,
+            bpm: 127,
+            musicalKey: "A",
+            artworkData: nil,
+            tracks: partialTracks
+        )
+
+        #expect(partialSong.embeddedM4ACount == 2)
+        #expect(partialSong.missingMusicalAudioCount == 1)
+        #expect(partialSong.hasCompletePlaybackAudio == false)
+        let partialMatch = PlaybackSongMatch(song: partialSong, matchedFolderURL: nil, trackFileMatches: [:], availableAudioFiles: [])
+        #expect(partialMatch.isAudioSatisfied == false)
+
+        let emptySong = PlaybackUniqueSong(
+            id: "song-empty",
+            representativeSongPK: 12,
+            title: "Holy Forever",
+            artist: "Chris Tomlin",
+            contentId: 102,
+            contentTypeId: 1,
+            bpm: 72,
+            musicalKey: "Db",
+            artworkData: nil,
+            tracks: []
+        )
+        #expect(emptySong.hasCompletePlaybackAudio == false)
+        let emptyMatch = PlaybackSongMatch(song: emptySong, matchedFolderURL: nil, trackFileMatches: [:], availableAudioFiles: [])
+        #expect(emptyMatch.isAudioSatisfied == false)
+    }
 }

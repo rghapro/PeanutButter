@@ -113,11 +113,41 @@ public final class OfflineBounceEngine {
 
     private struct BusBounceSnapshot: Sendable {
         let name: String
+        let volume: Float
         let linearGain: Float
         let isMuted: Bool
         let isSoloed: Bool
         let isSoloSafe: Bool
         let isMono: Bool
+    }
+
+    /// Returns automation points that are active on the song's current arrangement timeline
+    /// (excluding trimmed-out cues and orphaned cues whose section no longer exists), sorted by time.
+    public static func activeAutomationPoints(for song: Song) -> [AutomationPoint] {
+        guard !song.automationPoints.isEmpty else { return [] }
+        let sectionIds = Set(song.sections.map(\.id))
+        let hasSections = !song.sections.isEmpty
+        return song.automationPoints
+            .filter { pt in
+                if MultitrackAudioEngine.isCueInTrimmedRegion(
+                    cueTime: pt.time,
+                    sectionId: pt.sectionId,
+                    in: song.sections
+                ) {
+                    return false
+                }
+                if hasSections, let secId = pt.sectionId, !sectionIds.contains(secId) {
+                    return false
+                }
+                return true
+            }
+            .sorted { $0.time < $1.time }
+    }
+
+    private static func busAutomationValue<T>(_ dict: [String: T], busName: String) -> T? {
+        if let exact = dict[busName] { return exact }
+        let lower = busName.lowercased()
+        return dict.first(where: { $0.key.lowercased() == lower })?.value
     }
 
     public static func consoleLinearGain(for volume: Float) -> Float {
@@ -174,6 +204,7 @@ public final class OfflineBounceEngine {
         includedSongIds: Set<UUID>? = nil,
         includeClick: Bool,
         includeGuide: Bool,
+        ignoreMixAndAutomation: Bool = false,
         format: BounceAudioFormat,
         outputURL: URL,
         progress: @escaping @Sendable (Double, String) -> Void
@@ -194,30 +225,76 @@ public final class OfflineBounceEngine {
         let padFormat = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2)!
         let padFadeIn = engine.padPlayer.fadeInSeconds
         let padFadeOut = engine.padPlayer.fadeOutSeconds
-        let basePadVolume = engine.padChannelVolume
-        let basePadPan = engine.padChannelPan
-        let basePadMuted = engine.padChannelMuted
-        let padBus = engine.busses.first(where: { $0.name.lowercased() == "pad" })
-        let anyBusSoloed = engine.busses.contains(where: { $0.isSoloed })
+
+        let currentSongId = engine.currentSong.id
+        let currentSongActiveAuto = ignoreMixAndAutomation ? [] : Self.activeAutomationPoints(for: engine.currentSong)
+        var currentAutoVolTrackIds = Set<UUID>()
+        var currentAutoPanTrackIds = Set<UUID>()
+        var currentAutoMuteTrackIds = Set<UUID>()
+        var currentAutoVolBusNames = Set<String>()
+        var currentAutoMuteBusNames = Set<String>()
+        var currentHasPadVolAuto = false
+        var currentHasPadPanAuto = false
+        var currentHasPadMuteAuto = false
+        for pt in currentSongActiveAuto {
+            currentAutoVolTrackIds.formUnion(pt.trackFaders.keys)
+            currentAutoPanTrackIds.formUnion(pt.trackPans.keys)
+            currentAutoMuteTrackIds.formUnion(pt.trackMutes.keys)
+            for k in pt.busFaders.keys { currentAutoVolBusNames.insert(k.lowercased()) }
+            for k in pt.busMutes.keys { currentAutoMuteBusNames.insert(k.lowercased()) }
+            if pt.padVolume != nil { currentHasPadVolAuto = true }
+            if pt.padPan != nil { currentHasPadPanAuto = true }
+            if pt.padMuted != nil { currentHasPadMuteAuto = true }
+        }
+
+        let basePadVolume: Float = ignoreMixAndAutomation
+            ? 0.80
+            : (currentHasPadVolAuto ? engine.basePadVolume : engine.padChannelVolume)
+        let basePadPan: Float = ignoreMixAndAutomation
+            ? 0.0
+            : (currentHasPadPanAuto ? engine.basePadPan : engine.padChannelPan)
+        let basePadMuted: Bool = ignoreMixAndAutomation
+            ? false
+            : (currentHasPadMuteAuto ? engine.basePadMuted : engine.padChannelMuted)
+
+        let anyBusSoloed = ignoreMixAndAutomation ? false : engine.busses.contains(where: { $0.isSoloed })
+        let busSnapshots: [BusBounceSnapshot] = ignoreMixAndAutomation ? [] : engine.busses.map { bus in
+            let lower = bus.name.lowercased()
+            let vol = currentAutoVolBusNames.contains(lower) ? (engine.baseBusVolumes[bus.name] ?? bus.volume) : bus.volume
+            let muted = currentAutoMuteBusNames.contains(lower) ? (engine.baseBusMutes[bus.name] ?? bus.isMuted) : bus.isMuted
+            return BusBounceSnapshot(
+                name: bus.name,
+                volume: vol,
+                linearGain: Self.consoleLinearGain(for: vol),
+                isMuted: muted,
+                isSoloed: bus.isSoloed,
+                isSoloSafe: bus.isSoloSafe,
+                isMono: bus.isMono
+            )
+        }
+        let padBusSnapshot: BusBounceSnapshot? = ignoreMixAndAutomation ? nil : busSnapshots.first(where: { $0.name.lowercased() == "pad" })
         let padBusGain: Float = {
-            if let pb = padBus {
+            if ignoreMixAndAutomation { return 1.0 }
+            if let pb = padBusSnapshot {
                 let muted = anyBusSoloed ? (pb.isSoloed ? false : (pb.isSoloSafe ? pb.isMuted : true)) : pb.isMuted
                 return muted ? 0.0 : pb.linearGain
             }
             return anyBusSoloed ? 0.0 : 1.0
         }()
         let defaultPackId = PadLibraryManager.shared.activePackId
-        let busSnapshots: [BusBounceSnapshot] = engine.busses.map {
-            BusBounceSnapshot(
-                name: $0.name,
-                linearGain: $0.linearGain,
-                isMuted: $0.isMuted,
-                isSoloed: $0.isSoloed,
-                isSoloSafe: $0.isSoloSafe,
-                isMono: $0.isMono
-            )
-        }
-        let padChannelSoloed = engine.padChannelSoloed
+        let padChannelSoloed = ignoreMixAndAutomation ? false : engine.padChannelSoloed
+
+        let currentTrackBaselines: [UUID: (volume: Float, pan: Float, isMuted: Bool)] = {
+            if ignoreMixAndAutomation { return [:] }
+            var map: [UUID: (Float, Float, Bool)] = [:]
+            for track in engine.tracks {
+                let vol = currentAutoVolTrackIds.contains(track.id) ? (engine.baseTrackVolumes[track.id] ?? track.volume) : track.volume
+                let pan = currentAutoPanTrackIds.contains(track.id) ? (engine.baseTrackPans[track.id] ?? track.pan) : track.pan
+                let muted = currentAutoMuteTrackIds.contains(track.id) ? (engine.baseTrackMutes[track.id] ?? track.isMuted) : track.isMuted
+                map[track.id] = (vol, pan, muted)
+            }
+            return map
+        }()
 
         let totalSongs = songs.count
         var preparedSongs: [(
@@ -239,7 +316,7 @@ public final class OfflineBounceEngine {
             )
             let songBasePack = song.padPresetId ?? defaultPackId
 
-            // Pre-load pad buffers needed for this song's base key/pack, mid-song key changes, and pad automation points
+            // Pre-load pad buffers needed for this song's base key/pack, mid-song key changes, and active pad automation points
             var padBuffers: [String: AVAudioPCMBuffer] = [:]
             let loadPadBuf: (String, String) -> Void = { key, pack in
                 let norm = AudioSampleBank.normalizeKeyForPad(key)
@@ -254,9 +331,11 @@ public final class OfflineBounceEngine {
                 let effectiveKCKey = MusicalKeyHelper.transposedKey(originalKey: kc.targetKey, semitones: song.transposeSemitones)
                 loadPadBuf(effectiveKCKey, songBasePack)
             }
-            for pt in song.automationPoints {
-                if pt.padKey != nil || pt.padPackId != nil {
-                    loadPadBuf(pt.padKey ?? songBaseKey, pt.padPackId ?? songBasePack)
+            if !ignoreMixAndAutomation {
+                for pt in Self.activeAutomationPoints(for: song) {
+                    if pt.padKey != nil || pt.padPackId != nil {
+                        loadPadBuf(pt.padKey ?? songBaseKey, pt.padPackId ?? songBasePack)
+                    }
                 }
             }
 
@@ -268,8 +347,31 @@ public final class OfflineBounceEngine {
         await withTaskGroup(of: (Int, [Float], [Float]).self) { group in
             for (idx, item) in preparedSongs.enumerated() {
                 group.addTask(priority: .userInitiated) {
+                    if ignoreMixAndAutomation {
+                        let mix = Self.renderSongMix(
+                            song: item.song,
+                            trackBuffers: item.trackBuffers,
+                            sampleRate: sampleRate,
+                            applyAutomation: false,
+                            applySongEndFade: true,
+                            useConsoleTaperOnAutomation: false,
+                            forceUnityPan: true,
+                            isMonoBusProvider: { _ in false },
+                            busSnapshotProvider: nil,
+                            anyTrackSoloed: false,
+                            anyBusSoloed: false,
+                            baseTrackProvider: nil,
+                            gainProvider: { track in
+                                if !track.isIncluded { return 0.0 }
+                                if track.role == .click && !includeClick { return 0.0 }
+                                if track.role == .guide && !includeGuide { return 0.0 }
+                                return 1.0
+                            }
+                        )
+                        return (idx, mix.left, mix.right)
+                    }
+
                     let anyTrackSoloed = padChannelSoloed || item.trackBuffers.contains { $0.track.isIncluded && $0.track.isSoloed }
-                    let anyBusSoloed = busSnapshots.contains { $0.isSoloed }
                     let resolveBus: (StemTrack) -> BusBounceSnapshot? = { track in
                         let assignedLower = track.assignedBusName.lowercased()
                         if let exact = busSnapshots.first(where: { $0.name.lowercased() == assignedLower }) {
@@ -278,6 +380,12 @@ public final class OfflineBounceEngine {
                         let autoName = StemTrack.autoAssignBus(for: track.name).lowercased()
                         return busSnapshots.first(where: { $0.name.lowercased() == autoName })
                     }
+                    let baseTrackProvider: (StemTrack) -> (volume: Float, pan: Float, isMuted: Bool) = { track in
+                        if item.song.id == currentSongId, let base = currentTrackBaselines[track.id] {
+                            return base
+                        }
+                        return (track.volume, track.pan, track.isMuted)
+                    }
                     let mix = Self.renderSongMix(
                         song: item.song,
                         trackBuffers: item.trackBuffers,
@@ -285,33 +393,24 @@ public final class OfflineBounceEngine {
                         applyAutomation: true,
                         applySongEndFade: true,
                         useConsoleTaperOnAutomation: true,
+                        forceUnityPan: false,
                         isMonoBusProvider: { track in
                             resolveBus(track)?.isMono ?? false
                         },
-                        busScaleProvider: { track in
-                            guard let b = resolveBus(track) else {
-                                return anyBusSoloed ? 0.0 : 1.0
-                            }
-                            let busMuted: Bool
-                            if anyBusSoloed {
-                                busMuted = b.isSoloed ? false : (b.isSoloSafe ? b.isMuted : true)
-                            } else {
-                                busMuted = b.isMuted
-                            }
-                            if track.isSoloed && !anyBusSoloed {
-                                return b.linearGain
-                            }
-                            return busMuted ? 0.0 : b.linearGain
-                        },
+                        busSnapshotProvider: resolveBus,
+                        anyTrackSoloed: anyTrackSoloed,
+                        anyBusSoloed: anyBusSoloed,
+                        baseTrackProvider: baseTrackProvider,
                         gainProvider: { track in
                             if !track.isIncluded { return 0.0 }
                             if track.role == .click && !includeClick { return 0.0 }
                             if track.role == .guide && !includeGuide { return 0.0 }
+                            let baseTrack = baseTrackProvider(track)
                             let trackMuted: Bool
                             if anyTrackSoloed {
-                                trackMuted = track.isSoloed ? false : (track.isSoloSafe ? track.isMuted : true)
+                                trackMuted = track.isSoloed ? false : (track.isSoloSafe ? baseTrack.isMuted : true)
                             } else {
-                                trackMuted = track.isMuted
+                                trackMuted = baseTrack.isMuted
                             }
                             let b = resolveBus(track)
                             let busMuted: Bool
@@ -322,7 +421,7 @@ public final class OfflineBounceEngine {
                             }
                             let effectiveMute = track.isSoloed ? (anyBusSoloed && busMuted) : (trackMuted || busMuted)
                             if effectiveMute { return 0.0 }
-                            return track.linearGain * (b?.linearGain ?? 1.0)
+                            return Self.consoleLinearGain(for: baseTrack.volume) * (b?.linearGain ?? 1.0)
                         }
                     )
                     return (idx, mix.left, mix.right)
@@ -408,6 +507,7 @@ public final class OfflineBounceEngine {
                     right: &right,
                     song: item.song,
                     sampleRate: sampleRate,
+                    applyAutomation: !ignoreMixAndAutomation,
                     initialPadActive: initialPadActive,
                     incomingState: incomingPad,
                     shouldContinueAfterSong: shouldContinueAfterSong,
@@ -420,6 +520,8 @@ public final class OfflineBounceEngine {
                     basePadPan: basePadPan,
                     basePadMuted: basePadMuted,
                     padBusGain: padBusGain,
+                    padBusSnapshot: padBusSnapshot,
+                    anyBusSoloed: anyBusSoloed,
                     padFrameLimit: padFrameLimit
                 )
                 return (left, right, nextState)
@@ -436,6 +538,7 @@ public final class OfflineBounceEngine {
                         let nextKey = nextItem.baseKey
                         let nextPack = nextItem.basePack
                         let nextBuf = nextItem.padBuffers["\(nextKey)|\(nextPack)"]
+                        let gapPadBusGain: Float = ignoreMixAndAutomation ? 1.0 : endPadState.padBusGain
                         let (gL, gR, postGapState) = await Task.detached(priority: .userInitiated) {
                             Self.renderPadGap(
                                 frameCount: gapCount,
@@ -444,7 +547,7 @@ public final class OfflineBounceEngine {
                                 nextKey: nextKey,
                                 nextPackId: nextPack,
                                 nextBuffer: nextBuf,
-                                padBusGain: padBusGain
+                                padBusGain: gapPadBusGain
                             )
                         }.value
                         gapL = gL
@@ -570,8 +673,12 @@ public final class OfflineBounceEngine {
         applyAutomation: Bool = false,
         applySongEndFade: Bool = false,
         useConsoleTaperOnAutomation: Bool = false,
+        forceUnityPan: Bool = false,
         isMonoBusProvider: ((StemTrack) -> Bool)? = nil,
-        busScaleProvider: ((StemTrack) -> Float)? = nil,
+        busSnapshotProvider: ((StemTrack) -> BusBounceSnapshot?)? = nil,
+        anyTrackSoloed: Bool = false,
+        anyBusSoloed: Bool = false,
+        baseTrackProvider: ((StemTrack) -> (volume: Float, pan: Float, isMuted: Bool))? = nil,
         gainProvider: (StemTrack) -> Float
     ) -> (left: [Float], right: [Float]) {
         let arrangementSlices: [(startSec: Double, endSec: Double, sourceStartSec: Double, muteStems: Bool)] = {
@@ -593,8 +700,8 @@ public final class OfflineBounceEngine {
         var outLeft = [Float](repeating: 0, count: totalFrames)
         var outRight = [Float](repeating: 0, count: totalFrames)
 
-        let sortedAutomation: [AutomationPoint] = (applyAutomation && !song.automationPoints.isEmpty)
-            ? song.automationPoints.sorted { $0.time < $1.time }
+        let sortedAutomation: [AutomationPoint] = applyAutomation
+            ? Self.activeAutomationPoints(for: song)
             : []
         let secPerBeat = (60.0 / max(20.0, song.bpm)) * (4.0 / Double(max(1, song.timeSignatureDenominator)))
         let blockSize = 64
@@ -603,14 +710,21 @@ public final class OfflineBounceEngine {
 
         func mixTrackSubset(_ subset: [(track: StemTrack, buffer: AVAudioPCMBuffer)]) {
             for (track, rawBuffer) in subset {
+                if !track.isIncluded { continue }
                 let baseGain = gainProvider(track)
                 let isUtility = (track.role == .click || track.role == .guide)
                 let isTimelineAligned = (track.role == .click && song.clickSource == .generated)
                     || (track.role == .guide && song.guideSource == .generated)
+                let busSnap = isUtility ? nil : busSnapshotProvider?(track)
                 let hasTrackAutomation = !sortedAutomation.isEmpty && !isUtility && sortedAutomation.contains {
                     $0.trackFaders[track.id] != nil || $0.trackPans[track.id] != nil || $0.trackMutes[track.id] != nil
                 }
-                if !hasTrackAutomation && baseGain <= 0.0001 { continue }
+                let hasBusAutomation = !sortedAutomation.isEmpty && !isUtility && (busSnap != nil) && sortedAutomation.contains {
+                    Self.busAutomationValue($0.busFaders, busName: busSnap!.name) != nil
+                        || Self.busAutomationValue($0.busMutes, busName: busSnap!.name) != nil
+                }
+                let hasAnyAutomation = hasTrackAutomation || hasBusAutomation
+                if !hasAnyAutomation && baseGain <= 0.0001 { continue }
 
                 let buffer: AVAudioPCMBuffer
                 if abs(rawBuffer.format.sampleRate - sampleRate) > 0.5 {
@@ -626,7 +740,9 @@ public final class OfflineBounceEngine {
                 guard bufFrames > 0, channelCount > 0 else { continue }
 
                 let isMonoBus = isMonoBusProvider?(track) ?? false
-                let basePan = isMonoBus ? 0.0 : max(-1.0, min(1.0, track.pan))
+                let basePan: Float = (forceUnityPan || isMonoBus)
+                    ? 0.0
+                    : max(-1.0, min(1.0, (baseTrackProvider?(track).pan ?? track.pan)))
                 let staticLeftGain: Float = basePan > 0.0 ? baseGain * (1.0 - basePan) : baseGain
                 let staticRightGain: Float = basePan < 0.0 ? baseGain * (1.0 + basePan) : baseGain
 
@@ -646,7 +762,7 @@ public final class OfflineBounceEngine {
                     let rateRatio = bufRate / sampleRate
                     let isUnityRate = abs(rateRatio - 1.0) < 1e-6
 
-                    if !hasTrackAutomation {
+                    if !hasAnyAutomation {
                         if isUnityRate {
                             let validStart = max(0, -srcStartSample)
                             let validEnd = min(sliceFrameCount, bufFrames - srcStartSample)
@@ -674,45 +790,60 @@ public final class OfflineBounceEngine {
                             }
                         }
                     } else {
+                        let baseTrack = baseTrackProvider?(track) ?? (track.volume, track.pan, track.isMuted)
                         var i = 0
                         while i < sliceFrameCount {
                             let blockEnd = min(sliceFrameCount, i + blockSize)
                             let tSec = Double(destStartFrame + i) / sampleRate
-                            let (effVol, effPan, effMuted) = Self.evaluateTrackAutomation(
-                                track: track,
+                            let (effVol, effPan, effTrackMuted, effBusVol, effBusMuted) = Self.evaluateTrackAndBusAutomation(
+                                trackId: track.id,
+                                baseTrack: baseTrack,
+                                busSnapshot: busSnap,
                                 at: tSec,
                                 sortedPoints: sortedAutomation,
                                 secPerBeat: secPerBeat
                             )
-                            if !effMuted && effVol > 0.0001 {
-                                let pan = isMonoBus ? 0.0 : max(-1.0, min(1.0, effPan))
-                                let linearVol = useConsoleTaperOnAutomation
-                                    ? (Self.consoleLinearGain(for: effVol) * (busScaleProvider?(track) ?? 1.0))
-                                    : effVol
-                                var lGain: Float = pan > 0.0 ? linearVol * (1.0 - pan) : linearVol
-                                var rGain: Float = pan < 0.0 ? linearVol * (1.0 + pan) : linearVol
-                                if isUnityRate {
-                                    let validStart = max(i, -srcStartSample)
-                                    let validEnd = min(blockEnd, bufFrames - srcStartSample)
-                                    let count = validEnd - validStart
-                                    if count > 0 {
-                                        let srcOffset = srcStartSample + validStart
-                                        let dstOffset = destStartFrame + validStart
-                                        outLeft.withUnsafeMutableBufferPointer { dstLPtr in
-                                            outRight.withUnsafeMutableBufferPointer { dstRPtr in
-                                                guard let dstLBase = dstLPtr.baseAddress, let dstRBase = dstRPtr.baseAddress else { return }
-                                                vDSP_vsma(srcLeft.advanced(by: srcOffset), 1, &lGain, dstLBase.advanced(by: dstOffset), 1, dstLBase.advanced(by: dstOffset), 1, vDSP_Length(count))
-                                                vDSP_vsma(srcRight.advanced(by: srcOffset), 1, &rGain, dstRBase.advanced(by: dstOffset), 1, dstRBase.advanced(by: dstOffset), 1, vDSP_Length(count))
+                            let finalTrackMuted = anyTrackSoloed
+                                ? (track.isSoloed ? false : (track.isSoloSafe ? effTrackMuted : true))
+                                : effTrackMuted
+                            let finalBusMuted: Bool = {
+                                if let b = busSnap {
+                                    return anyBusSoloed ? (b.isSoloed ? false : (b.isSoloSafe ? effBusMuted : true)) : effBusMuted
+                                }
+                                return anyBusSoloed
+                            }()
+                            let effectiveMute = !track.isIncluded || (track.isSoloed ? (anyBusSoloed && finalBusMuted) : (finalTrackMuted || finalBusMuted))
+                            if !effectiveMute && effVol > 0.0001 {
+                                let trackLinear = useConsoleTaperOnAutomation ? Self.consoleLinearGain(for: effVol) : effVol
+                                let busLinear = (busSnap != nil) ? Self.consoleLinearGain(for: effBusVol) : 1.0
+                                let linearVol = trackLinear * busLinear
+                                if linearVol > 0.0001 {
+                                    let pan = (forceUnityPan || isMonoBus) ? 0.0 : max(-1.0, min(1.0, effPan))
+                                    var lGain: Float = pan > 0.0 ? linearVol * (1.0 - pan) : linearVol
+                                    var rGain: Float = pan < 0.0 ? linearVol * (1.0 + pan) : linearVol
+                                    if isUnityRate {
+                                        let validStart = max(i, -srcStartSample)
+                                        let validEnd = min(blockEnd, bufFrames - srcStartSample)
+                                        let count = validEnd - validStart
+                                        if count > 0 {
+                                            let srcOffset = srcStartSample + validStart
+                                            let dstOffset = destStartFrame + validStart
+                                            outLeft.withUnsafeMutableBufferPointer { dstLPtr in
+                                                outRight.withUnsafeMutableBufferPointer { dstRPtr in
+                                                    guard let dstLBase = dstLPtr.baseAddress, let dstRBase = dstRPtr.baseAddress else { return }
+                                                    vDSP_vsma(srcLeft.advanced(by: srcOffset), 1, &lGain, dstLBase.advanced(by: dstOffset), 1, dstLBase.advanced(by: dstOffset), 1, vDSP_Length(count))
+                                                    vDSP_vsma(srcRight.advanced(by: srcOffset), 1, &rGain, dstRBase.advanced(by: dstOffset), 1, dstRBase.advanced(by: dstOffset), 1, vDSP_Length(count))
+                                                }
                                             }
                                         }
-                                    }
-                                } else {
-                                    for j in i..<blockEnd {
-                                        let srcIdx = srcStartSample + Int(Double(j) * rateRatio)
-                                        guard srcIdx >= 0 && srcIdx < bufFrames else { continue }
-                                        let dIdx = destStartFrame + j
-                                        outLeft[dIdx] += srcLeft[srcIdx] * lGain
-                                        outRight[dIdx] += srcRight[srcIdx] * rGain
+                                    } else {
+                                        for j in i..<blockEnd {
+                                            let srcIdx = srcStartSample + Int(Double(j) * rateRatio)
+                                            guard srcIdx >= 0 && srcIdx < bufFrames else { continue }
+                                            let dIdx = destStartFrame + j
+                                            outLeft[dIdx] += srcLeft[srcIdx] * lGain
+                                            outRight[dIdx] += srcRight[srcIdx] * rGain
+                                        }
                                     }
                                 }
                             }
@@ -763,45 +894,45 @@ public final class OfflineBounceEngine {
         return (outLeft, outRight)
     }
 
-    private static func evaluateTrackAutomation(
-        track: StemTrack,
+    private static func evaluateTrackAndBusAutomation(
+        trackId: UUID,
+        baseTrack: (volume: Float, pan: Float, isMuted: Bool),
+        busSnapshot: BusBounceSnapshot?,
         at time: TimeInterval,
         sortedPoints: [AutomationPoint],
         secPerBeat: Double
-    ) -> (volume: Float, pan: Float, isMuted: Bool) {
-        var vol = track.volume
-        var pan = track.pan
-        var muted = track.isMuted
+    ) -> (volume: Float, pan: Float, trackMuted: Bool, busVolume: Float, busMuted: Bool) {
+        var vol = baseTrack.volume
+        var pan = baseTrack.pan
+        var trackMuted = baseTrack.isMuted
+        var busVol = busSnapshot?.volume ?? 0.80
+        var busMuted = busSnapshot?.isMuted ?? false
 
-        if let activeIdx = sortedPoints.firstIndex(where: {
-            let durationSec = Double($0.transitionBeats) * secPerBeat
-            return durationSec > 0.001 && time >= $0.time && time <= ($0.time + durationSec)
-        }) {
-            let activePoint = sortedPoints[activeIdx]
-            let durationSec = Double(activePoint.transitionBeats) * secPerBeat
-            let progress = Float((time - activePoint.time) / durationSec)
-            let prevPoint = activeIdx > 0 ? sortedPoints[activeIdx - 1] : nil
+        for pt in sortedPoints {
+            if pt.time > time { break }
+            let durationSec = Double(pt.transitionBeats) * secPerBeat
+            let isRamping = durationSec > 0.001 && time < (pt.time + durationSec)
+            let progress = isRamping ? max(0.0, min(1.0, Float((time - pt.time) / durationSec))) : 1.0
 
-            if let targetVol = activePoint.trackFaders[track.id] {
-                let startVol = prevPoint?.trackFaders[track.id] ?? track.volume
-                vol = max(0.0, min(1.0, startVol + (targetVol - startVol) * progress))
+            if let m = pt.trackMutes[trackId] {
+                trackMuted = m
             }
-            if let targetPan = activePoint.trackPans[track.id] {
-                let startPan = prevPoint?.trackPans[track.id] ?? track.pan
-                pan = max(-1.0, min(1.0, startPan + (targetPan - startPan) * progress))
+            if let tv = pt.trackFaders[trackId] {
+                vol = isRamping ? max(0.0, min(1.0, vol + (tv - vol) * progress)) : tv
             }
-            if let m = activePoint.trackMutes[track.id] {
-                muted = m
+            if let tp = pt.trackPans[trackId] {
+                pan = isRamping ? max(-1.0, min(1.0, pan + (tp - pan) * progress)) : tp
             }
-            return (vol, pan, muted)
+            if let bName = busSnapshot?.name {
+                if let bm = Self.busAutomationValue(pt.busMutes, busName: bName) {
+                    busMuted = bm
+                }
+                if let bv = Self.busAutomationValue(pt.busFaders, busName: bName) {
+                    busVol = isRamping ? max(0.0, min(1.0, busVol + (bv - busVol) * progress)) : bv
+                }
+            }
         }
-
-        if let lastPassed = sortedPoints.last(where: { $0.time <= time }) {
-            if let v = lastPassed.trackFaders[track.id] { vol = v }
-            if let p = lastPassed.trackPans[track.id] { pan = p }
-            if let m = lastPassed.trackMutes[track.id] { muted = m }
-        }
-        return (vol, pan, muted)
+        return (vol, pan, trackMuted, busVol, busMuted)
     }
 
     private struct PadContinuationState {
@@ -815,6 +946,7 @@ public final class OfflineBounceEngine {
         var volume: Float
         var pan: Float
         var muted: Bool
+        var padBusGain: Float = 1.0
         var outgoingBuffer: AVAudioPCMBuffer? = nil
         var outgoingFrame: Int = 0
         var keyCrossfadeProgress: Float = 1.0
@@ -879,6 +1011,7 @@ public final class OfflineBounceEngine {
         right: inout [Float],
         song: Song,
         sampleRate: Double,
+        applyAutomation: Bool = true,
         initialPadActive: Bool,
         incomingState: PadContinuationState?,
         shouldContinueAfterSong: Bool,
@@ -891,6 +1024,8 @@ public final class OfflineBounceEngine {
         basePadPan: Float,
         basePadMuted: Bool,
         padBusGain: Float,
+        padBusSnapshot: BusBounceSnapshot? = nil,
+        anyBusSoloed: Bool = false,
         padFrameLimit: Int? = nil
     ) -> PadContinuationState {
         let totalFrames = left.count
@@ -907,13 +1042,21 @@ public final class OfflineBounceEngine {
                 fadeGain: incomingState?.fadeGain ?? (initialPadActive ? 1.0 : 0.0),
                 volume: basePadVolume,
                 pan: basePadPan,
-                muted: basePadMuted
+                muted: basePadMuted,
+                padBusGain: padBusGain
             )
         }
 
-        let sortedAutomation = song.automationPoints.sorted { $0.time < $1.time }
-        let hasAnyPadAutomation = sortedAutomation.contains {
-            $0.padActive == true || $0.padMuted != nil || $0.padVolume != nil || $0.padPan != nil || $0.padKey != nil || $0.padPackId != nil
+        let sortedAutomation = applyAutomation ? Self.activeAutomationPoints(for: song) : []
+        let hasAnyPadAutomation = sortedAutomation.contains { pt in
+            if pt.padActive == true || pt.padMuted != nil || pt.padVolume != nil || pt.padPan != nil || pt.padKey != nil || pt.padPackId != nil {
+                return true
+            }
+            if let pb = padBusSnapshot {
+                return Self.busAutomationValue(pt.busFaders, busName: pb.name) != nil
+                    || Self.busAutomationValue(pt.busMutes, busName: pb.name) != nil
+            }
+            return false
         }
         if !initialPadActive && !hasAnyPadAutomation {
             return PadContinuationState(
@@ -926,7 +1069,8 @@ public final class OfflineBounceEngine {
                 fadeGain: 0.0,
                 volume: basePadVolume,
                 pan: basePadPan,
-                muted: basePadMuted
+                muted: basePadMuted,
+                padBusGain: padBusGain
             )
         }
 
@@ -949,6 +1093,7 @@ public final class OfflineBounceEngine {
         var lastEffVol = basePadVolume
         var lastEffPan = basePadPan
         var lastEffMuted = basePadMuted
+        var lastEffPadBusGain = padBusGain
         var lastPadBuf: AVAudioPCMBuffer? = initialBuf
 
         var currentMapKey = "\(baseKey)|\(basePackId)"
@@ -975,7 +1120,7 @@ public final class OfflineBounceEngine {
             let blockEnd = min(padEndFrame, frame + blockSize)
             let tSec = Double(frame) / sampleRate
 
-            // Evaluate effective pad state at tSec
+            // Evaluate effective pad state at tSec using chronological sparse carry-forward
             var padOn = initialPadActive
             var effKey = baseKey
             let srcTime = Self.sourceTimeForArrangementTime(tSec, sections: song.sections)
@@ -987,6 +1132,8 @@ public final class OfflineBounceEngine {
             var effVol = basePadVolume
             var effPan = basePadPan
             var effMuted = basePadMuted
+            var effPadBusVol = padBusSnapshot?.volume ?? 0.80
+            var effPadBusMuted = padBusSnapshot?.isMuted ?? false
 
             if song.padIntroOutroOnly, !song.sections.isEmpty {
                 if let sec = song.sections.first(where: { tSec >= $0.startTime && tSec < $0.endTime }) {
@@ -997,35 +1144,40 @@ public final class OfflineBounceEngine {
             }
 
             if !sortedAutomation.isEmpty {
-                if let activeIdx = sortedAutomation.firstIndex(where: {
-                    let dur = Double($0.transitionBeats) * secPerBeat
-                    return dur > 0.001 && tSec >= $0.time && tSec <= ($0.time + dur)
-                }) {
-                    let pt = sortedAutomation[activeIdx]
+                for pt in sortedAutomation {
+                    if pt.time > tSec { break }
                     let dur = Double(pt.transitionBeats) * secPerBeat
-                    let progress = Float((tSec - pt.time) / dur)
-                    let prev = activeIdx > 0 ? sortedAutomation[activeIdx - 1] : nil
+                    let isRamping = dur > 0.001 && tSec < (pt.time + dur)
+                    let progress = isRamping ? max(0.0, min(1.0, Float((tSec - pt.time) / dur))) : 1.0
+
                     if let a = pt.padActive { padOn = a }
                     if let k = pt.padKey { effKey = AudioSampleBank.normalizeKeyForPad(k) }
                     if let p = pt.padPackId { effPack = p }
                     if let m = pt.padMuted { effMuted = m }
                     if let tv = pt.padVolume {
-                        let sv = prev?.padVolume ?? basePadVolume
-                        effVol = max(0.0, min(1.0, sv + (tv - sv) * progress))
+                        effVol = isRamping ? max(0.0, min(1.0, effVol + (tv - effVol) * progress)) : tv
                     }
                     if let tp = pt.padPan {
-                        let sp = prev?.padPan ?? basePadPan
-                        effPan = max(-1.0, min(1.0, sp + (tp - sp) * progress))
+                        effPan = isRamping ? max(-1.0, min(1.0, effPan + (tp - effPan) * progress)) : tp
                     }
-                } else if let lastPt = sortedAutomation.last(where: { $0.time <= tSec }) {
-                    if let a = lastPt.padActive { padOn = a }
-                    if let k = lastPt.padKey { effKey = AudioSampleBank.normalizeKeyForPad(k) }
-                    if let p = lastPt.padPackId { effPack = p }
-                    if let m = lastPt.padMuted { effMuted = m }
-                    if let v = lastPt.padVolume { effVol = v }
-                    if let p = lastPt.padPan { effPan = p }
+                    if let pb = padBusSnapshot {
+                        if let bm = Self.busAutomationValue(pt.busMutes, busName: pb.name) {
+                            effPadBusMuted = bm
+                        }
+                        if let bv = Self.busAutomationValue(pt.busFaders, busName: pb.name) {
+                            effPadBusVol = isRamping ? max(0.0, min(1.0, effPadBusVol + (bv - effPadBusVol) * progress)) : bv
+                        }
+                    }
                 }
             }
+
+            let effPadBusGain: Float = {
+                if let pb = padBusSnapshot {
+                    let finalMuted = anyBusSoloed ? (pb.isSoloed ? false : (pb.isSoloSafe ? effPadBusMuted : true)) : effPadBusMuted
+                    return finalMuted ? 0.0 : Self.consoleLinearGain(for: effPadBusVol)
+                }
+                return padBusGain
+            }()
 
             // Fade out smoothly at the end of the song when not continuing into the next song
             if !shouldContinueAfterSong && fadeOutSeconds > 0.05 && songDuration > fadeOutSeconds && tSec >= (songDuration - fadeOutSeconds) {
@@ -1058,10 +1210,11 @@ public final class OfflineBounceEngine {
             lastEffVol = effVol
             lastEffPan = effPan
             lastEffMuted = effMuted
+            lastEffPadBusGain = effPadBusGain
             lastPadBuf = padBuf
 
             let padChannelGain = Self.padChannelLinearGain(volume: effVol, muted: effMuted)
-            let busVol = padBusGain * padChannelGain * PadPlayerEngine.defaultPadMixTrimGain
+            let busVol = effPadBusGain * padChannelGain * PadPlayerEngine.defaultPadMixTrimGain
             let clampedPan = max(-1.0, min(1.0, effPan))
             let panL: Float = clampedPan <= 0 ? 1.0 : max(0.0, 1.0 - clampedPan)
             let panR: Float = clampedPan >= 0 ? 1.0 : max(0.0, 1.0 + clampedPan)
@@ -1137,6 +1290,7 @@ public final class OfflineBounceEngine {
             volume: lastEffVol,
             pan: lastEffPan,
             muted: lastEffMuted,
+            padBusGain: lastEffPadBusGain,
             outgoingBuffer: outgoingBuf,
             outgoingFrame: outgoingFrame,
             keyCrossfadeProgress: keyCrossfadeProgress

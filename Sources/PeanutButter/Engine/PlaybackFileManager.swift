@@ -600,7 +600,9 @@ public struct SessionPackageMetadata: Codable, Sendable {
     public var name: String
     public var date: Date
     public var serviceType: String?
+    public var serviceTypeId: UUID? = nil
     public var serviceTime: String?
+    public var serviceTimes: [String]? = nil
     public var scheduledDate: Date?
     public var currentSongIndex: Int
     public var associatedSessionPath: String?
@@ -615,7 +617,9 @@ public struct SessionPackageMetadata: Codable, Sendable {
         name: String = "Sunday Morning Set",
         date: Date = Date(),
         serviceType: String? = nil,
+        serviceTypeId: UUID? = nil,
         serviceTime: String? = nil,
+        serviceTimes: [String]? = nil,
         scheduledDate: Date? = nil,
         currentSongIndex: Int = 0,
         associatedSessionPath: String? = nil,
@@ -629,7 +633,9 @@ public struct SessionPackageMetadata: Codable, Sendable {
         self.name = name
         self.date = date
         self.serviceType = serviceType
+        self.serviceTypeId = serviceTypeId
         self.serviceTime = serviceTime
+        self.serviceTimes = serviceTimes
         self.scheduledDate = scheduledDate
         self.currentSongIndex = currentSongIndex
         self.associatedSessionPath = associatedSessionPath
@@ -637,6 +643,45 @@ public struct SessionPackageMetadata: Codable, Sendable {
         self.lastSavedRevisionId = lastSavedRevisionId
         self.lastSavedByDeviceId = lastSavedByDeviceId
         self.songEntries = songEntries
+    }
+}
+
+/// Lightweight metadata patch applied in-place to a `.pbsession` package's `session.json`
+/// without rewriting audio stems or renaming the package on disk.
+public struct SessionMetadataUpdate: Sendable {
+    public let name: String
+    public let date: Date
+    public let scheduledDate: Date
+    public let serviceType: String?
+    public let serviceTypeId: UUID?
+    public let serviceTime: String?
+    public let serviceTimes: [String]?
+    public let changeDescription: String?
+    public let revisionId: UUID
+    public let authorDeviceId: String
+
+    public init(
+        name: String,
+        date: Date,
+        scheduledDate: Date,
+        serviceType: String? = nil,
+        serviceTypeId: UUID? = nil,
+        serviceTime: String? = nil,
+        serviceTimes: [String]? = nil,
+        changeDescription: String? = nil,
+        revisionId: UUID = UUID(),
+        authorDeviceId: String = PlaybackFileManager.currentDeviceInstanceId
+    ) {
+        self.name = name
+        self.date = date
+        self.scheduledDate = scheduledDate
+        self.serviceType = serviceType
+        self.serviceTypeId = serviceTypeId
+        self.serviceTime = serviceTime
+        self.serviceTimes = serviceTimes
+        self.changeDescription = changeDescription
+        self.revisionId = revisionId
+        self.authorDeviceId = authorDeviceId
     }
 }
 
@@ -893,6 +938,11 @@ public final class PlaybackFileManager: @unchecked Sendable {
 
         func performReplace(at targetURL: URL) throws {
             if fm.fileExists(atPath: targetURL.path) {
+                if isSameFile(stagedFileURL, targetURL) {
+                    try? fm.removeItem(at: stagedFileURL)
+                    Self.stripCloudExtendedAttributes(at: targetURL)
+                    return
+                }
                 do {
                     _ = try fm.replaceItemAt(
                         targetURL,
@@ -1177,6 +1227,10 @@ public final class PlaybackFileManager: @unchecked Sendable {
 
         let srcIsCloud = LibraryBrowserManager.isCloudStorageURL(sourceURL)
         let dstIsCloud = LibraryBrowserManager.isCloudStorageURL(destinationURL)
+
+        if !srcIsCloud && !dstIsCloud && !Self.hasCloudExtendedAttributes(at: sourceURL) && isSameFile(sourceURL, destinationURL) {
+            return
+        }
 
         if srcIsCloud && !LibraryBrowserManager.checkIsDownloaded(at: sourceURL) {
             LibraryBrowserManager.ensureCloudItemDownloaded(at: sourceURL, timeout: 120.0)
@@ -1686,10 +1740,12 @@ public final class PlaybackFileManager: @unchecked Sendable {
     ) throws {
         let fm = FileManager.default
         let cacheURL = cachedStemURL(for: track.id)
+        let isTargetingCache = (destinationStemURL.standardizedFileURL == cacheURL.standardizedFileURL)
         let candidateFileURLs = [track.fileURL, track.sourceFileURL].compactMap { $0 }
         
         // 1. Fast path: already in StemCache
         if hasValidCachedStem(for: track.id) {
+            if isTargetingCache { return }
             try linkOrCopyFile(from: cacheURL, to: destinationStemURL)
             return
         }
@@ -1700,9 +1756,14 @@ public final class PlaybackFileManager: @unchecked Sendable {
                 LibraryBrowserManager.ensureCloudItemDownloaded(at: origURL, timeout: 120.0)
             }
             if fm.fileExists(atPath: origURL.path) {
-                try? fm.createDirectory(at: stemCacheDirectory, withIntermediateDirectories: true)
-                try? linkOrCopyFile(from: origURL, to: cacheURL)
-                try linkOrCopyFile(from: origURL, to: destinationStemURL)
+                if isTargetingCache {
+                    try fm.createDirectory(at: stemCacheDirectory, withIntermediateDirectories: true)
+                    try linkOrCopyFile(from: origURL, to: cacheURL)
+                } else {
+                    try? fm.createDirectory(at: stemCacheDirectory, withIntermediateDirectories: true)
+                    try? linkOrCopyFile(from: origURL, to: cacheURL)
+                    try linkOrCopyFile(from: origURL, to: destinationStemURL)
+                }
                 return
             }
         }
@@ -1715,7 +1776,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
             defer { try? fm.removeItem(at: tmpDestURL) }
             try writeCompressedStem(buf, to: tmpDestURL)
             try linkOrCopyFile(from: tmpDestURL, to: destinationStemURL)
-            if !hasValidCachedStem(for: track.id) {
+            if !isTargetingCache && !hasValidCachedStem(for: track.id) {
                 try? fm.createDirectory(at: stemCacheDirectory, withIntermediateDirectories: true)
                 try? linkOrCopyFile(from: destinationStemURL, to: cacheURL)
             }
@@ -1735,7 +1796,7 @@ public final class PlaybackFileManager: @unchecked Sendable {
                 defer { try? fm.removeItem(at: tmpDestURL) }
                 try writeCompressedStem(fileBuf, to: tmpDestURL)
                 try linkOrCopyFile(from: tmpDestURL, to: destinationStemURL)
-                if !hasValidCachedStem(for: track.id) {
+                if !isTargetingCache && !hasValidCachedStem(for: track.id) {
                     try? fm.createDirectory(at: stemCacheDirectory, withIntermediateDirectories: true)
                     try? linkOrCopyFile(from: destinationStemURL, to: cacheURL)
                 }
@@ -3698,7 +3759,9 @@ public final class PlaybackFileManager: @unchecked Sendable {
             name: setlist.name,
             date: setlist.date,
             serviceType: setlist.serviceType,
+            serviceTypeId: setlist.serviceTypeId,
             serviceTime: setlist.serviceTime,
+            serviceTimes: setlist.serviceTimes,
             scheduledDate: setlist.scheduledDate,
             currentSongIndex: currentSongIndex,
             associatedSessionPath: associatedSessionPath,
@@ -3847,7 +3910,9 @@ public final class PlaybackFileManager: @unchecked Sendable {
             name: sessionMeta.name,
             date: sessionMeta.date,
             serviceType: sessionMeta.serviceType,
+            serviceTypeId: sessionMeta.serviceTypeId,
             serviceTime: sessionMeta.serviceTime,
+            serviceTimes: sessionMeta.serviceTimes,
             scheduledDate: sessionMeta.scheduledDate,
             songs: restoredSongs
         )
@@ -4019,9 +4084,9 @@ public final class PlaybackFileManager: @unchecked Sendable {
             }
             
             placeholderTracks.sort { (a, b) -> Bool in
-                let cat1 = StemCategory.category(for: a.0.name, role: a.0.role)
-                let cat2 = StemCategory.category(for: b.0.name, role: b.0.role)
-                if cat1 != cat2 { return cat1 < cat2 }
+                let ord1 = StemCategory.playbackOrder(for: a.0.name, role: a.0.role)
+                let ord2 = StemCategory.playbackOrder(for: b.0.name, role: b.0.role)
+                if ord1 != ord2 { return ord1 < ord2 }
                 return a.0.name.localizedStandardCompare(b.0.name) == .orderedAscending
             }
             
@@ -4126,7 +4191,9 @@ public final class PlaybackFileManager: @unchecked Sendable {
             name: sessionMeta.name,
             date: sessionMeta.date,
             serviceType: sessionMeta.serviceType,
+            serviceTypeId: sessionMeta.serviceTypeId,
             serviceTime: sessionMeta.serviceTime,
+            serviceTimes: sessionMeta.serviceTimes,
             scheduledDate: sessionMeta.scheduledDate,
             songs: restoredSongs
         )
@@ -6525,9 +6592,120 @@ public final class PlaybackFileManager: @unchecked Sendable {
         return candidate
     }
 
+    /// Updates a saved setlist's metadata (`name`, `date`, `scheduledDate`, `serviceType`, `serviceTypeId`,
+    /// `serviceTime`, `serviceTimes`, revision metadata) inside `session.json` without rewriting audio stems
+    /// or renaming the `.pbsession` package on disk.
+    @discardableResult
+    public func updateSessionMetadata(at packageURL: URL, update: SessionMetadataUpdate) throws -> SessionPackageMetadata {
+        let trimmedName = update.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            throw NSError(
+                domain: "PlaybackFileManager",
+                code: -10,
+                userInfo: [NSLocalizedDescriptionKey: "Setlist name cannot be empty."]
+            )
+        }
+
+        let fm = FileManager.default
+        let isDir: Bool = {
+            if let dirVal = try? packageURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory {
+                return dirVal
+            }
+            var objCBool: ObjCBool = false
+            _ = fm.fileExists(atPath: packageURL.path, isDirectory: &objCBool)
+            return objCBool.boolValue
+        }()
+
+        func applyPatch(to meta: inout SessionPackageMetadata) {
+            meta.name = trimmedName
+            meta.date = update.date
+            meta.scheduledDate = update.scheduledDate
+            let normalizedServiceType = ServiceTypeManager.normalizedServiceTypeName(update.serviceType)
+            meta.serviceType = normalizedServiceType
+            meta.serviceTypeId = normalizedServiceType == nil ? nil : update.serviceTypeId
+            meta.serviceTime = update.serviceTime
+            meta.serviceTimes = update.serviceTimes
+            meta.changeDescription = update.changeDescription
+            meta.lastSavedRevisionId = update.revisionId
+            meta.lastSavedByDeviceId = update.authorDeviceId
+        }
+
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+
+        if isDir {
+            let jsonURL = packageURL.appendingPathComponent("session.json")
+            let isCloud = LibraryBrowserManager.isURLInCloudLibrary(packageURL)
+            let jsonData: Data?
+            if isCloud && (!LibraryBrowserManager.checkIsDownloaded(at: jsonURL) || LibraryBrowserManager.checkHasCloudUpdate(at: jsonURL)) {
+                jsonData = LibraryBrowserManager.coordinateReadSmallCloudFile(at: jsonURL, timeout: 10.0, forceLatest: true)
+            } else {
+                jsonData = try? Data(contentsOf: jsonURL)
+            }
+            guard let existingData = jsonData else {
+                throw NSError(
+                    domain: "PlaybackFileManager",
+                    code: -11,
+                    userInfo: [NSLocalizedDescriptionKey: "Could not read session.json for this setlist."]
+                )
+            }
+            var meta = try decoder.decode(SessionPackageMetadata.self, from: existingData)
+            applyPatch(to: &meta)
+            let updatedData = try encoder.encode(meta)
+            try coordinatedWriteData(updatedData, to: jsonURL)
+            try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: packageURL.path)
+            return meta
+        } else {
+            let isCloud = LibraryBrowserManager.isURLInCloudLibrary(packageURL)
+            if isCloud && !LibraryBrowserManager.checkIsDownloaded(at: packageURL) {
+                try? fm.startDownloadingUbiquitousItem(at: packageURL)
+                throw NSError(
+                    domain: "PlaybackFileManager",
+                    code: -12,
+                    userInfo: [NSLocalizedDescriptionKey: "Please download this setlist before editing its info."]
+                )
+            }
+            guard fm.isReadableFile(atPath: packageURL.path) else {
+                throw NSError(
+                    domain: "PlaybackFileManager",
+                    code: -12,
+                    userInfo: [NSLocalizedDescriptionKey: "Could not read this setlist archive."]
+                )
+            }
+
+            let tempExtractDir = fm.temporaryDirectory.appendingPathComponent("pb_meta_edit_\(UUID().uuidString)", isDirectory: true)
+            let stagingDir = try Self.allocateReplacementStagingDirectory(appropriateFor: packageURL.deletingLastPathComponent())
+            defer {
+                try? fm.removeItem(at: tempExtractDir)
+                try? fm.removeItem(at: stagingDir)
+            }
+
+            try unzipArchive(archiveURL: packageURL, toFolderURL: tempExtractDir)
+            let jsonURL = tempExtractDir.appendingPathComponent("session.json")
+            guard fm.fileExists(atPath: jsonURL.path) else {
+                throw NSError(
+                    domain: "PlaybackFileManager",
+                    code: -13,
+                    userInfo: [NSLocalizedDescriptionKey: "Invalid session archive: missing session.json."]
+                )
+            }
+            let existingData = try Data(contentsOf: jsonURL)
+            var meta = try decoder.decode(SessionPackageMetadata.self, from: existingData)
+            applyPatch(to: &meta)
+            let updatedData = try encoder.encode(meta)
+            try updatedData.write(to: jsonURL, options: .atomic)
+
+            let stagedZip = stagingDir.appendingPathComponent(packageURL.lastPathComponent)
+            try zipFolder(folderURL: tempExtractDir, toArchiveURL: stagedZip)
+            Self.stripCloudExtendedAttributes(at: stagedZip)
+            try coordinatedReplaceFile(stagedFileURL: stagedZip, destinationURL: packageURL)
+            return meta
+        }
+    }
+
     // MARK: - Zip & Process Helpers
     
-    private func zipFolder(folderURL: URL, toArchiveURL: URL) throws {
+    func zipFolder(folderURL: URL, toArchiveURL: URL) throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
         process.currentDirectoryURL = folderURL

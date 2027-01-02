@@ -1260,7 +1260,20 @@ public final class GuideAudioGenerator: @unchecked Sendable {
         
         // Partition beatGrid into ordered measures so count-ins and section cues follow mid-song tempo & meter changes
         let (sortedGrid, gridMeasures) = partitionedMeasures(from: beatGrid)
-        let maxCueBeats = max(is68 ? 6 : beatsPerBar, gridMeasures.map(\.count).max() ?? beatsPerBar)
+        let effectiveCueBeats: Int = {
+            if timeSignatureDenominator == 8 && beatsPerBar >= 9 && beatsPerBar % 3 == 0 {
+                return beatsPerBar / 3
+            }
+            return is68 ? 6 : beatsPerBar
+        }()
+        let maxCueBeats = max(effectiveCueBeats, gridMeasures.map { m in
+            let mNum = m.first?.timeSignatureNumerator ?? beatsPerBar
+            let mDen = m.first?.timeSignatureDenominator ?? timeSignatureDenominator
+            if mDen == 8 && mNum >= 9 && mNum % 3 == 0 && m.count == mNum {
+                return mNum / 3
+            }
+            return m.count
+        }.max() ?? beatsPerBar)
         
         // Pre-gather all distinct phrases needed and synthesize concurrently for near-instant rendering
         var phrasesToWarm: Set<String> = ["1", "2"]
@@ -1301,7 +1314,7 @@ public final class GuideAudioGenerator: @unchecked Sendable {
         // Resolves exact timestamps for the 1-bar cue measure immediately preceding `targetTime`,
         // anchored to `gridMeasures` (respecting ritardandos, tempo changes, mid-song meters, and arrangements).
         func cueMeasureTimestamps(before targetTime: TimeInterval) -> [TimeInterval] {
-            resolveCueMeasureTimestamps(
+            let raw = resolveCueMeasureTimestamps(
                 before: targetTime,
                 sortedGrid: sortedGrid,
                 gridMeasures: gridMeasures,
@@ -1309,6 +1322,18 @@ public final class GuideAudioGenerator: @unchecked Sendable {
                 timeSignatureNumerator: beatsPerBar,
                 timeSignatureDenominator: timeSignatureDenominator
             )
+            // For 9/8 and 12/8 (leaving 6/8 unchanged), speak count-in cues on the dotted-quarter big beats.
+            guard !raw.isEmpty else { return raw }
+            let measureMarker = gridMeasures.first(where: { measure in
+                guard let first = measure.first else { return false }
+                return abs(first.time - raw[0]) < 0.05
+            })?.first
+            let num = measureMarker?.timeSignatureNumerator ?? beatsPerBar
+            let den = measureMarker?.timeSignatureDenominator ?? timeSignatureDenominator
+            if den == 8 && num >= 9 && num % 3 == 0 && raw.count == num {
+                return stride(from: 0, to: raw.count, by: 3).map { raw[$0] }
+            }
+            return raw
         }
 
         var meterEvents: [GuideCueMeterEvent] = []
@@ -1420,12 +1445,30 @@ public final class GuideAudioGenerator: @unchecked Sendable {
         // MARK: - 1. Count In at beginning of song
         let firstSection = orderedSections.first
         let startsWithCountIn = firstSection != nil && (firstSection!.abbreviation == "Co" || firstSection!.name.localizedCaseInsensitiveContains("count"))
-        let bar1Times: [TimeInterval] = !gridMeasures.isEmpty
-            ? gridMeasures[0].map(\.time)
-            : (1...(is68 ? 6 : beatsPerBar)).map { timeForMeasureBeat(bar: 1, beat: $0) }
-        let fallbackBar2Times: [TimeInterval] = gridMeasures.count >= 2
-            ? gridMeasures[1].map(\.time)
-            : (1...(is68 ? 6 : beatsPerBar)).map { timeForMeasureBeat(bar: 2, beat: $0) }
+        func spokenBigBeats(from rawBarTimes: [TimeInterval]) -> [TimeInterval] {
+            guard !rawBarTimes.isEmpty else { return rawBarTimes }
+            let measureMarker = gridMeasures.first(where: { measure in
+                guard let first = measure.first else { return false }
+                return abs(first.time - rawBarTimes[0]) < 0.05
+            })?.first
+            let num = measureMarker?.timeSignatureNumerator ?? beatsPerBar
+            let den = measureMarker?.timeSignatureDenominator ?? timeSignatureDenominator
+            if den == 8 && num >= 9 && num % 3 == 0 && rawBarTimes.count == num {
+                return stride(from: 0, to: rawBarTimes.count, by: 3).map { rawBarTimes[$0] }
+            }
+            return rawBarTimes
+        }
+
+        let bar1Times: [TimeInterval] = spokenBigBeats(
+            from: !gridMeasures.isEmpty
+                ? gridMeasures[0].map(\.time)
+                : (1...(is68 ? 6 : beatsPerBar)).map { timeForMeasureBeat(bar: 1, beat: $0) }
+        )
+        let fallbackBar2Times: [TimeInterval] = spokenBigBeats(
+            from: gridMeasures.count >= 2
+                ? gridMeasures[1].map(\.time)
+                : (1...(is68 ? 6 : beatsPerBar)).map { timeForMeasureBeat(bar: 2, beat: $0) }
+        )
         
         if startsWithCountIn, let firstSec = firstSection {
             // Speak cues strictly inside the Count In measure(s) preceding the next section (never overlapping what is already playing)

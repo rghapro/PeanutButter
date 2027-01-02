@@ -10,13 +10,52 @@ public struct PadSoundPack: Identifiable, Hashable, Codable, Sendable {
     public var subtitle: String
     public var folderPath: String?
     public var isBundled: Bool
+    public var isCloud: Bool
+    public var isDownloaded: Bool
     
-    public init(id: String, name: String, subtitle: String, folderPath: String? = nil, isBundled: Bool = false) {
+    public init(id: String, name: String, subtitle: String, folderPath: String? = nil, isBundled: Bool = false, isCloud: Bool = false, isDownloaded: Bool = true) {
         self.id = id
         self.name = name
         self.subtitle = subtitle
         self.folderPath = folderPath
         self.isBundled = isBundled
+        self.isCloud = isCloud
+        self.isDownloaded = isDownloaded
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, subtitle, folderPath, isBundled, isCloud, isDownloaded
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        subtitle = try c.decode(String.self, forKey: .subtitle)
+        folderPath = try c.decodeIfPresent(String.self, forKey: .folderPath)
+        isBundled = try c.decodeIfPresent(Bool.self, forKey: .isBundled) ?? false
+        isCloud = try c.decodeIfPresent(Bool.self, forKey: .isCloud) ?? false
+        isDownloaded = try c.decodeIfPresent(Bool.self, forKey: .isDownloaded) ?? true
+    }
+}
+
+public enum PadCloudError: LocalizedError {
+    case notFound
+    case bundledNotSupported
+    case cloudNotConnected
+    case operationFailed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .notFound:
+            return "Custom pad folder not found on disk."
+        case .bundledNotSupported:
+            return "Built-in pad packs cannot be saved to or removed from Cloud."
+        case .cloudNotConnected:
+            return "Connect a Cloud Library folder in Settings first."
+        case .operationFailed(let reason):
+            return reason
+        }
     }
 }
 
@@ -51,12 +90,40 @@ public final class PadLibraryManager: ObservableObject, @unchecked Sendable {
     public static let shared = PadLibraryManager()
     
     @Published public var availablePacks: [PadSoundPack] = []
+    @Published public var cloudOnlyPacks: [PadSoundPack] = []
     @Published public var activePackId: String = "simple"
+
+    private struct PadPackMetadata: Codable {
+        let id: String
+        let name: String?
+    }
+    private static let metadataFilename = ".pbpad.json"
+
+    private static func readPackMetadata(in folderURL: URL) -> PadPackMetadata? {
+        let metaURL = folderURL.appendingPathComponent(metadataFilename)
+        guard !LibraryBrowserManager.isCloudStorageURL(metaURL) || LibraryBrowserManager.checkIsDownloaded(at: metaURL) else {
+            return nil
+        }
+        guard let data = try? Data(contentsOf: metaURL) else { return nil }
+        return try? JSONDecoder().decode(PadPackMetadata.self, from: data)
+    }
+
+    private static func writePackMetadata(id: String, name: String, in folderURL: URL) {
+        let metaURL = folderURL.appendingPathComponent(metadataFilename)
+        let meta = PadPackMetadata(id: id, name: name)
+        guard let data = try? JSONEncoder().encode(meta) else { return }
+        try? data.write(to: metaURL, options: .atomic)
+    }
     
     private let customPadsDirectory: URL
+    private let cloudPadsDirectoryOverride: URL?
     private let includeCloudPads: Bool
     private let customPadCacheLock = NSLock()
     private var customPadBufferCache: [String: AVAudioPCMBuffer] = [:]
+
+    private var effectiveCloudPadsDirectory: URL? {
+        cloudPadsDirectoryOverride ?? (includeCloudPads ? LibraryBrowserManager.cloudPadsDirectoryURL : nil)
+    }
     
     public static func opaqueCustomPackId(forFolderPath path: String) -> String {
         let canonical = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
@@ -65,29 +132,38 @@ public final class PadLibraryManager: ObservableObject, @unchecked Sendable {
         return "custom-\(prefix)"
     }
 
+    public static func cloudCustomPackId(forFolderName name: String) -> String {
+        let canonical = "cloud:\(name.lowercased())"
+        let digest = SHA256.hash(data: Data(canonical.utf8))
+        let prefix = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+        return "cloud-\(prefix)"
+    }
+
     public func resolvePack(for idOrLegacyPath: String?) -> PadSoundPack? {
         guard let target = idOrLegacyPath, !target.isEmpty else { return nil }
         if target == "fundamental" {
             return availablePacks.first(where: { $0.id == "simple" })
         }
-        if let exact = availablePacks.first(where: { $0.id == target }) {
+        let allCandidates = availablePacks + cloudOnlyPacks
+        if let exact = allCandidates.first(where: { $0.id == target }) {
             return exact
         }
         let canonicalTarget = URL(fileURLWithPath: target).resolvingSymlinksInPath().standardizedFileURL.path
-        if let byLegacyPath = availablePacks.first(where: { pack in
+        if let byLegacyPath = allCandidates.first(where: { pack in
             guard let fp = pack.folderPath else { return false }
             return fp == target || URL(fileURLWithPath: fp).resolvingSymlinksInPath().standardizedFileURL.path == canonicalTarget
         }) {
             return byLegacyPath
         }
         let legacyHashedId = Self.opaqueCustomPackId(forFolderPath: canonicalTarget)
-        if let byHashedPath = availablePacks.first(where: { $0.id == legacyHashedId }) {
+        if let byHashedPath = allCandidates.first(where: { $0.id == legacyHashedId }) {
             return byHashedPath
         }
-        return availablePacks.first(where: { $0.name.caseInsensitiveCompare(target) == .orderedSame })
+        return allCandidates.first(where: { $0.name.caseInsensitiveCompare(target) == .orderedSame })
     }
 
-    public init(customPadsDirectoryOverride: URL? = nil) {
+    public init(customPadsDirectoryOverride: URL? = nil, cloudPadsDirectoryOverride: URL? = nil) {
+        self.cloudPadsDirectoryOverride = cloudPadsDirectoryOverride
         if let customPadsDirectoryOverride {
             self.customPadsDirectory = customPadsDirectoryOverride
             self.includeCloudPads = false
@@ -110,6 +186,9 @@ public final class PadLibraryManager: ObservableObject, @unchecked Sendable {
         
         if customPadsDirectoryOverride != nil {
             try? FileManager.default.createDirectory(at: customPadsDirectory, withIntermediateDirectories: true)
+            if let cloudPadsDirectoryOverride {
+                try? FileManager.default.createDirectory(at: cloudPadsDirectoryOverride, withIntermediateDirectories: true)
+            }
             reloadPacks()
         } else {
             self.availablePacks = Self.bundledPacks
@@ -184,40 +263,72 @@ public final class PadLibraryManager: ObservableObject, @unchecked Sendable {
         customPadCacheLock.lock()
         customPadBufferCache.removeAll()
         customPadCacheLock.unlock()
-        var packs: [PadSoundPack] = Self.bundledPacks
-        
-        // Scan custom pads folder (Local Application Support + optional Cloud Pads)
+
         let fm = FileManager.default
-        var customFoldersScanned: Set<String> = []
-        let scanDirectories: [(url: URL, subtitle: String)] = {
-            var dirs: [(URL, String)] = [(customPadsDirectory, "Custom Pad")]
-            if includeCloudPads, let cloudPadsDir = LibraryBrowserManager.cloudPadsDirectoryURL {
-                dirs.append((cloudPadsDir, "Cloud Custom Pad"))
+        var localPacks: [PadSoundPack] = Self.bundledPacks
+        var localFolderNames: Set<String> = []
+
+        // Scan local custom pads folder (always downloaded)
+        for sub in Self.listFilesUnwrappingICloud(in: customPadsDirectory) {
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: sub.path, isDirectory: &isDir), isDir.boolValue {
+                let folderName = sub.lastPathComponent
+                let lowerName = folderName.lowercased()
+                guard !localFolderNames.contains(lowerName) else { continue }
+                localFolderNames.insert(lowerName)
+                let packId = Self.readPackMetadata(in: sub)?.id ?? Self.opaqueCustomPackId(forFolderPath: sub.path)
+                localPacks.append(
+                    PadSoundPack(
+                        id: packId,
+                        name: folderName,
+                        subtitle: "Custom Pad",
+                        folderPath: sub.path,
+                        isBundled: false,
+                        isCloud: false,
+                        isDownloaded: true
+                    )
+                )
             }
-            return dirs
-        }()
-        for entry in scanDirectories {
-            for sub in Self.listFilesUnwrappingICloud(in: entry.url) {
+        }
+
+        // Scan Cloud Pads folder: mark matching local packs with isCloud = true,
+        // and list non-downloaded cloud packs under cloudOnlyPacks.
+        var cloudOnly: [PadSoundPack] = []
+        if let cloudPadsDir = effectiveCloudPadsDirectory {
+            var seenCloudNames: Set<String> = []
+            for sub in Self.listFilesUnwrappingICloud(in: cloudPadsDir) {
                 var isDir: ObjCBool = false
                 if fm.fileExists(atPath: sub.path, isDirectory: &isDir), isDir.boolValue {
                     let folderName = sub.lastPathComponent
-                    guard !customFoldersScanned.contains(folderName.lowercased()) else { continue }
-                    customFoldersScanned.insert(folderName.lowercased())
-                    let pack = PadSoundPack(
-                        id: Self.opaqueCustomPackId(forFolderPath: sub.path),
-                        name: folderName,
-                        subtitle: entry.subtitle,
-                        folderPath: sub.path,
-                        isBundled: false
-                    )
-                    packs.append(pack)
+                    let lowerName = folderName.lowercased()
+                    guard !seenCloudNames.contains(lowerName) else { continue }
+                    seenCloudNames.insert(lowerName)
+                    let cloudId = Self.readPackMetadata(in: sub)?.id ?? Self.cloudCustomPackId(forFolderName: folderName)
+                    if let matchIndex = localPacks.firstIndex(where: { !$0.isBundled && ($0.id == cloudId || $0.name.lowercased() == lowerName) }) {
+                        localPacks[matchIndex].isCloud = true
+                    } else {
+                        cloudOnly.append(
+                            PadSoundPack(
+                                id: cloudId,
+                                name: folderName,
+                                subtitle: "Cloud Pad",
+                                folderPath: sub.path,
+                                isBundled: false,
+                                isCloud: true,
+                                isDownloaded: false
+                            )
+                        )
+                    }
                 }
             }
         }
+        cloudOnly.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         
         let applyPacks = {
-            self.availablePacks = packs
-            if !packs.contains(where: { $0.id == self.activePackId }) {
+            self.availablePacks = localPacks
+            self.cloudOnlyPacks = cloudOnly
+            let allPacks = localPacks + cloudOnly
+            if !allPacks.contains(where: { $0.id == self.activePackId }) {
                 if let migrated = self.resolvePack(for: self.activePackId) {
                     self.activePackId = migrated.id
                 } else {
@@ -236,12 +347,17 @@ public final class PadLibraryManager: ObservableObject, @unchecked Sendable {
         activePackId = resolvePack(for: id)?.id ?? id
     }
     
-    /// Deletes a custom (non-bundled) pad pack from Application Support and falls back to Fundamental if active (4.7).
+    /// Deletes a custom (non-bundled) local pad pack from Application Support.
+    /// Never removes the Cloud Library copy if one exists.
     public func deletePack(id: String) {
-        guard let pack = resolvePack(for: id), !pack.isBundled else { return }
-        if let folderPath = pack.folderPath {
-            try? FileManager.default.removeItem(atPath: folderPath)
-        }
+        guard let pack = availablePacks.first(where: { $0.id == id }) ?? resolvePack(for: id),
+              !pack.isBundled,
+              pack.isDownloaded,
+              let folderPath = pack.folderPath else { return }
+        let localRootPath = customPadsDirectory.resolvingSymlinksInPath().standardizedFileURL.path
+        let folderCanonPath = URL(fileURLWithPath: folderPath).resolvingSymlinksInPath().standardizedFileURL.path
+        guard folderCanonPath.hasPrefix(localRootPath + "/") else { return }
+        try? FileManager.default.removeItem(atPath: folderPath)
         if activePackId == id || activePackId == pack.id {
             activePackId = "simple"
         }
@@ -317,7 +433,10 @@ public final class PadLibraryManager: ObservableObject, @unchecked Sendable {
             return .failure(.moveFailed(error.localizedDescription))
         }
 
-        let newId = Self.opaqueCustomPackId(forFolderPath: newURL.path)
+        let newId = Self.readPackMetadata(in: newURL)?.id ?? Self.opaqueCustomPackId(forFolderPath: newURL.path)
+        if Self.readPackMetadata(in: newURL) != nil {
+            Self.writePackMetadata(id: newId, name: newURL.lastPathComponent, in: newURL)
+        }
         if activePackId == id || activePackId == pack.id {
             activePackId = newId
         }
@@ -328,8 +447,229 @@ public final class PadLibraryManager: ObservableObject, @unchecked Sendable {
         reloadPacks()
         return .success(newId)
     }
+
+    private func findCloudFolder(matching id: String, fallbackName: String? = nil, in cloudRoot: URL) -> URL? {
+        let fm = FileManager.default
+        let fallbackLower = fallbackName?.lowercased()
+        for sub in Self.listFilesUnwrappingICloud(in: cloudRoot) {
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: sub.path, isDirectory: &isDir), isDir.boolValue else { continue }
+            let folderName = sub.lastPathComponent
+            let metaId = Self.readPackMetadata(in: sub)?.id
+            let fallbackId = Self.cloudCustomPackId(forFolderName: folderName)
+            if metaId == id || fallbackId == id {
+                return sub
+            }
+            if let fallbackLower, folderName.lowercased() == fallbackLower {
+                return sub
+            }
+        }
+        return nil
+    }
+
+    private static func materializeCloudFolderFiles(at folderURL: URL) {
+        let fm = FileManager.default
+        // Explicitly materialize hidden metadata file if evicted in iCloud
+        let metaURL = folderURL.appendingPathComponent(metadataFilename)
+        if PlaybackFileManager.cloudItemOrPlaceholderExists(at: metaURL)
+            && LibraryBrowserManager.isCloudStorageURL(metaURL)
+            && !LibraryBrowserManager.checkIsDownloaded(at: metaURL) {
+            _ = LibraryBrowserManager.materializeCloudFilePinned(
+                at: metaURL,
+                stallTimeout: 15.0,
+                maxTotalTimeout: 60.0,
+                openPinnedFD: false
+            )
+        }
+        for file in listFilesUnwrappingICloud(in: folderURL) {
+            let isDir = (try? file.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            if isDir { continue }
+            if fm.fileExists(atPath: file.path) && LibraryBrowserManager.isCloudStorageURL(file) && !LibraryBrowserManager.checkIsDownloaded(at: file) {
+                _ = LibraryBrowserManager.materializeCloudFilePinned(
+                    at: file,
+                    stallTimeout: 30.0,
+                    maxTotalTimeout: 120.0,
+                    openPinnedFD: false
+                )
+            }
+        }
+    }
+
+    /// Copies a downloaded local pad pack into Cloud Library `Pads/` without deleting the local copy.
+    /// Writes `.pbpad.json` so other Macs download it with the exact same pack ID.
+    public func savePackToCloud(id: String) -> Result<PadSoundPack, PadCloudError> {
+        guard let pack = availablePacks.first(where: { $0.id == id }) ?? resolvePack(for: id) else {
+            return .failure(.notFound)
+        }
+        guard !pack.isBundled else {
+            return .failure(.bundledNotSupported)
+        }
+        guard pack.isDownloaded, let folderPath = pack.folderPath else {
+            return .failure(.notFound)
+        }
+        guard let cloudRoot = effectiveCloudPadsDirectory else {
+            return .failure(.cloudNotConnected)
+        }
+
+        let fm = FileManager.default
+        let localURL = URL(fileURLWithPath: folderPath, isDirectory: true)
+        guard fm.fileExists(atPath: localURL.path) else {
+            return .failure(.notFound)
+        }
+
+        // Persist the pack's ID inside the local folder so Cloud and all downloading Macs share it.
+        Self.writePackMetadata(id: pack.id, name: localURL.lastPathComponent, in: localURL)
+
+        let folderName = localURL.lastPathComponent
+        let destURL = cloudRoot.appendingPathComponent(folderName, isDirectory: true)
+        let stagingURL = cloudRoot.appendingPathComponent(".\(UUID().uuidString)_\(folderName)", isDirectory: true)
+        let existingCloudMatch = findCloudFolder(matching: pack.id, fallbackName: folderName, in: cloudRoot)
+
+        do {
+            try fm.createDirectory(at: cloudRoot, withIntermediateDirectories: true)
+            try fm.copyItem(at: localURL, to: stagingURL)
+            if let existingCloudMatch,
+               existingCloudMatch.resolvingSymlinksInPath().standardizedFileURL.path != destURL.resolvingSymlinksInPath().standardizedFileURL.path {
+                try? fm.removeItem(at: existingCloudMatch)
+            }
+            if fm.fileExists(atPath: destURL.path) {
+                try fm.removeItem(at: destURL)
+            }
+            try fm.moveItem(at: stagingURL, to: destURL)
+        } catch {
+            try? fm.removeItem(at: stagingURL)
+            return .failure(.operationFailed("Could not save pad pack to Cloud: \(error.localizedDescription)"))
+        }
+
+        reloadPacks()
+        return .success(
+            PadSoundPack(
+                id: pack.id,
+                name: pack.name,
+                subtitle: "Custom Pad",
+                folderPath: pack.folderPath,
+                isBundled: false,
+                isCloud: true,
+                isDownloaded: true
+            )
+        )
+    }
+
+    /// Downloads a pad pack from Cloud Library `Pads/` into Local Application Support without deleting the Cloud copy.
+    public func downloadCloudPack(id: String) -> Result<PadSoundPack, PadCloudError> {
+        guard let cloudRoot = effectiveCloudPadsDirectory else {
+            return .failure(.cloudNotConnected)
+        }
+        let knownPack = resolvePack(for: id)
+        guard let cloudFolder = findCloudFolder(matching: id, fallbackName: knownPack?.name, in: cloudRoot) else {
+            return .failure(.notFound)
+        }
+
+        Self.materializeCloudFolderFiles(at: cloudFolder)
+
+        let fm = FileManager.default
+        let folderName = cloudFolder.lastPathComponent
+        let effectiveId = Self.readPackMetadata(in: cloudFolder)?.id ?? Self.cloudCustomPackId(forFolderName: folderName)
+        let destURL = customPadsDirectory.appendingPathComponent(folderName, isDirectory: true)
+        let stagingURL = customPadsDirectory.appendingPathComponent(".\(UUID().uuidString)_\(folderName)", isDirectory: true)
+
+        do {
+            try fm.createDirectory(at: customPadsDirectory, withIntermediateDirectories: true)
+            try fm.copyItem(at: cloudFolder, to: stagingURL)
+            Self.writePackMetadata(id: effectiveId, name: folderName, in: stagingURL)
+            if fm.fileExists(atPath: destURL.path) {
+                try fm.removeItem(at: destURL)
+            }
+            try fm.moveItem(at: stagingURL, to: destURL)
+        } catch {
+            try? fm.removeItem(at: stagingURL)
+            return .failure(.operationFailed("Could not download pad pack: \(error.localizedDescription)"))
+        }
+
+        customPadCacheLock.lock()
+        customPadBufferCache.removeAll()
+        customPadCacheLock.unlock()
+
+        reloadPacks()
+        return .success(
+            PadSoundPack(
+                id: effectiveId,
+                name: folderName,
+                subtitle: "Custom Pad",
+                folderPath: destURL.path,
+                isBundled: false,
+                isCloud: true,
+                isDownloaded: true
+            )
+        )
+    }
+
+    /// Removes a pad pack ONLY from Cloud Library `Pads/`. Any local downloaded copy stays intact.
+    public func removePackFromCloud(id: String) -> Result<Void, PadCloudError> {
+        guard let cloudRoot = effectiveCloudPadsDirectory else {
+            return .failure(.cloudNotConnected)
+        }
+        let knownPack = resolvePack(for: id)
+        if knownPack?.isBundled == true {
+            return .failure(.bundledNotSupported)
+        }
+        guard let cloudFolder = findCloudFolder(matching: id, fallbackName: knownPack?.name, in: cloudRoot) else {
+            return .failure(.notFound)
+        }
+        do {
+            try FileManager.default.removeItem(at: cloudFolder)
+        } catch {
+            return .failure(.operationFailed("Could not remove pad pack from Cloud: \(error.localizedDescription)"))
+        }
+        reloadPacks()
+        return .success(())
+    }
+
+    @discardableResult
+    public func importPadPack(from urls: [URL], saveToCloud: Bool = false) -> PadSoundPack? {
+        guard !urls.isEmpty else { return nil }
+        let fm = FileManager.default
+        try? fm.createDirectory(at: customPadsDirectory, withIntermediateDirectories: true)
+
+        let firstURL = urls[0]
+        var isDir: ObjCBool = false
+        let dest: URL
+        if urls.count == 1 && fm.fileExists(atPath: firstURL.path, isDirectory: &isDir) && isDir.boolValue {
+            let packName = firstURL.lastPathComponent
+            dest = customPadsDirectory.appendingPathComponent(packName, isDirectory: true)
+            try? fm.removeItem(at: dest)
+            try? fm.copyItem(at: firstURL, to: dest)
+        } else {
+            let packName = "Custom Pad \(DateFormatter.localizedString(from: Date(), dateStyle: .short, timeStyle: .short).replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-"))"
+            dest = customPadsDirectory.appendingPathComponent(packName, isDirectory: true)
+            try? fm.createDirectory(at: dest, withIntermediateDirectories: true)
+            for url in urls {
+                let target = dest.appendingPathComponent(url.lastPathComponent)
+                try? fm.copyItem(at: url, to: target)
+            }
+        }
+
+        let newId = Self.readPackMetadata(in: dest)?.id ?? Self.opaqueCustomPackId(forFolderPath: dest.path)
+        reloadPacks()
+        activePackId = newId
+        var isCloudSaved = false
+        if saveToCloud && effectiveCloudPadsDirectory != nil {
+            if case .success = savePackToCloud(id: newId) {
+                isCloudSaved = true
+            }
+        }
+        return availablePacks.first(where: { $0.id == newId }) ?? PadSoundPack(
+            id: newId,
+            name: dest.lastPathComponent,
+            subtitle: "Custom Pad",
+            folderPath: dest.path,
+            isBundled: false,
+            isCloud: isCloudSaved,
+            isDownloaded: true
+        )
+    }
     
-    public func promptUploadPadPack(completion: @escaping (Bool) -> Void) {
+    public func promptUploadPadPack(saveToCloud: Bool = false, completion: @escaping (Bool) -> Void) {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
@@ -343,36 +683,8 @@ public final class PadLibraryManager: ObservableObject, @unchecked Sendable {
                 completion(false)
                 return
             }
-            
-            let fm = FileManager.default
-            let firstURL = panel.urls[0]
-            var isDir: ObjCBool = false
-            
-            if panel.urls.count == 1 && fm.fileExists(atPath: firstURL.path, isDirectory: &isDir) && isDir.boolValue {
-                // User picked a directory of pad files
-                let packName = firstURL.lastPathComponent
-                let dest = self.customPadsDirectory.appendingPathComponent(packName)
-                try? fm.removeItem(at: dest)
-                try? fm.copyItem(at: firstURL, to: dest)
-                
-                self.reloadPacks()
-                self.activePackId = Self.opaqueCustomPackId(forFolderPath: dest.path)
-                completion(true)
-            } else {
-                // User picked multiple audio files
-                let packName = "Custom Pad \(DateFormatter.localizedString(from: Date(), dateStyle: .short, timeStyle: .short).replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-"))"
-                let dest = self.customPadsDirectory.appendingPathComponent(packName)
-                try? fm.createDirectory(at: dest, withIntermediateDirectories: true)
-                
-                for url in panel.urls {
-                    let target = dest.appendingPathComponent(url.lastPathComponent)
-                    try? fm.copyItem(at: url, to: target)
-                }
-                
-                self.reloadPacks()
-                self.activePackId = Self.opaqueCustomPackId(forFolderPath: dest.path)
-                completion(true)
-            }
+            let imported = self.importPadPack(from: panel.urls, saveToCloud: saveToCloud)
+            completion(imported != nil)
         }
     }
     

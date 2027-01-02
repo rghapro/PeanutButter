@@ -3932,4 +3932,367 @@ struct RemoteAndGuideEnhancementsTests {
         renderSeconds(0.25)
         #expect(padPlayer.isKeyCrossfadingForTesting == true)
     }
+
+    @Test
+    @MainActor
+    func compound128PlaybackDottedQuarterBeatGridExpandsAndDisplays128() {
+        let bpm = 172.5
+        let dottedQuarterDur = 3.0 * (60.0 / bpm) * 0.5 // ~0.521739s
+        let eighthDur = (60.0 / bpm) * 0.5              // ~0.173913s
+
+        var rawGrid: [BeatGridMarker] = []
+        for bar in 1...4 {
+            for beat in 1...4 {
+                let t = Double((bar - 1) * 4 + (beat - 1)) * dottedQuarterDur
+                rawGrid.append(BeatGridMarker(time: t, bar: bar, beat: beat, instantaneousBPM: bpm))
+            }
+        }
+
+        let song = Song(
+            title: "Take You At Your Word",
+            artist: "Cody Carnes",
+            bpm: bpm,
+            timeSignatureNumerator: 12,
+            timeSignatureDenominator: 8,
+            musicalKey: "C",
+            sections: [
+                SongSection(name: "Count Off", startTime: 0.0, duration: dottedQuarterDur * 8.0, startMeasure: 1, measureCount: 2),
+                SongSection(name: "Intro", startTime: dottedQuarterDur * 8.0, duration: dottedQuarterDur * 8.0, startMeasure: 3, measureCount: 2)
+            ],
+            beatGrid: rawGrid
+        )
+
+        let expanded = song.sourceBeatGrid()
+        #expect(expanded.count == 48)
+        #expect(expanded[0].bar == 1 && expanded[0].beat == 1)
+        #expect(expanded[3].bar == 1 && expanded[3].beat == 4)
+        #expect(expanded[11].bar == 1 && expanded[11].beat == 12)
+        #expect(expanded[12].bar == 2 && expanded[12].beat == 1)
+        #expect(abs((expanded[1].time - expanded[0].time) - eighthDur) < 0.0005)
+        #expect(expanded.allSatisfy { $0.timeSignatureNumerator == 12 && $0.timeSignatureDenominator == 8 })
+
+        // Expanding an already-expanded 12/8 grid must be a no-op
+        let twice = Song.expandCompoundDottedQuarterBeatGrid(
+            expanded,
+            timeSignatureNumerator: 12,
+            timeSignatureDenominator: 8,
+            fallbackBPM: bpm
+        )
+        #expect(twice.count == 48)
+
+        let engine = MultitrackAudioEngine()
+        engine.cancelAllSessionBackgroundTasks()
+        defer { engine.clearAllTracks() }
+        engine.currentSong = song
+        engine.rebuildPrecomputedBeatGrid()
+        engine.updateTransportPosition(to: 0.6)
+
+        #expect(engine.transportPosition.currentTimeSignatureNumerator == 12)
+        #expect(engine.transportPosition.currentTimeSignatureDenominator == 8)
+    }
+
+    @Test
+    @MainActor
+    func compound128ClickSubdivisionsAndVUMetersMatchTripletGroove() throws {
+        let bpm = 172.5
+        let eighthDur = (60.0 / bpm) * 0.5
+        let barDur = eighthDur * 12.0
+        let format = AVAudioFormat(standardFormatWithSampleRate: 44_100.0, channels: 2)!
+        let clickGen = ClickGenerator()
+
+        let grid = (0..<12).map { i in
+            BeatGridMarker(
+                time: Double(i) * eighthDur,
+                bar: 1,
+                beat: i + 1,
+                instantaneousBPM: bpm,
+                timeSignatureNumerator: 12,
+                timeSignatureDenominator: 8
+            )
+        }
+
+        func peakAt(_ buf: AVAudioPCMBuffer, t: TimeInterval) -> Float {
+            guard let ch0 = buf.floatChannelData?[0] else { return 0.0 }
+            let sr = buf.format.sampleRate
+            let start = max(0, min(Int(buf.frameLength), Int((t - 0.005) * sr)))
+            let end = max(start, min(Int(buf.frameLength), Int((t + 0.04) * sr)))
+            var peak: Float = 0.0
+            for idx in start..<end { peak = max(peak, abs(ch0[idx])) }
+            return peak
+        }
+
+        // Quarter-only (big beats 1, 4, 7, 10)
+        for useGrid in [true, false] {
+            let qBuf = try #require(clickGen.generateClickBuffer(
+                bpm: bpm,
+                timeSignatureNumerator: 12,
+                timeSignatureDenominator: 8,
+                duration: barDur,
+                beatGrid: useGrid ? grid : [],
+                soundType: .beep,
+                accentEnabled: false,
+                quarterEnabled: true,
+                eighthEnabled: false,
+                sixteenthEnabled: false,
+                format: format
+            ))
+            for i in 0..<12 {
+                let p = peakAt(qBuf, t: Double(i) * eighthDur)
+                if i % 3 == 0 {
+                    #expect(p > 0.1)
+                } else {
+                    #expect(p < 0.001)
+                }
+            }
+
+            // Eighth-only (triplet subdivisions 2, 3, 5, 6, 8, 9, 11, 12)
+            let eBuf = try #require(clickGen.generateClickBuffer(
+                bpm: bpm,
+                timeSignatureNumerator: 12,
+                timeSignatureDenominator: 8,
+                duration: barDur,
+                beatGrid: useGrid ? grid : [],
+                soundType: .beep,
+                accentEnabled: false,
+                quarterEnabled: false,
+                eighthEnabled: true,
+                sixteenthEnabled: false,
+                format: format
+            ))
+            for i in 0..<12 {
+                let p = peakAt(eBuf, t: Double(i) * eighthDur)
+                if i % 3 == 0 {
+                    #expect(p < 0.001)
+                } else {
+                    #expect(p > 0.1)
+                }
+            }
+        }
+
+        // VU meters for 12/8 and 9/8
+        for meterNum in [9, 12] {
+            for idx in 0..<meterNum {
+                let lvl = MultitrackAudioEngine.clickSubdivisionMeterLevels(
+                    beatIndexInBar: idx,
+                    beatPhase: 0.0,
+                    beatSec: eighthDur,
+                    timeSignatureNumerator: meterNum,
+                    timeSignatureDenominator: 8,
+                    isOnEndingDownbeat: false,
+                    accentEnabled: true,
+                    accentVolume: 0.8,
+                    quarterEnabled: true,
+                    quarterVolume: 0.8,
+                    eighthEnabled: true,
+                    eighthVolume: 0.7,
+                    sixteenthEnabled: false,
+                    sixteenthVolume: 0.0
+                )
+                #expect((lvl.accent > 0.0) == (idx == 0))
+                #expect((lvl.quarter > 0.0) == (idx % 3 == 0))
+                #expect((lvl.eighth > 0.0) == (idx % 3 != 0))
+            }
+        }
+    }
+
+    @Test
+    func compound128GuideCountInSpeaksOnFourBigBeats() throws {
+        let bpm = 172.5
+        let eighthDur = (60.0 / bpm) * 0.5
+        let barDur = eighthDur * 12.0
+        let bigBeatDur = eighthDur * 3.0
+        let format = AVAudioFormat(standardFormatWithSampleRate: 44_100.0, channels: 2)!
+
+        let sections = [
+            SongSection(name: "Count Off", abbreviation: "Co", startTime: 0.0, duration: barDur * 2.0, startMeasure: 1, measureCount: 2),
+            SongSection(name: "Intro", startTime: barDur * 2.0, duration: barDur * 2.0, startMeasure: 3, measureCount: 2)
+        ]
+        var grid: [BeatGridMarker] = []
+        for bar in 1...4 {
+            for beat in 1...12 {
+                let t = Double((bar - 1) * 12 + (beat - 1)) * eighthDur
+                grid.append(BeatGridMarker(time: t, bar: bar, beat: beat, instantaneousBPM: bpm, timeSignatureNumerator: 12, timeSignatureDenominator: 8))
+            }
+        }
+
+        let (_, events) = try #require(GuideAudioGenerator.shared.generateGuideBufferWithMeterEvents(
+            sections: sections,
+            bpm: bpm,
+            timeSignatureNumerator: 12,
+            timeSignatureDenominator: 8,
+            duration: barDur * 4.0,
+            beatGrid: grid,
+            voice: .zoe,
+            fallbackVoice: .rita,
+            countInEnabled: true,
+            format: format
+        ))
+
+        // Expected 6 spoken cue events: Bar 1 ("1" at 0, "2" at 2*bigBeat), Bar 2 ("Intro", "2", "3", "4" on 4 big beats)
+        let expectedTimes = [
+            0.0,
+            2.0 * bigBeatDur,
+            barDur,
+            barDur + bigBeatDur,
+            barDur + 2.0 * bigBeatDur,
+            barDur + 3.0 * bigBeatDur
+        ]
+        #expect(events.count == expectedTimes.count)
+        for exp in expectedTimes {
+            #expect(events.contains { abs($0.startTime - exp) < 0.12 })
+        }
+    }
+
+    @MainActor
+    @Test
+    func compound38BarIn68SongPlaysHalfBarOf68ClickAndMeters() throws {
+        #expect(Song.isCompoundEighthMeter(numerator: 3, denominator: 8) == true)
+        #expect(Song.isCompoundEighthMeter(numerator: 6, denominator: 8) == true)
+        #expect(Song.isCompoundEighthMeter(numerator: 3, denominator: 4) == false)
+
+        let bpm = 120.0
+        let eighthDur = (60.0 / bpm) * 0.5 // 0.25s per eighth note
+        let sr = 44_100.0
+        let format = AVAudioFormat(standardFormatWithSampleRate: sr, channels: 2)!
+
+        var grid: [BeatGridMarker] = []
+        // Bar 1: 6/8 (beats 1..6)
+        for beat in 1...6 {
+            grid.append(BeatGridMarker(time: Double(beat - 1) * eighthDur, bar: 1, beat: beat, instantaneousBPM: bpm, timeSignatureNumerator: 6, timeSignatureDenominator: 8))
+        }
+        // Bar 2: 3/8 (beats 1..3) starting at 1.50s
+        let bar2Start = 6.0 * eighthDur
+        for beat in 1...3 {
+            grid.append(BeatGridMarker(time: bar2Start + Double(beat - 1) * eighthDur, bar: 2, beat: beat, instantaneousBPM: bpm, timeSignatureNumerator: 3, timeSignatureDenominator: 8))
+        }
+        // Bar 3 downbeat (End) at 2.25s
+        let bar3Start = bar2Start + 3.0 * eighthDur
+        grid.append(BeatGridMarker(time: bar3Start, bar: 3, beat: 1, instantaneousBPM: bpm, timeSignatureNumerator: 6, timeSignatureDenominator: 8))
+
+        let sections = [
+            SongSection(name: "Outro", startTime: 0.0, duration: bar3Start, startMeasure: 1, measureCount: 2),
+            SongSection(name: "End", startTime: bar3Start, duration: 1.0, startMeasure: 3, measureCount: 1)
+        ]
+
+        let buffer = try #require(ClickGenerator().generateClickBuffer(
+            bpm: bpm,
+            timeSignatureNumerator: 6,
+            timeSignatureDenominator: 8,
+            duration: bar3Start + 0.5,
+            beatGrid: grid,
+            sections: sections,
+            soundType: .beep,
+            accentEnabled: true,
+            quarterEnabled: true,
+            eighthEnabled: true,
+            sixteenthEnabled: false,
+            accentVolume: 0.85,
+            quarterVolume: 0.85,
+            eighthVolume: 0.75,
+            sixteenthVolume: 0.0,
+            format: format
+        ))
+        let ch0 = try #require(buffer.floatChannelData?[0])
+        func maxAbs(around time: TimeInterval, halfWindow: TimeInterval = 0.025) -> Float {
+            let lo = max(0, Int((time - halfWindow) * sr))
+            let hi = min(Int(buffer.frameLength) - 1, Int((time + halfWindow) * sr))
+            var peak: Float = 0.0
+            for i in lo...hi {
+                peak = max(peak, abs(ch0[i]))
+            }
+            return peak
+        }
+
+        // Inside the 3/8 bar: beat 1 = Accent+1/4, beats 2 & 3 = 1/8, midpoints = SILENT (no double-time!)
+        #expect(maxAbs(around: bar2Start) > 0.05)
+        #expect(maxAbs(around: bar2Start + eighthDur) > 0.05)
+        #expect(maxAbs(around: bar2Start + 2.0 * eighthDur) > 0.05)
+        #expect(maxAbs(around: bar2Start + 0.5 * eighthDur, halfWindow: 0.02) < 0.01)
+        #expect(maxAbs(around: bar2Start + 1.5 * eighthDur, halfWindow: 0.02) < 0.01)
+        #expect(maxAbs(around: bar2Start + 2.5 * eighthDur, halfWindow: 0.02) < 0.01)
+
+        // Click VU meters in 3/8 match half a bar of 6/8
+        let m1 = MultitrackAudioEngine.clickSubdivisionMeterLevels(
+            beatIndexInBar: 0,
+            beatPhase: 0.0,
+            beatSec: eighthDur,
+            timeSignatureNumerator: 3,
+            timeSignatureDenominator: 8,
+            isOnEndingDownbeat: false,
+            accentEnabled: true,
+            accentVolume: 0.8,
+            quarterEnabled: true,
+            quarterVolume: 0.8,
+            eighthEnabled: true,
+            eighthVolume: 0.7,
+            sixteenthEnabled: false,
+            sixteenthVolume: 0.0
+        )
+        #expect(m1.accent > 0 && m1.quarter > 0 && m1.eighth == 0)
+
+        let m2 = MultitrackAudioEngine.clickSubdivisionMeterLevels(
+            beatIndexInBar: 1,
+            beatPhase: 0.0,
+            beatSec: eighthDur,
+            timeSignatureNumerator: 3,
+            timeSignatureDenominator: 8,
+            isOnEndingDownbeat: false,
+            accentEnabled: true,
+            accentVolume: 0.8,
+            quarterEnabled: true,
+            quarterVolume: 0.8,
+            eighthEnabled: true,
+            eighthVolume: 0.7,
+            sixteenthEnabled: false,
+            sixteenthVolume: 0.0
+        )
+        #expect(m2.accent == 0 && m2.quarter == 0 && m2.eighth > 0)
+
+        let mMid = MultitrackAudioEngine.clickSubdivisionMeterLevels(
+            beatIndexInBar: 1,
+            beatPhase: 0.5,
+            beatSec: eighthDur,
+            timeSignatureNumerator: 3,
+            timeSignatureDenominator: 8,
+            isOnEndingDownbeat: false,
+            accentEnabled: true,
+            accentVolume: 0.8,
+            quarterEnabled: true,
+            quarterVolume: 0.8,
+            eighthEnabled: true,
+            eighthVolume: 0.7,
+            sixteenthEnabled: false,
+            sixteenthVolume: 0.0
+        )
+        #expect(mMid.accent == 0 && mMid.quarter == 0 && mMid.eighth == 0 && mMid.sixteenth == 0)
+    }
+
+    @Test
+    func stemCategoryPlaybackOrderMatchesPlaybackCanonicalOrder() {
+        #expect(StemCategory.category(for: "Vox FX") == .vocals)
+        #expect(StemCategory.category(for: "Vocal FX") == .vocals)
+        #expect(StemCategory.category(for: "BGVS FX") == .vocals)
+        #expect(StemCategory.category(for: "Vocal Loop") == .vocals)
+        #expect(StemCategory.category(for: "Piano FX") == .piano)
+        #expect(StemCategory.category(for: "Vox Organ") == .organs)
+        #expect(StemCategory.category(for: "SFX") == .fx)
+        #expect(StemCategory.category(for: "Synth FX") == .fx)
+
+        let shuffled = [
+            "Vox FX", "Bass", "SFX", "Drums", "Click", "Guide",
+            "Lead Vocal", "BGVS", "Piano FX", "Piano",
+            "Tambourine", "Double Bass", "Strings"
+        ]
+        let sorted = shuffled.sorted { a, b in
+            let ordA = StemCategory.playbackOrder(for: a)
+            let ordB = StemCategory.playbackOrder(for: b)
+            if ordA != ordB { return ordA < ordB }
+            return a.localizedStandardCompare(b) == .orderedAscending
+        }
+        #expect(sorted == [
+            "Click", "Guide", "Drums", "SFX", "Tambourine", "Bass",
+            "Piano", "Piano FX", "Strings", "Double Bass",
+            "BGVS", "Vox FX", "Lead Vocal"
+        ])
+    }
 }

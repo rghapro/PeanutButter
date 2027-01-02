@@ -17,6 +17,7 @@ public struct OfflineBounceSheetView: View {
     @State private var mode: BounceMode
     @State private var includeClick: Bool = true
     @State private var includeGuide: Bool = true
+    @State private var ignoreMixAndAutomation: Bool = false
     @State private var selectedFormat: BounceAudioFormat = .mp3
     @State private var selectedInstruments: Set<PracticeInstrument> = Set(PracticeInstrument.allCases)
     @State private var selectedSongIds: Set<UUID>
@@ -60,65 +61,91 @@ public struct OfflineBounceSheetView: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: embeddedInPopover ? 10 : 14) {
-            // Header
+        Group {
             if embeddedInPopover {
-                HStack {
-                    Button(action: onDismiss) {
-                        HStack(spacing: 4) {
-                            Image(systemName: "chevron.left")
-                                .font(.system(size: 13, weight: .semibold))
-                            Text("Back")
-                                .font(.system(size: 14, weight: .regular))
+                VStack(spacing: 0) {
+                    ZStack {
+                        Text("Export Reference")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+
+                        HStack {
+                            Button(action: onDismiss) {
+                                Image(systemName: "chevron.left")
+                                    .font(.system(size: 14, weight: .bold))
+                                    .foregroundColor(Color(red: 0.28, green: 0.68, blue: 0.98))
+                                    .frame(minWidth: 24, minHeight: 28, alignment: .leading)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isBouncing)
+
+                            Spacer()
                         }
-                        .foregroundColor(Color(red: 0.28, green: 0.68, blue: 0.98))
                     }
-                    .buttonStyle(.plain)
-                    .disabled(isBouncing)
-                    
-                    Spacer()
-                    
-                    Text("Export Reference")
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundColor(.white)
-                    
-                    Spacer()
-                    
-                    Text("Back")
-                        .font(.system(size: 14, weight: .regular))
-                        .foregroundColor(.clear)
+                    .padding(.horizontal, 16)
+                    .frame(height: 43)
+
+                    Divider().background(Color.white.opacity(0.12))
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        bounceBodyContent
+                    }
+                    .padding(16)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 }
             } else {
-                HStack {
-                    Image(systemName: "waveform.and.magnifyingglass")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundColor(Color(red: 0.28, green: 0.68, blue: 0.98))
-                    Text(lockMode ? mode.rawValue : "Offline Bounce & Rehearsal Mixes")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundColor(.white)
-                    Spacer()
-                    Button(action: onDismiss) {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 15))
-                            .foregroundColor(Color(white: 0.5))
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack {
+                        Image(systemName: "waveform.and.magnifyingglass")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundColor(Color(red: 0.28, green: 0.68, blue: 0.98))
+                        Text(lockMode ? mode.rawValue : "Offline Bounce & Rehearsal Mixes")
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundColor(.white)
+                        Spacer()
+                        Button(action: onDismiss) {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 15))
+                                .foregroundColor(Color(white: 0.5))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isBouncing)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(isBouncing)
-                }
-            }
 
-            if !lockMode {
-                Picker("", selection: $mode) {
-                    ForEach(BounceMode.allCases, id: \.self) { m in
-                        Text(m.rawValue).tag(m)
+                    if !lockMode {
+                        Picker("", selection: $mode) {
+                            ForEach(BounceMode.allCases, id: \.self) { m in
+                                Text(m.rawValue).tag(m)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .disabled(isBouncing)
                     }
+
+                    Divider().background(Color.white.opacity(0.12))
+
+                    bounceBodyContent
                 }
-                .pickerStyle(.segmented)
-                .disabled(isBouncing)
+                .padding(lockMode && mode == .sessionReference ? 16 : 18)
             }
+        }
+        .frame(
+            width: embeddedInPopover ? 325 : (lockMode && mode == .sessionReference ? 380 : 420),
+            height: embeddedInPopover ? 496 : (lockMode && mode == .sessionReference ? 476 : 504)
+        )
+        .background(Color(red: 0.12, green: 0.13, blue: 0.15))
+        .onChange(of: engine.currentSetlist.songs.map(\.id)) { _, newIds in
+            let newSet = Set(newIds)
+            let addedIds = newSet.subtracting(knownSongIds)
+            selectedSongIds = selectedSongIds.intersection(newSet).union(addedIds)
+            knownSongIds = newSet
+        }
+    }
 
-            Divider().background(Color.white.opacity(0.12))
-
+    @ViewBuilder
+    private var bounceBodyContent: some View {
             if mode == .sessionReference {
                 sessionReferenceSection
             } else {
@@ -133,6 +160,19 @@ public struct OfflineBounceSheetView: View {
                 Toggle("Include Guide Track", isOn: $includeGuide)
                     .toggleStyle(.checkbox)
                     .foregroundColor(.white)
+
+                if mode == .sessionReference {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Toggle("Ignore Mix & Automation", isOn: $ignoreMixAndAutomation)
+                            .toggleStyle(.checkbox)
+                            .foregroundColor(.white)
+                        Text("Exports included tracks unmuted at 0 dB / center with automation bypassed.")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(Color(white: 0.55))
+                            .padding(.leading, 18)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
 
                 HStack {
                     Text("Export Format:")
@@ -194,19 +234,6 @@ public struct OfflineBounceSheetView: View {
                     .disabled(isBouncing || selectedInstruments.isEmpty || effectiveSong.title.isEmpty)
                 }
             }
-        }
-        .padding(embeddedInPopover ? 16 : (lockMode && mode == .sessionReference ? 16 : 18))
-        .frame(
-            width: embeddedInPopover ? 325 : (lockMode && mode == .sessionReference ? 380 : 420),
-            height: embeddedInPopover ? 496 : (lockMode && mode == .sessionReference ? 440 : 480)
-        )
-        .background(Color(red: 0.12, green: 0.13, blue: 0.15))
-        .onChange(of: engine.currentSetlist.songs.map(\.id)) { _, newIds in
-            let newSet = Set(newIds)
-            let addedIds = newSet.subtracting(knownSongIds)
-            selectedSongIds = selectedSongIds.intersection(newSet).union(addedIds)
-            knownSongIds = newSet
-        }
     }
 
     private var sessionReferenceSection: some View {
@@ -288,7 +315,7 @@ public struct OfflineBounceSheetView: View {
                         }
                     }
                 }
-                .frame(maxHeight: embeddedInPopover ? 140 : 165)
+                .frame(maxHeight: embeddedInPopover ? 118 : 165)
             }
 
             Text("Songs set to \"Stay In Song\" or \"Cue Next Song\" automatically insert a 5-second gap before the next song.")
@@ -354,6 +381,7 @@ public struct OfflineBounceSheetView: View {
             guard response == .OK, let url = panel.url else { return }
             Task { @MainActor in
                 let chosenIds = selectedSongIds
+                let ignoreMix = ignoreMixAndAutomation
                 errorText = nil
                 isBouncing = true
                 progressValue = 0.0
@@ -369,6 +397,7 @@ public struct OfflineBounceSheetView: View {
                         includedSongIds: chosenIds,
                         includeClick: includeClick,
                         includeGuide: includeGuide,
+                        ignoreMixAndAutomation: ignoreMix,
                         format: selectedFormat,
                         outputURL: url,
                         progress: { p, msg in

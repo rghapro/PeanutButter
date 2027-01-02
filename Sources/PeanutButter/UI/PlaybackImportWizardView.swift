@@ -35,12 +35,17 @@ public struct PlaybackImportWizardView: View {
     @State private var selectedMultiplePKs: Set<Int64> = []
     @State private var searchText: String = ""
     @State private var cachedLibrarySongsCount: Int? = nil
+    @State private var cachedLibraryReadySongsCount: Int? = nil
+    @State private var setlistReadinessByPK: [Int64: PlaybackSetlistAudioReadiness] = [:]
     @State private var isCountingLibrarySongs: Bool = false
     
     // Step 2 state
     @State private var selectedAudioRootURL: URL? = nil
     @State private var isDropTargeted: Bool = false
     @State private var isScanningAudio: Bool = false
+    @State private var isPreparingStep2: Bool = false
+    @State private var autoSkippedAudioFolder: Bool = false
+    @State private var preMatchResults: [PlaybackSongMatch] = []
     
     // Step 3 state
     @State private var uniqueSongs: [PlaybackUniqueSong] = []
@@ -329,6 +334,34 @@ public struct PlaybackImportWizardView: View {
                     Text("\(count) Unique \(count == 1 ? "Song" : "Songs") Found in Playback")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundColor(.white)
+                    if let readyCount = cachedLibraryReadySongsCount, count > 0 {
+                        let missingCount = max(0, count - readyCount)
+                        HStack(spacing: 8) {
+                            if readyCount > 0 {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.system(size: 10.5))
+                                    Text("\(readyCount) ready from Playback / Library")
+                                        .font(.system(size: 11, weight: .semibold))
+                                }
+                                .foregroundColor(.green)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(Color.green.opacity(0.15))
+                                .cornerRadius(999)
+                            }
+                            if missingCount > 0 {
+                                Text("\(missingCount) need stem folders")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundColor(.orange)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 4)
+                                    .background(Color.orange.opacity(0.16))
+                                    .cornerRadius(999)
+                            }
+                        }
+                        .padding(.top, 2)
+                    }
                 } else {
                     Text("Import All Cached Playback Songs")
                         .font(.system(size: 15, weight: .semibold))
@@ -397,6 +430,38 @@ public struct PlaybackImportWizardView: View {
                 
                 Spacer()
                 
+                if let readiness = setlistReadinessByPK[item.pk] {
+                    if readiness.allReady {
+                        HStack(spacing: 3) {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 9.5, weight: .bold))
+                            Text("Audio Ready")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .foregroundColor(.green)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.green.opacity(0.15))
+                        .cornerRadius(4)
+                    } else if readiness.readySongCount > 0 {
+                        Text("\(readiness.readySongCount)/\(readiness.totalSongCount) Audio")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(.orange)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.orange.opacity(0.16))
+                            .cornerRadius(4)
+                    } else {
+                        Text("Needs Stems")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(Color(white: 0.6))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.white.opacity(0.06))
+                            .cornerRadius(4)
+                    }
+                }
+                
                 Text("\(item.songCount) \(item.songCount == 1 ? "song" : "songs")")
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundColor(Color(white: 0.7))
@@ -448,90 +513,126 @@ public struct PlaybackImportWizardView: View {
     
     private var step2AudioFolder: some View {
         VStack(spacing: 12) {
-            VStack(spacing: 6) {
-                Text("Point to Your Song Audio Folder")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundColor(.white)
-                Text("Select or drop a parent folder containing subfolders for your songs (e.g. Song Name/Drums.wav, Keys.wav). We'll automatically match them to your \(uniqueSongs.count) unique songs.")
-                    .font(.system(size: 12))
-                    .foregroundColor(Color(white: 0.65))
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 520)
-            }
-            
-            VStack(spacing: 12) {
-                Image(systemName: selectedAudioRootURL != nil ? "folder.fill.badge.checkmark" : "folder.badge.plus")
-                    .font(.system(size: 40))
-                    .foregroundColor(selectedAudioRootURL != nil ? .green : accentBlue)
+            if isPreparingStep2 {
+                Spacer()
+                HStack {
+                    Spacer()
+                    ProgressView("Checking song audio...")
+                        .foregroundColor(.white)
+                    Spacer()
+                }
+                Spacer()
+            } else {
+                let readyCount = preMatchResults.filter { $0.isAudioSatisfied }.count
+                let missingMatches = preMatchResults.filter { !$0.isAudioSatisfied }
                 
-                if let url = selectedAudioRootURL {
-                    Text(url.lastPathComponent)
-                        .font(.system(size: 14, weight: .semibold))
+                VStack(spacing: 6) {
+                    Text("Point to Your Song Audio Folder")
+                        .font(.system(size: 15, weight: .semibold))
                         .foregroundColor(.white)
-                    Text(url.path)
-                        .font(.system(size: 11))
-                        .foregroundColor(Color(white: 0.55))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                } else {
-                    Text("Drag & drop your stems folder here")
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundColor(.white)
+                    Text("Select or drop a parent folder containing subfolders for your songs (e.g. Song Name/Drums.wav, Keys.wav). We'll automatically match them to your \(uniqueSongs.count) unique songs.")
+                        .font(.system(size: 12))
+                        .foregroundColor(Color(white: 0.65))
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 520)
                 }
                 
-                HStack(spacing: 12) {
-                    Button(selectedAudioRootURL == nil ? "Choose Audio Folder..." : "Change Folder...") {
-                        pickAudioLibraryFolder()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    
-                    if selectedAudioRootURL != nil {
-                        Button("Clear") {
-                            selectedAudioRootURL = nil
+                if readyCount > 0 && !missingMatches.isEmpty {
+                    let previewNames = missingMatches.prefix(3).map { $0.song.title }.joined(separator: ", ")
+                    let remaining = missingMatches.count - 3
+                    let namesLabel = remaining > 0 ? "\(previewNames) + \(remaining) more" : previewNames
+                    HStack(spacing: 10) {
+                        HStack(spacing: 5) {
+                            Text("\(readyCount) ready")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(.green)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Color.green.opacity(0.16))
+                                .cornerRadius(4)
+                            Text("Playback / Library")
+                                .font(.system(size: 11))
+                                .foregroundColor(Color(white: 0.72))
                         }
-                        .buttonStyle(.bordered)
+                        Spacer()
+                        HStack(spacing: 5) {
+                            Text("\(missingMatches.count) need \(missingMatches.count == 1 ? "folder" : "folders"):")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(.orange)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Color.orange.opacity(0.16))
+                                .cornerRadius(4)
+                            Text(namesLabel)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(Color(white: 0.85))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(cardBg)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(Color.white.opacity(0.1), lineWidth: 1)
+                    )
+                    .cornerRadius(8)
+                }
+                
+                VStack(spacing: 12) {
+                    Image(systemName: selectedAudioRootURL != nil ? "folder.fill.badge.checkmark" : "folder.badge.plus")
+                        .font(.system(size: 40))
+                        .foregroundColor(selectedAudioRootURL != nil ? .green : accentBlue)
+                    
+                    if let url = selectedAudioRootURL {
+                        Text(url.lastPathComponent)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(.white)
+                        Text(url.path)
+                            .font(.system(size: 11))
+                            .foregroundColor(Color(white: 0.55))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    } else {
+                        Text("Drag & drop your stems folder here")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundColor(.white)
+                    }
+                    
+                    HStack(spacing: 12) {
+                        Button(selectedAudioRootURL == nil ? "Choose Audio Folder..." : "Change Folder...") {
+                            pickAudioLibraryFolder()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        
+                        if selectedAudioRootURL != nil {
+                            Button("Clear") {
+                                selectedAudioRootURL = nil
+                            }
+                            .buttonStyle(.bordered)
+                        }
                     }
                 }
-            }
-            .frame(maxWidth: .infinity)
-            .frame(height: 185)
-            .background(isDropTargeted ? accentBlue.opacity(0.18) : cardBg)
-            .overlay(
-                RoundedRectangle(cornerRadius: 12)
-                    .strokeBorder(
-                        style: StrokeStyle(lineWidth: 1.5, dash: [6, 4])
-                    )
-                    .foregroundColor(isDropTargeted ? accentBlue : Color.white.opacity(0.2))
-            )
-            .cornerRadius(12)
-            .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-                handleAudioFolderDrop(providers)
-            }
+                .frame(maxWidth: .infinity)
+                .frame(height: 175)
+                .background(isDropTargeted ? accentBlue.opacity(0.18) : cardBg)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .strokeBorder(
+                            style: StrokeStyle(lineWidth: 1.5, dash: [6, 4])
+                        )
+                        .foregroundColor(isDropTargeted ? accentBlue : Color.white.opacity(0.2))
+                )
+                .cornerRadius(12)
+                .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+                    handleAudioFolderDrop(providers)
+                }
 
-            originalKeyAudioTipBanner
-            
-            let clickPadCount = uniqueSongs.filter { $0.isClickAndPad }.count
-            if clickPadCount > 0 {
-                Text("\(clickPadCount) Click & Pad \(clickPadCount == 1 ? "track" : "tracks") detected and will be created natively with Click & Pad.")
-                    .font(.system(size: 11.5))
-                    .foregroundColor(.green.opacity(0.9))
+                originalKeyAudioTipBanner
+                
+                Spacer()
             }
-            
-            let embeddedCount = uniqueSongs.filter { !$0.isClickAndPad && $0.embeddedM4ACount > 0 && $0.needsAudioCount == 0 }.count
-            if embeddedCount > 0 {
-                Text("\(embeddedCount) song(s) already have playable .m4a stems in Playback and will import automatically.")
-                    .font(.system(size: 11.5))
-                    .foregroundColor(.green.opacity(0.9))
-            }
-
-            if preMatchedLibraryCount > 0 {
-                let nonClickCount = uniqueSongs.filter { !$0.isClickAndPad }.count
-                Text("\(preMatchedLibraryCount) of \(nonClickCount) songs matched existing songs in your Song Library and will reuse their stems.")
-                    .font(.system(size: 11.5))
-                    .foregroundColor(Color(red: 0.45, green: 0.85, blue: 1.0))
-            }
-            
-            Spacer()
         }
         .padding(20)
     }
@@ -567,7 +668,36 @@ public struct PlaybackImportWizardView: View {
                         .foregroundColor(Color(white: 0.55))
                 }
 
-                originalKeyAudioTipBanner
+                if autoSkippedAudioFolder {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 13))
+                            .foregroundColor(.green)
+                        Text("All \(songMatches.count) \(songMatches.count == 1 ? "song already has" : "songs already have") audio ready. You can still pick a custom WAV folder on any song below.")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(.white)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Button("Bulk Audio Folder...") {
+                            autoSkippedAudioFolder = false
+                            currentStep = .audioFolder
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.green.opacity(0.10))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(Color.green.opacity(0.35), lineWidth: 1)
+                    )
+                    .cornerRadius(8)
+                }
+
+                if !autoSkippedAudioFolder || songMatches.contains(where: { $0.matchedFolderURL != nil || !$0.isAudioSatisfied }) {
+                    originalKeyAudioTipBanner
+                }
                 
                 ScrollView {
                     LazyVStack(spacing: 8) {
@@ -636,13 +766,17 @@ public struct PlaybackImportWizardView: View {
                 Spacer()
                 
                 if song.isClickAndPad {
-                    Text("Click & Pad ready")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(.green)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Color.green.opacity(0.15))
-                        .cornerRadius(4)
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 9.5, weight: .bold))
+                        Text("Click & Pad ready")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .foregroundColor(.green)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.green.opacity(0.15))
+                    .cornerRadius(4)
                 } else {
                     if let lib = match.matchedLibrarySong {
                         VStack(alignment: .trailing, spacing: 2) {
@@ -658,36 +792,60 @@ public struct PlaybackImportWizardView: View {
                                 .foregroundColor(Color(white: 0.6))
                                 .lineLimit(1)
                         }
-                    } else if match.libraryMatchConfidence == .ambiguous {
-                        Text("Multiple Matches — Pick Version")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundColor(.orange)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(Color.orange.opacity(0.16))
-                            .cornerRadius(4)
-                    } else if needsCount == 0 && song.embeddedM4ACount > 0 {
-                        Text("\(song.embeddedM4ACount) .m4a ready")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundColor(.green)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color.green.opacity(0.15))
-                            .cornerRadius(4)
                     } else if let folder = match.matchedFolderURL {
                         VStack(alignment: .trailing, spacing: 2) {
-                            Text("\(matchedCount)/\(needsCount) tracks matched")
-                                .font(.system(size: 11, weight: .medium))
+                            Text("Folder (\(matchedCount)/\(needsCount))")
+                                .font(.system(size: 11, weight: .semibold))
                                 .foregroundColor(allSatisfied ? .green : .orange)
                             Text(folder.lastPathComponent)
                                 .font(.system(size: 10))
                                 .foregroundColor(Color(white: 0.55))
                                 .lineLimit(1)
                         }
-                    } else {
-                        Text("No audio folder matched")
-                            .font(.system(size: 11, weight: .medium))
+                    } else if song.hasCompletePlaybackAudio {
+                        HStack(spacing: 4) {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 9.5, weight: .bold))
+                            Text("Playback Audio (\(song.embeddedM4ACount) \(song.embeddedM4ACount == 1 ? "stem" : "stems"))")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .foregroundColor(.green)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.green.opacity(0.15))
+                        .cornerRadius(4)
+                    } else if match.libraryMatchConfidence == .ambiguous {
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Text("Multiple Matches - Pick Version")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundColor(.orange)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Color.orange.opacity(0.16))
+                                .cornerRadius(4)
+                            if song.embeddedM4ACount > 0 {
+                                Text("\(song.embeddedM4ACount) Playback .m4a available")
+                                    .font(.system(size: 10))
+                                    .foregroundColor(Color(white: 0.6))
+                            }
+                        }
+                    } else if song.embeddedM4ACount > 0 {
+                        let totalMusical = song.embeddedM4ACount + song.missingMusicalAudioCount
+                        Text("Playback Audio (\(song.embeddedM4ACount)/\(totalMusical)) • \(song.missingMusicalAudioCount) missing")
+                            .font(.system(size: 11, weight: .semibold))
                             .foregroundColor(.orange)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.orange.opacity(0.16))
+                            .cornerRadius(4)
+                    } else {
+                        Text("Needs Audio Folder")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(.orange)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.orange.opacity(0.16))
+                            .cornerRadius(4)
                     }
 
                     if !libraryCandidates.isEmpty {
@@ -772,13 +930,17 @@ public struct PlaybackImportWizardView: View {
                                         }
                                     }
                                 )) {
-                                    Text("— Unlinked —").tag(URL?.none)
+                                    Text("- Unlinked -").tag(URL?.none)
                                     ForEach(match.availableAudioFiles, id: \.self) { fileURL in
                                         Text(fileURL.lastPathComponent).tag(URL?.some(fileURL))
                                     }
                                 }
                                 .labelsHidden()
                                 .controlSize(.small)
+                            } else if track.isClickOrGuide || StemTrack.autoDetectRole(for: track.title) == .click || StemTrack.autoDetectRole(for: track.title) == .guide {
+                                Text("Generated automatically by PeanutButter")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(Color(white: 0.5))
                             } else {
                                 Text("Unlinked (pick a folder above)")
                                     .font(.system(size: 11))
@@ -1099,12 +1261,18 @@ public struct PlaybackImportWizardView: View {
                 if currentStep == .audioFolder || currentStep == .reviewMatches {
                 Button("Back") {
                     if currentStep == .reviewMatches {
-                        currentStep = .audioFolder
+                        if autoSkippedAudioFolder {
+                            autoSkippedAudioFolder = false
+                            currentStep = .selectSetlists
+                        } else {
+                            currentStep = .audioFolder
+                        }
                     } else if currentStep == .audioFolder {
                         currentStep = .selectSetlists
                     }
                 }
                 .buttonStyle(.bordered)
+                .disabled(isPreparingStep2)
             }
             
             Spacer()
@@ -1128,27 +1296,19 @@ public struct PlaybackImportWizardView: View {
                 }
                 
             case .audioFolder:
-                let nonClickSongs = uniqueSongs.filter { !$0.isClickAndPad }
-                let songsNeedingStems = nonClickSongs.filter { $0.needsAudioCount > 0 }.count
-                let allSatisfiedWithoutFolder = !nonClickSongs.isEmpty && (songsNeedingStems == 0 || preMatchedLibraryCount == nonClickSongs.count)
-                if !uniqueSongs.isEmpty && (allSatisfiedWithoutFolder || songsNeedingStems == 0) && selectedAudioRootURL == nil {
-                    Button("Continue") {
-                        advanceFromStep2()
-                    }
-                    .buttonStyle(.borderedProminent)
-                } else {
-                    Button(preMatchedLibraryCount > 0 || !libraryCandidates.isEmpty ? "Use Library Matches" : "Skip Audio for Now") {
-                        selectedAudioRootURL = nil
-                        advanceFromStep2()
-                    }
-                    .buttonStyle(.bordered)
-                    
-                    Button("Match Songs") {
-                        advanceFromStep2()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(selectedAudioRootURL == nil)
+                let readyCount = preMatchResults.filter { $0.isAudioSatisfied }.count
+                Button(readyCount > 0 ? "Continue Without Folder" : "Skip Missing Audio") {
+                    selectedAudioRootURL = nil
+                    advanceFromStep2()
                 }
+                .buttonStyle(.bordered)
+                .disabled(isPreparingStep2)
+                
+                Button("Match Songs") {
+                    advanceFromStep2()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(isPreparingStep2 || selectedAudioRootURL == nil)
                 
             case .reviewMatches:
                 if scope == .songsToLibrary {
@@ -1201,12 +1361,26 @@ public struct PlaybackImportWizardView: View {
             
             do {
                 let setlists = try PlaybackImporter.shared.fetchSetlists(dbURL: resolved.dbURL)
+                let cloudSongsDir = await MainActor.run { LibraryBrowserManager.shared.cloudSongsDirectory }
+                let localSongsDir = await MainActor.run { LibraryBrowserManager.shared.songsDirectory }
                 await MainActor.run {
                     self.dbURL = resolved.dbURL
                     self.songsDirURL = resolved.songsURL
                     self.allSetlists = setlists
                     self.syncSelectionForScope(self.scope)
                     self.isLoadingDB = false
+                }
+                let summary = PlaybackImporter.shared.fetchAudioReadinessSummary(
+                    dbURL: resolved.dbURL,
+                    songsDirURL: resolved.songsURL,
+                    cloudSongsDir: cloudSongsDir,
+                    localSongsDir: localSongsDir
+                )
+                await MainActor.run {
+                    self.setlistReadinessByPK = summary.bySetlistPK
+                    self.libraryCandidates = summary.libraryCandidates
+                    self.cachedLibrarySongsCount = summary.uniqueLibrarySongCount
+                    self.cachedLibraryReadySongsCount = summary.readyLibrarySongCount
                 }
             } catch {
                 await MainActor.run {
@@ -1236,10 +1410,24 @@ public struct PlaybackImportWizardView: View {
         guard cachedLibrarySongsCount == nil, !isCountingLibrarySongs,
               let dbURL = dbURL, let songsDirURL = songsDirURL else { return }
         isCountingLibrarySongs = true
+        let cloudSongsDir = LibraryBrowserManager.shared.cloudSongsDirectory
+        let localSongsDir = LibraryBrowserManager.shared.songsDirectory
         Task.detached(priority: .userInitiated) {
-            let unique = (try? PlaybackImporter.shared.fetchAllUniqueSongs(dbURL: dbURL, songsDirURL: songsDirURL)) ?? []
+            let summary = PlaybackImporter.shared.fetchAudioReadinessSummary(
+                dbURL: dbURL,
+                songsDirURL: songsDirURL,
+                cloudSongsDir: cloudSongsDir,
+                localSongsDir: localSongsDir
+            )
             await MainActor.run {
-                self.cachedLibrarySongsCount = unique.count
+                if self.setlistReadinessByPK.isEmpty {
+                    self.setlistReadinessByPK = summary.bySetlistPK
+                }
+                if self.libraryCandidates.isEmpty {
+                    self.libraryCandidates = summary.libraryCandidates
+                }
+                self.cachedLibrarySongsCount = summary.uniqueLibrarySongCount
+                self.cachedLibraryReadySongsCount = summary.readyLibrarySongCount
                 self.isCountingLibrarySongs = false
             }
         }
@@ -1264,6 +1452,8 @@ public struct PlaybackImportWizardView: View {
         let isLibraryScope = (scope == .songsToLibrary)
         let cloudSongsDir = LibraryBrowserManager.shared.cloudSongsDirectory
         let localSongsDir = LibraryBrowserManager.shared.songsDirectory
+        isPreparingStep2 = true
+        autoSkippedAudioFolder = false
         currentStep = .audioFolder
         
         Task.detached(priority: .userInitiated) {
@@ -1283,12 +1473,22 @@ public struct PlaybackImportWizardView: View {
                 fallbackFolderRoot: nil
             )
             let libMatchCount = preMatches.filter { !$0.song.isClickAndPad && $0.matchedLibrarySong != nil }.count
+            let allReadyWithoutFolder = !preMatches.isEmpty && preMatches.allSatisfy { $0.isAudioSatisfied }
             await MainActor.run {
                 self.uniqueSongs = unique
                 self.libraryCandidates = candidates
+                self.preMatchResults = preMatches
                 self.preMatchedLibraryCount = libMatchCount
                 if isLibraryScope {
                     self.cachedLibrarySongsCount = unique.count
+                    self.cachedLibraryReadySongsCount = preMatches.filter { $0.isAudioSatisfied }.count
+                }
+                self.isPreparingStep2 = false
+                if allReadyWithoutFolder {
+                    self.songMatches = preMatches
+                    self.autoSkippedAudioFolder = true
+                    self.isScanningAudio = false
+                    self.currentStep = .reviewMatches
                 }
             }
         }

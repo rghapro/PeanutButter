@@ -5,11 +5,16 @@ import AppKit
 public struct CustomClickSampleManagerSheet: View {
     @ObservedObject var engine: MultitrackAudioEngine
     @ObservedObject var library = CustomSampleLibraryManager.shared
+    @ObservedObject var cloudLibrary = LibraryBrowserManager.shared
     let onClose: () -> Void
     
     @State private var selectedPackId: String?
     @State private var newPackName: String = ""
     @State private var editingPackName: String = ""
+    @State private var cloudErrorMessage: String? = nil
+    @State private var cloudStatusMessage: String? = nil
+    @State private var downloadingClickPackIds: Set<String> = []
+    @State private var pendingCloudDeletePack: CustomClickPack? = nil
     
     public init(engine: MultitrackAudioEngine, initialPackId: String? = nil, onClose: @escaping () -> Void = {}) {
         self.engine = engine
@@ -106,9 +111,16 @@ public struct CustomClickSampleManagerSheet: View {
                                                     .font(.system(size: 12, weight: .semibold))
                                                     .foregroundColor(.white)
                                                     .lineLimit(1)
-                                                Text("\(pack.assignedSubdivisionCount)/4 samples")
-                                                    .font(.system(size: 10))
-                                                    .foregroundColor(Color(white: 0.58))
+                                                HStack(spacing: 4) {
+                                                    if pack.isCloud {
+                                                        Image(systemName: "icloud.fill")
+                                                            .font(.system(size: 8.5))
+                                                            .foregroundColor(Color(red: 0.30, green: 0.85, blue: 0.98))
+                                                    }
+                                                    Text("\(pack.assignedSubdivisionCount)/4 samples")
+                                                        .font(.system(size: 10))
+                                                        .foregroundColor(Color(white: 0.58))
+                                                }
                                             }
                                             Spacer()
                                             if pack.isBundled {
@@ -136,6 +148,102 @@ public struct CustomClickSampleManagerSheet: View {
                                         .cornerRadius(6)
                                     }
                                     .buttonStyle(.plain)
+                                }
+                            }
+
+                            if cloudLibrary.isCloudConnected && !library.cloudOnlyClickPacks.isEmpty {
+                                Text("CLOUD LIBRARY")
+                                    .font(.system(size: 9.5, weight: .bold))
+                                    .foregroundColor(Color(white: 0.48))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 10)
+                                    .padding(.top, 10)
+                                    .padding(.bottom, 2)
+
+                                ForEach(library.cloudOnlyClickPacks) { pack in
+                                    let isDownloading = downloadingClickPackIds.contains(pack.id)
+                                    HStack(spacing: 6) {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(pack.name)
+                                                .font(.system(size: 12, weight: .semibold))
+                                                .foregroundColor(.white.opacity(0.88))
+                                                .lineLimit(1)
+                                            HStack(spacing: 4) {
+                                                Image(systemName: "icloud.fill")
+                                                    .font(.system(size: 8.5))
+                                                    .foregroundColor(Color(red: 0.30, green: 0.85, blue: 0.98))
+                                                Text("\(pack.assignedSubdivisionCount)/4 samples")
+                                                    .font(.system(size: 10))
+                                                    .foregroundColor(Color(white: 0.54))
+                                                    .lineLimit(1)
+                                            }
+                                        }
+                                        Spacer()
+                                        if isDownloading {
+                                            ProgressView()
+                                                .controlSize(.small)
+                                                .frame(width: 22, height: 22)
+                                        } else {
+                                            Button(action: {
+                                                downloadingClickPackIds.insert(pack.id)
+                                                DispatchQueue.global(qos: .userInitiated).async {
+                                                    let result = library.downloadCloudClickPack(id: pack.id)
+                                                    DispatchQueue.main.async {
+                                                        downloadingClickPackIds.remove(pack.id)
+                                                        switch result {
+                                                        case .success(let downloaded):
+                                                            selectedPackId = downloaded.id
+                                                            editingPackName = downloaded.name
+                                                            engine.refreshCurrentTracksAfterCustomSampleEdit(clickPackId: downloaded.id)
+                                                            cloudStatusMessage = "Downloaded \"\(downloaded.name)\""
+                                                            DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
+                                                                if cloudStatusMessage == "Downloaded \"\(downloaded.name)\"" {
+                                                                    cloudStatusMessage = nil
+                                                                }
+                                                            }
+                                                        case .failure(let error):
+                                                            cloudErrorMessage = error.localizedDescription
+                                                        }
+                                                    }
+                                                }
+                                            }) {
+                                                Image(systemName: "icloud.and.arrow.down")
+                                                    .font(.system(size: 12, weight: .semibold))
+                                                    .foregroundColor(Color(red: 0.30, green: 0.85, blue: 0.98))
+                                                    .frame(width: 22, height: 22)
+                                                    .contentShape(Rectangle())
+                                            }
+                                            .buttonStyle(.plain)
+                                            .help("Download Click Pack")
+                                        }
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                                    .background(Color.white.opacity(0.03))
+                                    .cornerRadius(6)
+                                    .contextMenu {
+                                        Button("Download") {
+                                            downloadingClickPackIds.insert(pack.id)
+                                            DispatchQueue.global(qos: .userInitiated).async {
+                                                let result = library.downloadCloudClickPack(id: pack.id)
+                                                DispatchQueue.main.async {
+                                                    downloadingClickPackIds.remove(pack.id)
+                                                    switch result {
+                                                    case .success(let downloaded):
+                                                        selectedPackId = downloaded.id
+                                                        editingPackName = downloaded.name
+                                                        engine.refreshCurrentTracksAfterCustomSampleEdit(clickPackId: downloaded.id)
+                                                    case .failure(let error):
+                                                        cloudErrorMessage = error.localizedDescription
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Divider()
+                                        Button("Remove from Cloud...", role: .destructive) {
+                                            pendingCloudDeletePack = pack
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -188,6 +296,7 @@ public struct CustomClickSampleManagerSheet: View {
                                 .font(.system(size: 11, weight: .semibold))
                             }
                             .buttonStyle(.bordered)
+                            .fixedSize(horizontal: true, vertical: false)
                             .disabled(!pack.hasAnyAudio)
                             
                             Button(action: {
@@ -200,9 +309,108 @@ public struct CustomClickSampleManagerSheet: View {
                                 .font(.system(size: 11, weight: .semibold))
                             }
                             .buttonStyle(.bordered)
+                            .fixedSize(horizontal: true, vertical: false)
                             .disabled(!pack.hasAnyAudio)
+
+                            if cloudLibrary.isCloudConnected && !pack.isBundled {
+                                Button(action: {
+                                    let isUpdate = pack.isCloud
+                                    DispatchQueue.global(qos: .userInitiated).async {
+                                        let result = library.saveClickPackToCloud(id: pack.id)
+                                        DispatchQueue.main.async {
+                                            switch result {
+                                            case .success(let updated):
+                                                let msg = isUpdate ? "Updated \"\(updated.name)\" in Cloud" : "Saved \"\(updated.name)\" to Cloud"
+                                                cloudStatusMessage = msg
+                                                DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
+                                                    if cloudStatusMessage == msg {
+                                                        cloudStatusMessage = nil
+                                                    }
+                                                }
+                                            case .failure(let error):
+                                                cloudErrorMessage = error.localizedDescription
+                                            }
+                                        }
+                                    }
+                                }) {
+                                    Label(
+                                        pack.isCloud ? "Update Cloud Copy" : "Save to Cloud",
+                                        systemImage: "icloud.and.arrow.up"
+                                    )
+                                    .font(.system(size: 11, weight: .semibold))
+                                }
+                                .buttonStyle(.bordered)
+                                .fixedSize(horizontal: true, vertical: false)
+
+                                if pack.isCloud {
+                                    Button(role: .destructive, action: {
+                                        pendingCloudDeletePack = pack
+                                    }) {
+                                        Image(systemName: "icloud.slash")
+                                            .font(.system(size: 11, weight: .semibold))
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .help("Remove from Cloud...")
+                                }
+                            }
                             
                             Spacer()
+                        }
+                        .alert("Cloud Library Error", isPresented: Binding(
+                            get: { cloudErrorMessage != nil },
+                            set: { if !$0 { cloudErrorMessage = nil } }
+                        )) {
+                            Button("OK", role: .cancel) {
+                                cloudErrorMessage = nil
+                            }
+                        } message: {
+                            Text(cloudErrorMessage ?? "")
+                        }
+                        .alert("Remove from Cloud?", isPresented: Binding(
+                            get: { pendingCloudDeletePack != nil },
+                            set: { if !$0 { pendingCloudDeletePack = nil } }
+                        )) {
+                            Button("Remove from Cloud", role: .destructive) {
+                                if let target = pendingCloudDeletePack {
+                                    pendingCloudDeletePack = nil
+                                    switch library.removeClickPackFromCloud(id: target.id) {
+                                    case .success:
+                                        let msg = "Removed \"\(target.name)\" from Cloud"
+                                        cloudStatusMessage = msg
+                                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
+                                            if cloudStatusMessage == msg {
+                                                cloudStatusMessage = nil
+                                            }
+                                        }
+                                    case .failure(let error):
+                                        cloudErrorMessage = error.localizedDescription
+                                    }
+                                }
+                            }
+                            Button("Cancel", role: .cancel) {
+                                pendingCloudDeletePack = nil
+                            }
+                        } message: {
+                            if let target = pendingCloudDeletePack {
+                                Text("Remove \"\(target.name)\" from Cloud Library? Your local copy (if downloaded) will stay intact.")
+                            }
+                        }
+
+                        if let status = cloudStatusMessage {
+                            HStack(spacing: 6) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 10.5))
+                                    .foregroundColor(Color(red: 0.30, green: 0.85, blue: 0.98))
+                                Text(status)
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundColor(.white.opacity(0.9))
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color(red: 0.30, green: 0.85, blue: 0.98).opacity(0.12))
+                            .cornerRadius(6)
                         }
                         
                         Divider().background(Color(white: 0.20))
@@ -356,6 +564,7 @@ public struct CustomGuideSampleManagerSheet: View {
 
     @ObservedObject var engine: MultitrackAudioEngine
     @ObservedObject var library = CustomSampleLibraryManager.shared
+    @ObservedObject var cloudLibrary = LibraryBrowserManager.shared
     let onClose: () -> Void
     
     @State private var selectedPackId: String?
@@ -367,6 +576,10 @@ public struct CustomGuideSampleManagerSheet: View {
     @State private var didManuallyChooseCueKind: Bool = false
     @State private var pendingImport: PendingGuideImportSession?
     @State private var importFilter: GuideImportFilter = .all
+    @State private var cloudErrorMessage: String? = nil
+    @State private var cloudStatusMessage: String? = nil
+    @State private var downloadingGuidePackIds: Set<String> = []
+    @State private var pendingCloudDeletePack: CustomGuidePack? = nil
     
     public init(engine: MultitrackAudioEngine, initialPackId: String? = nil, onClose: @escaping () -> Void = {}) {
         self.engine = engine
@@ -478,9 +691,16 @@ public struct CustomGuideSampleManagerSheet: View {
                                                         .font(.system(size: 12, weight: .semibold))
                                                         .foregroundColor(.white)
                                                         .lineLimit(1)
-                                                    Text("\(pack.phraseCount) cues mapped")
-                                                        .font(.system(size: 10))
-                                                        .foregroundColor(Color(white: 0.58))
+                                                    HStack(spacing: 4) {
+                                                        if pack.isCloud {
+                                                            Image(systemName: "icloud.fill")
+                                                                .font(.system(size: 8.5))
+                                                                .foregroundColor(Color(red: 0.30, green: 0.85, blue: 0.98))
+                                                        }
+                                                        Text("\(pack.phraseCount) cues mapped")
+                                                            .font(.system(size: 10))
+                                                            .foregroundColor(Color(white: 0.58))
+                                                    }
                                                 }
                                                 Spacer()
                                                 if library.defaultGuideVoice.customPackId == pack.id {
@@ -499,6 +719,103 @@ public struct CustomGuideSampleManagerSheet: View {
                                             .cornerRadius(6)
                                         }
                                         .buttonStyle(.plain)
+                                    }
+                                }
+
+                                if cloudLibrary.isCloudConnected && !library.cloudOnlyGuidePacks.isEmpty {
+                                    Text("CLOUD LIBRARY")
+                                        .font(.system(size: 9.5, weight: .bold))
+                                        .foregroundColor(Color(white: 0.48))
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(.horizontal, 10)
+                                        .padding(.top, 10)
+                                        .padding(.bottom, 2)
+
+                                    ForEach(library.cloudOnlyGuidePacks) { pack in
+                                        let isDownloading = downloadingGuidePackIds.contains(pack.id)
+                                        HStack(spacing: 6) {
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(pack.name)
+                                                    .font(.system(size: 12, weight: .semibold))
+                                                    .foregroundColor(.white.opacity(0.88))
+                                                    .lineLimit(1)
+                                                HStack(spacing: 4) {
+                                                    Image(systemName: "icloud.fill")
+                                                        .font(.system(size: 8.5))
+                                                        .foregroundColor(Color(red: 0.30, green: 0.85, blue: 0.98))
+                                                    Text("\(pack.phraseCount) cues mapped")
+                                                        .font(.system(size: 10))
+                                                        .foregroundColor(Color(white: 0.54))
+                                                        .lineLimit(1)
+                                                }
+                                            }
+                                            Spacer()
+                                            if isDownloading {
+                                                ProgressView()
+                                                    .controlSize(.small)
+                                                    .frame(width: 22, height: 22)
+                                            } else {
+                                                Button(action: {
+                                                    downloadingGuidePackIds.insert(pack.id)
+                                                    DispatchQueue.global(qos: .userInitiated).async {
+                                                        let result = library.downloadCloudGuidePack(id: pack.id)
+                                                        DispatchQueue.main.async {
+                                                            downloadingGuidePackIds.remove(pack.id)
+                                                            switch result {
+                                                            case .success(let downloaded):
+                                                                selectedPackId = downloaded.id
+                                                                editingPackName = downloaded.name
+                                                                engine.refreshCurrentTracksAfterCustomSampleEdit(guidePackId: downloaded.id)
+                                                                let msg = "Downloaded \"\(downloaded.name)\""
+                                                                cloudStatusMessage = msg
+                                                                DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
+                                                                    if cloudStatusMessage == msg {
+                                                                        cloudStatusMessage = nil
+                                                                    }
+                                                                }
+                                                            case .failure(let error):
+                                                                cloudErrorMessage = error.localizedDescription
+                                                            }
+                                                        }
+                                                    }
+                                                }) {
+                                                    Image(systemName: "icloud.and.arrow.down")
+                                                        .font(.system(size: 12, weight: .semibold))
+                                                        .foregroundColor(Color(red: 0.30, green: 0.85, blue: 0.98))
+                                                        .frame(width: 22, height: 22)
+                                                        .contentShape(Rectangle())
+                                                }
+                                                .buttonStyle(.plain)
+                                                .help("Download Guide Pack")
+                                            }
+                                        }
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 7)
+                                        .background(Color.white.opacity(0.03))
+                                        .cornerRadius(6)
+                                        .contextMenu {
+                                            Button("Download") {
+                                                downloadingGuidePackIds.insert(pack.id)
+                                                DispatchQueue.global(qos: .userInitiated).async {
+                                                    let result = library.downloadCloudGuidePack(id: pack.id)
+                                                    DispatchQueue.main.async {
+                                                        downloadingGuidePackIds.remove(pack.id)
+                                                        switch result {
+                                                        case .success(let downloaded):
+                                                            selectedPackId = downloaded.id
+                                                            editingPackName = downloaded.name
+                                                            engine.refreshCurrentTracksAfterCustomSampleEdit(guidePackId: downloaded.id)
+                                                        case .failure(let error):
+                                                            cloudErrorMessage = error.localizedDescription
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Divider()
+                                            Button("Remove from Cloud...", role: .destructive) {
+                                                pendingCloudDeletePack = pack
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -568,6 +885,7 @@ public struct CustomGuideSampleManagerSheet: View {
                                     .font(.system(size: 11, weight: .semibold))
                                 }
                                 .buttonStyle(.bordered)
+                                .fixedSize(horizontal: true, vertical: false)
                                 
                                 Button(action: {
                                     engine.setDefaultGuideVoice(pack.guideVoice, syncDefaultSongs: true)
@@ -579,13 +897,107 @@ public struct CustomGuideSampleManagerSheet: View {
                                     .font(.system(size: 11, weight: .semibold))
                                 }
                                 .buttonStyle(.bordered)
+                                .fixedSize(horizontal: true, vertical: false)
+
+                                if cloudLibrary.isCloudConnected && !pack.isBundled {
+                                    Button(action: {
+                                        let isUpdate = pack.isCloud
+                                        DispatchQueue.global(qos: .userInitiated).async {
+                                            let result = library.saveGuidePackToCloud(id: pack.id)
+                                            DispatchQueue.main.async {
+                                                switch result {
+                                                case .success(let updated):
+                                                    let msg = isUpdate ? "Updated \"\(updated.name)\" in Cloud" : "Saved \"\(updated.name)\" to Cloud"
+                                                    cloudStatusMessage = msg
+                                                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
+                                                        if cloudStatusMessage == msg {
+                                                            cloudStatusMessage = nil
+                                                        }
+                                                    }
+                                                case .failure(let error):
+                                                    cloudErrorMessage = error.localizedDescription
+                                                }
+                                            }
+                                        }
+                                    }) {
+                                        Label(
+                                            pack.isCloud ? "Update Cloud Copy" : "Save to Cloud",
+                                            systemImage: "icloud.and.arrow.up"
+                                        )
+                                        .font(.system(size: 11, weight: .semibold))
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .fixedSize(horizontal: true, vertical: false)
+
+                                    if pack.isCloud {
+                                        Button(role: .destructive, action: {
+                                            pendingCloudDeletePack = pack
+                                        }) {
+                                            Image(systemName: "icloud.slash")
+                                                .font(.system(size: 11, weight: .semibold))
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .help("Remove from Cloud...")
+                                    }
+                                }
                                 
                                 Spacer()
-                                
-                                TextField("Search cues...", text: $cueSearchText)
-                                    .textFieldStyle(.roundedBorder)
-                                    .font(.system(size: 11))
-                                    .frame(width: 155)
+                            }
+                            .alert("Cloud Library Error", isPresented: Binding(
+                                get: { cloudErrorMessage != nil },
+                                set: { if !$0 { cloudErrorMessage = nil } }
+                            )) {
+                                Button("OK", role: .cancel) {
+                                    cloudErrorMessage = nil
+                                }
+                            } message: {
+                                Text(cloudErrorMessage ?? "")
+                            }
+                            .alert("Remove from Cloud?", isPresented: Binding(
+                                get: { pendingCloudDeletePack != nil },
+                                set: { if !$0 { pendingCloudDeletePack = nil } }
+                            )) {
+                                Button("Remove from Cloud", role: .destructive) {
+                                    if let target = pendingCloudDeletePack {
+                                        pendingCloudDeletePack = nil
+                                        switch library.removeGuidePackFromCloud(id: target.id) {
+                                        case .success:
+                                            let msg = "Removed \"\(target.name)\" from Cloud"
+                                            cloudStatusMessage = msg
+                                            DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
+                                                if cloudStatusMessage == msg {
+                                                    cloudStatusMessage = nil
+                                                }
+                                            }
+                                        case .failure(let error):
+                                            cloudErrorMessage = error.localizedDescription
+                                        }
+                                    }
+                                }
+                                Button("Cancel", role: .cancel) {
+                                    pendingCloudDeletePack = nil
+                                }
+                            } message: {
+                                if let target = pendingCloudDeletePack {
+                                    Text("Remove \"\(target.name)\" from Cloud Library? Your local copy (if downloaded) will stay intact.")
+                                }
+                            }
+
+                            if let status = cloudStatusMessage {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.system(size: 10.5))
+                                        .foregroundColor(Color(red: 0.30, green: 0.85, blue: 0.98))
+                                    Text(status)
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundColor(.white.opacity(0.9))
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color(red: 0.30, green: 0.85, blue: 0.98).opacity(0.12))
+                                .cornerRadius(6)
                             }
                             
                             // Add custom phrase row
@@ -640,6 +1052,28 @@ public struct CustomGuideSampleManagerSheet: View {
                             }
                             
                             Divider().background(Color(white: 0.20))
+
+                            HStack(spacing: 6) {
+                                Image(systemName: "magnifyingglass")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(Color(white: 0.50))
+                                TextField("Search cues...", text: $cueSearchText)
+                                    .textFieldStyle(.plain)
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(.white)
+                                if !cueSearchText.isEmpty {
+                                    Button(action: { cueSearchText = "" }) {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.system(size: 11))
+                                            .foregroundColor(Color(white: 0.50))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(Color.white.opacity(0.06))
+                            .cornerRadius(6)
                             
                             ScrollView {
                                 LazyVStack(alignment: .leading, spacing: 12) {
@@ -759,7 +1193,7 @@ public struct CustomGuideSampleManagerSheet: View {
                     )
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 12.5, weight: .semibold))
-                    .frame(maxWidth: 260)
+                    .frame(maxWidth: 230)
                 } else {
                     Text("Importing Into:")
                         .font(.system(size: 12, weight: .semibold))
