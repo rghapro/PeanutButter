@@ -63,6 +63,7 @@ struct AutomationAndSessionDirtyTests {
         engine.currentSetlist = Setlist(name: "Set", songs: [song])
         engine.currentSongIndex = 0
         engine.currentSong = song
+        engine.currentSongDuration = 16.0
         engine.captureBaseMixSnapshot()
 
         // Single full-snapshot cue that only mutes AG and pans EG 1 (Keys stays at base mix)
@@ -100,6 +101,7 @@ struct AutomationAndSessionDirtyTests {
         engine.currentSetlist = Setlist(name: "Set", songs: [song])
         engine.currentSongIndex = 0
         engine.currentSong = song
+        engine.currentSongDuration = 16.0
         engine.captureBaseMixSnapshot()
 
         let pt = AutomationPoint(
@@ -137,6 +139,7 @@ struct AutomationAndSessionDirtyTests {
         engine.currentSetlist = Setlist(name: "Set", songs: [song])
         engine.currentSongIndex = 0
         engine.currentSong = song
+        engine.currentSongDuration = 16.0
         engine.captureBaseMixSnapshot()
 
         // Regular track-only cue must NOT highlight Pad
@@ -410,6 +413,7 @@ struct AutomationAndSessionDirtyTests {
         engine.currentSetlist = Setlist(name: "Set", songs: [song])
         engine.currentSongIndex = 0
         engine.currentSong = song
+        engine.currentSongDuration = 16.0
         engine.captureBaseMixSnapshot()
         engine.resetUndoHistoryToCurrentState()
 
@@ -520,6 +524,7 @@ struct AutomationAndSessionDirtyTests {
         engine.currentSetlist = Setlist(name: "Set", songs: [song])
         engine.currentSongIndex = 0
         engine.currentSong = song
+        engine.currentSongDuration = 16.0
         engine.captureBaseMixSnapshot()
         engine.resetUndoHistoryToCurrentState()
 

@@ -1419,6 +1419,7 @@ extension MultitrackAudioEngine {
         syncCurrentSongAutomationToSetlist(bypassUndoCoalesce: true)
         
         seek(to: sec)
+        selectedAutomationPointId = newPoint.id
         return newPoint
     }
     
